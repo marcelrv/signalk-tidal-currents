@@ -9,6 +9,7 @@ import { AutoUpdateToggle } from '../shared/AutoUpdateToggle';
 import { DownloadButton } from '../downloads/DownloadButton';
 import { DeleteDatasetButton } from '../shared/DeleteDatasetButton';
 import { AttributionPanel } from '../attribution/AttributionPanel';
+import { DatasetFiles } from './DatasetFiles';
 
 /** Dataset detail — opened by selecting a row from the list or map. */
 export function SourceDetailModal() {
@@ -34,6 +35,7 @@ export function SourceDetailModal() {
           {dataset && <DeleteDatasetButton id={dataset.id} name={row.name} sizeBytes={dataset.sizeBytes} />}
           <DownloadButton source={row.source} regionId={row.regionId} fileType={row.fileType} variant={row.variant} status={status} />
         </div>
+        {dataset && <DatasetFiles dataset={dataset} />}
         <p className="text-sm text-muted">{row.regionName}</p>
         <div className="flex flex-wrap gap-1">
           {row.source.tags.map((t) => (
