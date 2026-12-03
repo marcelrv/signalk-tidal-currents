@@ -28,7 +28,7 @@ export function StatusDot({ status, className }: { status: DisplayStatus; classN
 /** The 5-symbol status vocabulary from PRD §4, used consistently on map polygons, list rows, and cards. */
 export function StatusBadge({ status }: { status: DisplayStatus }) {
   return (
-    <span className="inline-flex items-center gap-1.5 text-sm">
+    <span className="inline-flex items-center gap-1.5 text-xs">
       <StatusDot status={status} />
       <span className="text-muted">{STATUS_LABELS[status]}</span>
     </span>

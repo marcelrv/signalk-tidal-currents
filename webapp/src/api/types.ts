@@ -119,6 +119,8 @@ export interface DatasetEntry {
 }
 
 export interface StorageStats {
+  /** Absolute plugin data directory on the server. Admin-only: the server strips it for read-only visitors. */
+  path?: string;
   totalBytes: number | null;
   freeBytes: number | null;
   usedByPluginBytes: number;
