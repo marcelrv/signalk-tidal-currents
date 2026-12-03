@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.6.3 — 2026-12-03
+
+### Added
+
+- Dataset details show where each file is stored; click a path to copy it.
+
 ## 0.6.2 — 2026-11-21
 
 ### Added
