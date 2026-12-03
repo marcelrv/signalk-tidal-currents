@@ -336,8 +336,8 @@ harmonic currents — see `specs/utcef-specification.md` in `router-data`).
 
 - npm keywords `signalk-node-server-plugin` + `signalk-category-*` make it
   appear in the Signal K AppStore; `signalk.displayName`/`appIcon` control
-  presentation. `npm publish` after `npm run build` (`prepublishOnly` covers
-  it).
+  presentation. Publishing to npm is done by CI, not locally — see
+  [Release flow](#release-flow--npm-and-github-releases-must-stay-in-sync).
 - **App Store README rendering**: raw HTML is NOT rendered (no rehype-raw)
   — use pure Markdown only. Relative image paths in `![…](…)` syntax are
   rewritten to `unpkg.com/<pkg>@<version>/<path>`, so referenced images
@@ -356,24 +356,38 @@ Day-to-day commits land on `main` without touching `version` or
 actual release. Every published npm version needs a matching GitHub
 Release (same version number), because the App Store Changelog tab
 prefers GitHub Releases over `CHANGELOG.md` — a gap between them means
-the tab shows the wrong (or no) notes for the latest version. When ready
-to cut a release:
+the tab shows the wrong (or no) notes for the latest version.
+
+**Publishing the GitHub Release IS the npm publish.**
+`.github/workflows/publish-npm.yml` runs on `release: published`, checks
+that the tag equals `v` + `package.json` `version`, builds and runs
+`npm publish --provenance` via npm Trusted Publishing (OIDC, no token).
+So npm and GitHub stay in sync by construction. **Never run `npm publish`
+locally** (and don't ask the user to): this machine has no npm login, a
+local publish ships without provenance, and the workflow then fails with
+"cannot publish over the previously published version". When ready to cut
+a release:
 
 1. Add a section to `CHANGELOG.md` for the new version (this is also the
    source text for the release notes — keep them identical).
-2. Bump `version` in `package.json` to match.
-3. Run the [Before committing](#before-committing) check, then commit.
-4. `npm publish` (after `npm run build`; `prepublishOnly` covers the build).
-5. Tag and create the GitHub Release for the **same version**, using the
-   matching CHANGELOG section as the release body:
+2. Bump `version` in `package.json` (+ `package-lock.json`:
+   `npm version X.Y.Z --no-git-tag-version`).
+3. Run the [Before committing](#before-committing) check, then commit
+   (`release: vX.Y.Z`) and push to `main`.
+4. Tag that commit and create the GitHub Release for the **same version**,
+   using the matching CHANGELOG section as the release body:
    ```bash
    git tag vX.Y.Z && git push origin vX.Y.Z
-   gh release create vX.Y.Z --title "vX.Y.Z" --notes-file <(sed -n '/## X.Y.Z/,/## /p' CHANGELOG.md | sed '$d')
+   gh release create vX.Y.Z --title "vX.Y.Z" --verify-tag --notes-file <(sed -n '/## X.Y.Z/,/## /p' CHANGELOG.md | sed '1d;$d')
    ```
    (or paste the section manually into `gh release create --notes` /
    the GitHub UI — the `sed` one-liner is a convenience, not a requirement).
-- Never `npm publish` a version without also creating its GitHub Release
-  (or vice versa) — do both in the same sitting so they never drift.
+5. Check that the "Publish to npm" run succeeded and
+   `npm view signalk-tidal-currents version` shows the new version. If the
+   run fails on the version check, fix `package.json`, delete the release
+   and tag, and redo step 4.
+- Version numbering: small features and fixes go out as a patch bump
+  (e.g. 0.6.2 → 0.6.3); ask before a minor/major bump.
 
 ## Roadmap notes
 
