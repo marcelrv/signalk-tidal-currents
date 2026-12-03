@@ -16,7 +16,8 @@ const VISIBLE_FILES = 10;
  * hides its filesystem layout from them.
  */
 export function DatasetFiles({ dataset }: { dataset: DatasetEntry }) {
-  const dataDir = useAppStore((s) => s.storage?.path);
+  // Gate on CURRENT access too: `storage` is cached, so after an admin session drops to read-only it still holds the admin-only path.
+  const dataDir = useAppStore((s) => (s.access === 'admin' ? s.storage?.path : undefined));
   const [expanded, setExpanded] = useState(false);
   if (dataset.files.length === 0) return null;
 
