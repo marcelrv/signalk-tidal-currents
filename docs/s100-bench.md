@@ -20,6 +20,14 @@ script). Run it twice and compare: run-to-run noise on the dev server is
 about 1-3% on the means; RSS deltas on the first big request (`/grid`
 Europe, `/stations` Europe) are index builds and dominate their rows.
 
+Note: the GRIB fixture now has slots every 6 h from 0 to 72 h (it had only
+0/6/12 h, so most of the 48 h sweep and the 24 h timelines fell past the GRIB
+horizon and measured the fallback path), and the GRIB cases fail the run when
+an answer does not come from GRIB. The GRIB rows in the tables below predate
+this fix and are not comparable (a rerun without `--expose-gc` gave about 0.2
+ms for `/vector` and 0.3 ms for the GRIB timeline); rerun `npm run bench` for
+a new baseline.
+
 ## Machines
 
 | machine      | CPU                                      | RAM    | OS            | node     |

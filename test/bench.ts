@@ -73,7 +73,7 @@ fs.writeFileSync(
 );
 features.length = 0;
 
-// GRIB: global 0.25° with a smooth "continent" mask, two time steps; plus 20 small orphan regions.
+// GRIB: global 0.25° with a smooth "continent" mask, slots every 6 h from 0 to 72 h (covers the 48 h sweep plus the 24 h timelines); plus 20 small orphan regions.
 const NI = 1440;
 const NJ = 721;
 const globalField = (param: number, h: number): EncodeField => {
@@ -88,9 +88,10 @@ const globalField = (param: number, h: number): EncodeField => {
   }
   return { param, refTime: T0, forecastHours: h, la1: -90, lo1: 0, dLat: 0.25, dLon: 0.25, ni: NI, nj: NJ, values, decScale: 2 };
 };
+const GRIB_HOURS = Array.from({ length: 13 }, (_, k) => k * 6);
 const gribDir = path.join(ROOT, 'bench-grib');
 fs.mkdirSync(gribDir, { recursive: true });
-fs.writeFileSync(path.join(gribDir, 'global.grb2'), encodeGrib2File([2, 3].flatMap((p) => [0, 6, 12].map((h) => globalField(p, h)))));
+fs.writeFileSync(path.join(gribDir, 'global.grb2'), encodeGrib2File([2, 3].flatMap((p) => GRIB_HOURS.map((h) => globalField(p, h)))));
 const stack: DatasetRankEntry[] = [];
 for (let k = 0; k < 20; k++) {
   fs.writeFileSync(path.join(gribDir, `orphan${k}.grb2`), encodeGrib2File(uvFields(-60 + k * 2, 100 + k * 3, 0.1, 7, { u: 0.5 })));
@@ -116,7 +117,12 @@ interface Case {
   query: (t: number) => Record<string, unknown>;
   /** Items in the answer (default: `points`, else array length, else 1 for a single object). */
   count?: (body: any) => number;
+  /** For GRIB cases: the source(s) every answer must come from; anything else would time the wrong code path. */
+  expectSource?: 'grib';
 }
+
+/** Sources named by a /vector or /timeline body. */
+const sourcesOf = (body: any): string[] => (body.timeline ? body.timeline.map((x: any) => x.source) : [body.source]);
 const europe = '-15,35,30,65';
 const harbour = '3.9,51.8,4.3,52.1';
 const cases: Case[] = [
@@ -131,6 +137,7 @@ const cases: Case[] = [
     route: '/vector',
     query: (t) => ({ latitude: '45.1', longitude: '-8.3', time: new Date(t).toISOString() }),
     count: () => 1,
+    expectSource: 'grib',
   },
   {
     name: '/timeline harbour, 24 h step 10 min',
@@ -155,6 +162,7 @@ const cases: Case[] = [
       step: '10',
     }),
     count: (b) => b.timeline.length,
+    expectSource: 'grib',
   },
   {
     name: '/grid Europe (zoomed out), maxPoints 500',
@@ -189,6 +197,11 @@ for (const c of cases) {
       const s = performance.now();
       const body = call(c.route, q);
       times.push(performance.now() - s);
+      if (c.expectSource) {
+        const bad = sourcesOf(body).filter((x) => x !== c.expectSource);
+        if (bad.length > 0)
+          throw new Error(`bench case '${c.name}' step ${step}: expected ${c.expectSource}, got ${[...new Set(bad)].join(', ')}`);
+      }
       points = c.count ? c.count(body) : (body.points ?? body).length;
       peak = Math.max(peak, process.memoryUsage().rss / 1048576);
     }
