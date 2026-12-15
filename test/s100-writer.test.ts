@@ -400,7 +400,7 @@ test('stream: chunks of at most 64 KB, the right size and bytes, and a standalon
     n++;
   }
   assert.equal(total, 300_000);
-  assert.equal(n, Math.ceil(300_000 / CHUNK_BYTES));
+  assert.ok(n >= Math.ceil(300_000 / CHUNK_BYTES), `${n} chunks`);
   const file = await writeS111File(tiny(9));
   assert.equal(file.byteOffset, 0);
   assert.equal(file.buffer.byteLength, file.length);
@@ -408,7 +408,7 @@ test('stream: chunks of at most 64 KB, the right size and bytes, and a standalon
   await hooks.reset();
 });
 
-test('a job crosses the channel as small messages (values one step at a time, stations in pieces)', async () => {
+test('a job crosses as a small IPC header plus raw bytes on the data pipe', async () => {
   await useStub();
   hooks.configure({ stub: true, trackMessageSizes: true });
   const nodes = 40_000;
@@ -430,6 +430,8 @@ test('a job crosses the channel as small messages (values one step at a time, st
   data.values[0].speeds = [0, 1, 2].map((i) => shared.subarray(i * nodes, (i + 1) * nodes));
   assert.deepEqual(stubTimes(await writeS111File(data)), [3]);
   const max = hooks.stats().maxMessageBytes;
+  // 2 station arrays (8 B) + 2 quantities x 3 steps (4 B) per node went over the raw pipe, not through IPC
+  assert.equal(hooks.stats().bytesPiped, nodes * (2 * 8 + 2 * 3 * 4));
   assert.ok(max > 0 && max < 128 * 1024, `largest message ${max} bytes`);
   await hooks.reset();
 });

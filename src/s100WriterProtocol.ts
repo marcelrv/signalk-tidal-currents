@@ -9,14 +9,11 @@
 
 import type { S100Grid, S111Data } from './s100Types.js';
 
-/** Floats per `values` message (64 KB); station coordinates per message (32 KB per array). */
-export const VALUES_PIECE = 16_384;
-export const STATIONS_PIECE = 4_096;
-/** Result chunk size, and how many chunks the child may have sent without an ack. */
+/** Result chunks are at most this big (what libuv hands out per read), and this many may sit unread in the parent. */
 export const CHUNK_BYTES = 65_536;
 export const CHUNK_WINDOW = 4;
 
-/** Everything about a job except the big arrays, which follow as small `stations` / `values` messages. */
+/** Everything about a job except the big arrays, which follow as raw bytes on the data pipe (see `inputSegments`). */
 export type JobHeader = {
   issued: number;
   instances: { datasetId: string; dataDynamicity: number; times: number[]; grid?: S100Grid; stations?: number }[];
@@ -31,18 +28,44 @@ export type JobHeader = {
 );
 export type Quantity = 'speeds' | 'directions' | 'heights';
 
-/** Parent to child. All messages are small (well under 128 KB) on purpose: see `s100Writer.ts`. */
+/**
+ * The data pipe (stdio fd 4) carries the job's arrays as raw little-endian
+ * bytes, no framing, in the order of {@link inputSegments}; and, back, the file
+ * bytes. The IPC channel carries only these small control messages.
+ */
 export type ToChild =
-  | { type: 'job'; id: number; header: JobHeader }
-  | { type: 'stations'; id: number; instance: number; offset: number; longitude: Float64Array; latitude: Float64Array }
-  | { type: 'values'; id: number; instance: number; quantity: Quantity; step: number; offset: number; data: Float32Array }
-  | { type: 'run'; id: number }
-  /** One result chunk has been taken by the consumer; the child may send another. */
-  | { type: 'ack'; id: number };
+  /** `inputBytes`: how many bytes will follow on the data pipe. */
+  | { type: 'job'; id: number; header: JobHeader; inputBytes: number }
+  /** All input bytes have been written to the pipe. */
+  | { type: 'run'; id: number };
 
-/** Child to parent. `error.code`: `unavailable` = the package or its WASM cannot load; `input` = the data is wrong (the child stays usable); `error` = anything else (the parent replaces the child). */
+/** Child to parent. After `start`, `size` file bytes follow on the data pipe. `error.code`: `unavailable` = the package or its WASM cannot load; `input` = the data is wrong; `error` = anything else. The parent replaces the child after any error. */
 export type FromChild =
-  | { type: 'start'; id: number; size: number }
-  | { type: 'chunk'; id: number; bytes: Uint8Array }
-  | { type: 'end'; id: number }
-  | { type: 'error'; id: number; code: 'unavailable' | 'input' | 'error'; message: string };
+  { type: 'start'; id: number; size: number } | { type: 'error'; id: number; code: 'unavailable' | 'input' | 'error'; message: string };
+
+export interface InputSegment {
+  instance: number;
+  /** `longitude` / `latitude` (Float64, one per station) or a value quantity (Float32, one per node, one segment per step). */
+  what: 'longitude' | 'latitude' | Quantity;
+  step: number;
+  /** Element count. */
+  length: number;
+  bytesPerElement: 4 | 8;
+}
+
+export const quantitiesOf = (kind: JobHeader['kind']): Quantity[] => (kind === 's111' ? ['speeds', 'directions'] : ['heights']);
+
+/** The order in which a job's arrays go over the data pipe: per instance the station coordinates, then each quantity, step by step. */
+export function* inputSegments(header: JobHeader): Generator<InputSegment> {
+  for (let instance = 0; instance < header.instances.length; instance++) {
+    const inst = header.instances[instance];
+    if (inst.stations !== undefined) {
+      yield { instance, what: 'longitude', step: 0, length: inst.stations, bytesPerElement: 8 };
+      yield { instance, what: 'latitude', step: 0, length: inst.stations, bytesPerElement: 8 };
+    }
+    const nodes = inst.grid ? inst.grid.columns * inst.grid.rows : (inst.stations ?? 0);
+    for (const what of quantitiesOf(header.kind)) {
+      for (let step = 0; step < inst.times.length; step++) yield { instance, what, step, length: nodes, bytesPerElement: 4 };
+    }
+  }
+}

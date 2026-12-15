@@ -165,17 +165,18 @@ harmonic currents — see `specs/utcef-specification.md` in `router-data`).
   `fork(URL, {serialization: 'advanced', execArgv: [], stderr inherited})`, one
   lazily started child, serial queue, killed after 60 s idle, exits on IPC
   `disconnect` and quietly on a broken channel, ref'd only while a job runs.
-  **Memory rule: nothing big in the plugin process.** Data is copied as small
-  messages (header; stations in pieces of 4096; values one step per message, in
-  pieces of <= 64 KB), the file comes back in 64 KB chunks with a window of 4
-  unacked (backpressure); a consumer that stops reading is cut off after 60 s
-  (the child is killed, the queue moves on), as is one that `break`s, `destroy()`s
-  or aborts. Each message's ArrayBuffer is freed only at a V8 collection and
-  glibc keeps the high-water mark, so a minor GC runs every 16 messages during a
-  job (`v8.setFlagsFromString('--expose-gc')` + `vm`; skipped if unavailable):
-  without it the plugin kept +30 MB per 12 MB of traffic, with it +6-9 MB
-  (docs/s100-bench.md, "Writer"). Never send a big buffer in one message.
-  A crash or any non-input error rejects the running job and replaces the child;
+  **Memory rule: nothing big serialized or allocated in the plugin process.**
+  IPC carries only small control messages (job header, run, start, error); the
+  data goes over a raw pipe (stdio fd 4): the job's typed arrays are written as
+  `Buffer` views (no copy, no serializer), the file comes back as the pipe's own
+  <= 64 KB reads, paused after 4 unread chunks (the kernel pipe then blocks the
+  child). A consumer that stops reading is cut off after 60 s (the child is
+  killed, the queue moves on), as is one that `break`s, `destroy()`s or aborts.
+  The plugin never changes V8 flags or calls GC. What is left: the result chunks
+  are garbage that glibc keeps as a high-water mark (about +10 MB after a few
+  writes with the stream form, more with the concatenating wrapper; see
+  docs/s100-bench.md, "Writer"). Never send a big buffer in one IPC message.
+  A crash or any child error rejects the running job and replaces the child;
   an `unavailable` answer fails all queued jobs at once. Unavailable (old Node:
   permanent; package missing or unloadable: cached 5 min) → `S100UnavailableError`
   (→ HTTP 501). Depth: optional `S111Data.depth`, default `heightOrDepth` 0 m

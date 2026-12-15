@@ -68,9 +68,8 @@ export type S100Instance = InstanceBase & ({ grid: S100Grid; stations?: undefine
  * still low a big buffer goes back to the OS when freed, many small ones do
  * not). Consumers must respect `byteOffset` / `length` and must not keep a
  * single step beyond the answer (it pins the whole buffer). The writer sends
- * one step per message (in pieces of at most 64 KB): with `advanced`
- * serialization a view's message holds only the view's own bytes, not its
- * backing buffer, so this costs nothing extra. Do not send a big buffer in one
+ * each step view to its child as raw bytes on a pipe (no serialization, no
+ * copy of the backing buffer); do not push a big buffer through an IPC
  * message: that raises the mmap threshold and the freed memory then stays in
  * the plugin's heap (see docs/s100-bench.md, "Writer").
  */

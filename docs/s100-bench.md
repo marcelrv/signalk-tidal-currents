@@ -216,50 +216,51 @@ freed memory kept by glibc (`malloc_trim` brought it back to 61). A big IPC
 buffer raises glibc's dynamic mmap threshold, after which large buffers come
 from the brk heap and fragment it.
 
-**What is done now** (`s100Writer.ts`): no big allocation in the parent in
-either direction. The job is sent as a small header, station coordinates in
-pieces of 4096 and the values one time step per message (pieces of at most 64
-KB; a step view serializes only its own bytes); the file comes back as 64 KB
-chunks with a window of 4 unacked, and `writeS111Stream` hands them to the
-consumer without concatenating (the largest message the parent sends is
-checked in a test: below 128 KB). That alone was **not** enough: even small
-messages leave memory behind, because each message's ArrayBuffer is freed only
-when V8 collects it and V8 collects external memory late; glibc keeps the
-high-water mark of all that garbage (an isolated test: 12 MB of 64 KB chunks
-received left +30 MB; with a minor GC every 16 messages, +1-2 MB). So a
-minor GC runs every 16 messages while a job is in flight (reached with
-`v8.setFlagsFromString('--expose-gc')`; skipped where that fails).
+**What is done** (`s100Writer.ts`). The plugin process never changes V8
+flags or forces a GC. Instead it allocates and serializes as little as
+possible:
 
-**Measured** (`node scripts/s111-size-sim/measure-writer-memory.mjs`, no
-`--expose-gc`; Linux). A fresh process per row. Answer: 65 × 65 grid, 337
-steps (3.8 MB file at the default precision); baseline RSS taken with the
-answer resident; one cycle = 3 writes then the child is killed; 3 s wait and
-GC, then RSS. "stream" consumes the chunks and discards them; "concat" is
-`writeS111File`. RSS in MB, before 70 in every row (control: no writer, 70-71 after).
+1. IPC carries only small control messages (the job header, `run`, `start`,
+   `error`); a test checks the largest is below 128 KB.
+2. The data goes over a separate raw pipe (stdio fd 4). The job's typed
+   arrays are written as `Buffer` views on the caller's own memory: no
+   serializer, no copy. (Chunked IPC messages, one time step each, still left
+   +30 MB: the serializer's buffers and each message's ArrayBuffer are garbage
+   that V8 frees late and glibc keeps as a high-water mark.)
+3. The file comes back as the pipe's own reads (at most 64 KB, each its own
+   small Buffer); after 4 unread chunks the socket is paused and the kernel
+   pipe blocks the child. `writeS111Stream` hands the chunks on without
+   concatenating.
 
-| mode   | cycles | peak | after (default malloc)  | peak | after (`MALLOC_MMAP_THRESHOLD_=131072`) |
-| ------ | ------ | ---- | ----------------------- | ---- | --------------------------------------- |
-| stream | 1      | 75   | 75                      | 75   | 74                                      |
-| stream | 5      | 80   | 80                      | 78   | 78                                      |
-| stream | 20     | 88   | 87                      | 90   | 88                                      |
-| concat | 1      | 86   | 75                      | 86   | 75                                      |
-| concat | 5      | 130  | 79                      | 105  | 75                                      |
-| concat | 20     | 143  | 143 (73 in another run) | 142  | 79                                      |
+**Measured** (`node scripts/s111-size-sim/measure-writer-memory.mjs`; Linux,
+default malloc, no tuning). A fresh process per row. Answer: 65 × 65 grid, 337
+steps (3.8 MB file at the default precision), built before the baseline;
+one cycle = 3 writes then the child is killed; 3 s wait and a forced GC (in the
+measuring script only), then RSS. "stream" consumes the chunks and discards them;
+"concat" is `writeS111File`. RSS in MB:
 
-For comparison the first fork version (one big message each way, no GC
-nudges): 169-176 MB after 2-20 cycles (reviewer), and the worker-thread
-version 126-139 MB.
+| mode                | cycles | before | peak | after |
+| ------------------- | ------ | ------ | ---- | ----- |
+| control (no writer) | 1      | 70     | 70   | 70    |
+| stream              | 1      | 69     | 77   | 81    |
+| stream              | 5      | 70     | 84   | 78    |
+| stream              | 20     | 70     | 85   | 85    |
+| concat              | 1      | 70     | 89   | 89    |
+| concat              | 5      | 70     | 95   | 95    |
+| concat              | 20     | 70     | 106  | 92    |
 
-**What remains, honestly:** the stream form leaves +5 MB after one cycle and
-about +10 and +17 MB after 5 and 20 cycles (about 0.6 MB per child
-start/cycle; not explained: handles, V8 heap growth and allocator
-fragmentation are all candidates). A cycle here is a fresh child per 3
-writes; the plugin starts one child per idle period, so 20 cycles means 20
-separate bursts of use. The concat wrapper holds the whole file plus its
-chunks and is noisy: one 20-cycle run stayed at 143 MB, another at 73; do not use it to
-serve files. `MALLOC_MMAP_THRESHOLD_` made no consistent difference once
-the messages are small, so no malloc tuning is recommended (and none is
-required of the Signal K server's environment).
+For comparison, the reviewer's first fork version (one big message each way):
+169-176 MB; the same chunked-IPC version without the raw pipe and without any GC
+help: about 100 MB (stream, 5 cycles); the worker-thread version: 126-139 MB.
+
+**What remains, honestly.** After a burst of writes the plugin process keeps
+about +8 to +15 MB with the stream form (+22 to +25 MB with the concatenating
+`writeS111File`, which also holds the whole file): the result chunks are
+garbage that glibc keeps as a high-water mark, and Node offers no way to read
+a child's pipe into a reused buffer without handing the consumer a chunk it
+may not copy. It does not grow with the number of cycles beyond that (78-85 MB
+from 5 to 20 cycles), and it is a plateau, not a leak. It is not zero. `MALLOC_MMAP_THRESHOLD_` is not part of these numbers and no
+tuning of the server's environment is required.
 
 Why a child process and not a worker thread: the reviewer measured that
 with a `worker_threads` Worker 40-45 MB stayed in the plugin process after

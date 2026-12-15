@@ -4,8 +4,8 @@
 // Does the writer leave memory behind in the PLUGIN process? Linux only (/proc).
 //
 //   npm run build
-//   node scripts/s111-size-sim/measure-writer-memory.mjs            # the whole table
-//   node scripts/s111-size-sim/measure-writer-memory.mjs <mode> <cycles>   # one run
+//   node --expose-gc scripts/s111-size-sim/measure-writer-memory.mjs            # the whole table
+//   node --expose-gc scripts/s111-size-sim/measure-writer-memory.mjs <mode> <cycles>   # one run
 //
 // Method (a fresh process per row): build one 65 x 65 grid x 337 steps answer
 // (speeds and directions as views on one shared buffer each, like the samplers
@@ -15,23 +15,20 @@
 // consumed in chunks and discarded: nothing big is ever held here).
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
-import { setFlagsFromString } from 'node:v8';
-import { runInNewContext } from 'node:vm';
 import { fileURLToPath } from 'node:url';
 
-// The measurement's own GCs; the writer finds its collector the same way (no --expose-gc needed).
-setFlagsFromString('--expose-gc');
-const gc = runInNewContext('gc');
+const gc = globalThis.gc; // the measurement's own GCs only; the plugin never calls GC (run with --expose-gc)
 const rss = () => Math.round(Number(fs.readFileSync('/proc/self/status', 'utf8').match(/^VmRSS:\s+(\d+) kB/m)[1]) / 1024);
 const [, , mode, cyclesArg] = process.argv;
 
 if (!mode) {
   const self = fileURLToPath(import.meta.url);
   const rows = [];
-  for (const env of [{}, { MALLOC_MMAP_THRESHOLD_: '131072' }]) {
+  for (const env of [{}]) {
+    // set MALLOC_MMAP_THRESHOLD_ in the environment to compare
     for (const m of ['control', 'concat', 'stream']) {
       for (const n of m === 'control' ? [1] : [1, 5, 20]) {
-        const r = spawnSync(process.execPath, [self, m, String(n)], { env: { ...process.env, ...env }, encoding: 'utf8' });
+        const r = spawnSync(process.execPath, ['--expose-gc', self, m, String(n)], { env: { ...process.env, ...env }, encoding: 'utf8' });
         console.log(
           `${env.MALLOC_MMAP_THRESHOLD_ ? 'MMAP_THRESHOLD=128K' : 'default malloc    '} ${r.stdout.trim()}${r.stderr ? ' ERR ' + r.stderr : ''}`,
         );
