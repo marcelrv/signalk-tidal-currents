@@ -54,6 +54,11 @@ export interface Grib2Field {
   values: Float64Array;
 }
 
+/** Scalar water level: discipline 10 (oceanographic), category 3 (surface properties), parameter 1 (sea surface height). */
+export function isWaterLevelField(f: Grib2Field): boolean {
+  return f.discipline === 10 && f.paramCategory === 3 && f.paramNumber === 1;
+}
+
 export interface Grib2ParseResult {
   fields: Grib2Field[];
   /** Human-readable reasons for any skipped messages/fields. */

@@ -21,7 +21,7 @@
 import * as fs from 'fs';
 import * as path from 'path';
 
-import { Grib2Field, Grib2Grid, GridCell, locateGridCell, parseGrib2, sampleGrid } from './grib2.js';
+import { Grib2Field, Grib2Grid, GridCell, isWaterLevelField, locateGridCell, parseGrib2, sampleGrid } from './grib2.js';
 import { CurrentSample, KNOTS_TO_MS } from './predict.js';
 import { listDataFilesRecursive } from './utcef.js';
 
@@ -105,7 +105,8 @@ function fieldDepth(f: Grib2Field): number | null {
   return null;
 }
 
-function sameGrid(a: Grib2Grid, b: Grib2Grid): boolean {
+/** Same grid geometry (shared with the water-level loader). */
+export function sameGrid(a: Grib2Grid, b: Grib2Grid): boolean {
   return (
     a.ni === b.ni &&
     a.nj === b.nj &&
@@ -318,7 +319,8 @@ export function loadGribDir(dir: string, cache?: GribFileCache): GribCurrentsDat
         for (const s of skipped) fileWarnings.push(`${name}: ${s}`);
         fileSlots = buildSlots(fields, name, fileWarnings);
         fileSlots.sort((a, b) => a.time - b.time);
-        if (fileSlots.length === 0 && fields.length > 0) {
+        // A file of ONLY water-level fields (S-104 input, read by gribwaterlevel.ts) is not an error here.
+        if (fileSlots.length === 0 && fields.length > 0 && !fields.every(isWaterLevelField)) {
           fileWarnings.push(`${name}: no ocean-current fields (discipline 10, category 1) found`);
         }
       } catch (e) {
