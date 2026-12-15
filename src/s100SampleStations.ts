@@ -45,7 +45,15 @@ import type { ApiState } from './api.js';
 import { BboxWrap, createResolveCtxForBox, normalizeLon } from './bbox.js';
 import { currentSampleAt, isVectorCapable } from './predict.js';
 import { OWN_TIME_DEPENDENT, OWN_WINS, claimAt, ownWinFor, stationReachKm } from './resolve.js';
-import { S100BudgetError, S100RequestError, S100Suggestion, S100_DEFAULT_BUDGET, S100_DEFAULT_YIELD_MS, abortError } from './s100Sample.js';
+import {
+  S100BudgetError,
+  S100RequestError,
+  S100Suggestion,
+  S100_DEFAULT_BUDGET,
+  S100_DEFAULT_YIELD_MS,
+  S100_MAX_STEPS,
+  abortError,
+} from './s100Sample.js';
 import { S100Dynamicity, S100Instance, S111Data, S111InstanceValues } from './s100Types.js';
 import { UtcefCurrentStation, utcefSampleAt } from './utcef.js';
 import type { IdxStation } from './harmonics.js';
@@ -152,6 +160,7 @@ export async function sampleS111Stations(state: ApiState, req: S100StationReques
   // Dataset of a UTCEF file: the first stack entry (priority order) that owns it, else a label from the file name.
   const utcefLabel = new Map<string, string>();
   const labelOf = (file: string | undefined): string => {
+    if (explicit) return source; // the caller named the dataset: two entries may own one file, the answer carries the requested id
     const key = file ?? '';
     let id = utcefLabel.get(key);
     if (id === undefined) {
@@ -188,7 +197,7 @@ export async function sampleS111Stations(state: ApiState, req: S100StationReques
     const index = ctx.legacyIndex!.index;
     const ranks = ranksIn(index, box).filter((r) => isVectorCapable(index.items[r]));
     if (ranks.length > 0) {
-      const datasetId = ctx.snapshot.find((l) => l.stack && l.type === 'harmonic')?.datasetId ?? 'legacy:harmonics';
+      const datasetId = explicit ? source : (ctx.snapshot.find((l) => l.stack && l.type === 'harmonic')?.datasetId ?? 'legacy:harmonics');
       groups.push({ datasetId, kind: 'station', ranks, items: index.items });
     }
   }
@@ -197,19 +206,19 @@ export async function sampleS111Stations(state: ApiState, req: S100StationReques
   const stations = groups.reduce((a, g) => a + g.ranks.length, 0);
   const steps = Math.floor((end - start) / stepMs) + 1;
   const total = stations * steps;
-  if (total > budget) {
+  if (total > budget || steps > S100_MAX_STEPS) {
     const sg: S100Suggestion = {};
     for (let m = 2; m <= 1 << 30; m *= 2) {
       const n = Math.floor((end - start) / (stepMs * m)) + 1;
-      if (stations * n <= budget) {
+      if (stations * n <= budget && n <= S100_MAX_STEPS) {
         sg.stepMs = stepMs * m;
         break;
       }
       if (n === 1) break; // a longer step cannot have fewer than one time
     }
-    const fit = Math.floor(budget / stations);
+    const fit = Math.min(Math.floor(budget / stations), S100_MAX_STEPS);
     if (fit >= 1) sg.end = start + (fit - 1) * stepMs;
-    throw new S100BudgetError(total, budget, sg);
+    throw new S100BudgetError(total, budget, sg, steps);
   }
 
   const counters: S100StationCounters = opts.counters ?? { predictions: 0, claims: 0, stations: 0, steps: 0, values: 0 };
@@ -262,11 +271,13 @@ export async function sampleS111Stations(state: ApiState, req: S100StationReques
           const s = utcefSampleAt(st as UtcefCurrentStation, t);
           sp[k] = s.speedKn;
           di[k] = s.direction;
+          if (di[k] >= 360) di[k] = 0; // the 0.1-degree rounding (or Float32) can reach 360
         } else {
           const s = currentSampleAt(ctx.harmonics!, st as IdxStation, t);
           if (!s || s.direction === null) continue;
           sp[k] = Math.abs(s.speedKn);
           di[k] = s.direction;
+          if (di[k] >= 360) di[k] = 0; // a flood/ebb direction of exactly 360
         }
         any[gi] = true;
       }

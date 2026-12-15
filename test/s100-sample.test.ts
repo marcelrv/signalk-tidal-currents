@@ -12,7 +12,7 @@ import { test } from 'node:test';
 import { ApiState, resolveVector } from '../dist/api.js';
 import { BboxWrap, parseBboxWrap } from '../dist/bbox.js';
 import { createGribSource } from '../dist/gribcurrents.js';
-import { S100BudgetError, S100RequestError, S100SampleCounters, sampleS111Grid } from '../dist/s100Sample.js';
+import { S100BudgetError, S100RequestError, S100SampleCounters, S100_MAX_STEPS, sampleS111Grid } from '../dist/s100Sample.js';
 import { S100Instance, S111Data, instanceNodes } from '../dist/s100Types.js';
 import { createUtcefSource } from '../dist/utcef.js';
 import { EncodeField } from './grib2-testutil.js';
@@ -446,8 +446,11 @@ test('claim pass and sea pass yield inside a step (fake clock)', async () => {
   };
   setImmediate(tick);
   let clock = 0;
-  await sampleS111Grid(state, { box: box('4,10,10,16'), ...WIN }, { yieldMs: 20, now: () => (clock += 100) });
-  running = false;
+  try {
+    await sampleS111Grid(state, { box: box('4,10,10,16'), ...WIN }, { yieldMs: 20, now: () => (clock += 100) });
+  } finally {
+    running = false;
+  }
   // sea pass 1 + claim pass 1 + step 1 + in-step chunk 1 (the claim pass used to run in one block)
   assert.ok(ticks >= 4, `ticks ${ticks}`);
 });
@@ -664,4 +667,59 @@ test('step arrays are views on ONE shared buffer per quantity with unchanged val
     assert.equal(arrs[0].buffer.byteLength, 4 * 9 * 4);
   }
   assertMatchesVector(state, out);
+});
+
+test('directions stay in [0, 360): a value just below 360 is written as 0', async () => {
+  const fine = (param: number, value: number): EncodeField => ({
+    ...uvFields(52.9, 4.9, 0.1, 3)[0],
+    param,
+    decScale: 9,
+    values: new Array(9).fill(value),
+  });
+  const state = stateOf({ 'a.grb2': [fine(2, -1e-8), fine(3, 1)] }, [{ id: 'A', files: ['a.grb2'] }]);
+  const out = await sampleS111Grid(state, { box: box('4.9,52.9,5.1,53.1'), ...WIN });
+  const di = out.values[0].directions[0];
+  assert.ok(di.length === 9 && Array.from(di).every((d) => d >= 0 && d < 360), Array.from(di).join());
+  assert.ok(Array.from(out.values[0].speeds[0]).every((x) => Math.abs(x - 1 / 0.514444) < 1e-3));
+});
+
+test('crossing box on a global 90 degree grid: columns from different parts are not joined into one run', async () => {
+  const f = (param: number): EncodeField => ({
+    param,
+    refTime: T0,
+    forecastHours: 0,
+    la1: 0,
+    lo1: 0,
+    dLat: 10,
+    dLon: 90,
+    ni: 4,
+    nj: 2,
+    values: new Array(8).fill(param === 2 ? 0.5 : 0.2),
+  });
+  const state = stateOf({ 'g.grb2': [f(2), f(3)] }, [{ id: 'G', files: ['g.grb2'] }]);
+  const out = await sampleS111Grid(state, { box: box('1,0,0,10'), start: T0, end: T0 });
+  assert.deepEqual(
+    out.instances.map((i) => [i.grid!.origin[0], i.grid!.columns]),
+    [
+      [90, 2], // 90, 180 (west part)
+      [-90, 2], // -90, 0 (east part)
+    ],
+  );
+});
+
+test('a window over the step cap is refused with a window suggestion that works', async () => {
+  const n = 2;
+  const hours = hoursTo(S100_MAX_STEPS + 1);
+  const state = stateOf({ 'a.grb2': series(52.9, 4.9, 0.1, n, hours, ramp(n, 0.4, 0.1), ramp(n, 0.1, 0.1)) }, [
+    { id: 'A', files: ['a.grb2'] },
+  ]);
+  const req = { box: box('4.9,52.9,5.0,53.0'), start: T0, end: T0 + (S100_MAX_STEPS + 1) * HOUR };
+  let err: S100BudgetError | undefined;
+  await sampleS111Grid(state, req, { budget: 1e9 }).catch((e) => (err = e));
+  assert.ok(err instanceof S100BudgetError);
+  assert.equal(err.steps, S100_MAX_STEPS + 1);
+  assert.match(err.message, /time steps/);
+  assert.equal(err.suggestion.end, T0 + (S100_MAX_STEPS - 1) * HOUR);
+  const ok = await sampleS111Grid(state, { ...req, end: err.suggestion.end! }, { budget: 1e9 });
+  assert.equal(ok.instances[0].times.length, S100_MAX_STEPS);
 });

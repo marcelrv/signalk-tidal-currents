@@ -59,6 +59,12 @@ import { S100Dynamicity, S100Instance, S111Data, S111InstanceValues } from './s1
 
 /** Default value budget: nodes x steps summed over all instances (about 32 MB of raw float32 pairs). Dirk's largest request (#19): about 3.5 x 3.5 degrees, 96 h, at the source's own steps. */
 export const S100_DEFAULT_BUDGET = 4_000_000;
+/**
+ * Max time steps of one instance, whatever the value budget says: one station at
+ * 1 s steps stays inside 4 M values yet means millions of views, event-loop turns
+ * and timestamps. 20,000 allows 96 h at 1 min and 7 d at 30 min.
+ */
+export const S100_MAX_STEPS = 20_000;
 /** Default time (ms) a chunk of sampling may run before the event loop gets a turn. */
 export const S100_DEFAULT_YIELD_MS = 20;
 
@@ -91,9 +97,15 @@ export class S100BudgetError extends Error {
     readonly values: number,
     readonly budget: number,
     readonly suggestion: S100Suggestion,
+    /** The largest step count of one instance, set when it is over {@link S100_MAX_STEPS}. */
+    readonly steps?: number,
   ) {
     super(
-      `request needs ${values} values, budget is ${budget}` +
+      (steps !== undefined && steps > S100_MAX_STEPS
+        ? `request needs ${steps} time steps in one instance, the limit is ${S100_MAX_STEPS}; `
+        : '') +
+        `request needs ${values} values, budget is ${budget}` +
+        (suggestion.stepMs ? `; try stepMs=${suggestion.stepMs}` : '') +
         (suggestion.stride ? `; try stride=${suggestion.stride}` : '') +
         (suggestion.end !== undefined ? `; or end=${new Date(suggestion.end).toISOString()}` : ''),
     );
@@ -182,7 +194,7 @@ const nodesOf = (p: Plan): number => p.ks.length * p.rows;
 
 /** Output columns of one grid for a box: [stored index, longitude] sorted by longitude, split into regularly spaced runs. */
 function columnRuns(g: GridSeries['grid'], box: BboxWrap, stride: number): Array<{ k: number; lon: number }[]> {
-  const found: { k: number; lon: number }[] = [];
+  const found: { k: number; lon: number; part: number }[] = [];
   const seenLon = new Set<number>();
   for (let k = 0; k < g.ni; k += stride) {
     const l360 = (((g.lon0 + k * g.di) % 360) + 360) % 360;
@@ -191,12 +203,12 @@ function columnRuns(g: GridSeries['grid'], box: BboxWrap, stride: number): Array
     if (seenLon.has(key)) continue;
     seenLon.add(key);
     const rep = l360 > 180 ? l360 - 360 : l360;
-    for (const part of box.parts) {
+    for (const [pi, part] of box.parts.entries()) {
       let lon = rep;
       // A node on the antimeridian is 180 unless the plain box starts at -180 and stops short of 180.
       if (lon === 180 && !box.crosses && part.west === -180 && part.east < 180) lon = -180;
       if (lon >= part.west - EPS && lon <= part.east + EPS) {
-        found.push({ k, lon });
+        found.push({ k, lon, part: pi });
         break;
       }
     }
@@ -204,10 +216,13 @@ function columnRuns(g: GridSeries['grid'], box: BboxWrap, stride: number): Array
   found.sort((a, b) => a.lon - b.lon);
   const runs: Array<{ k: number; lon: number }[]> = [];
   const gap = g.di * stride;
+  let lastPart = -1;
   for (const c of found) {
     const run = runs[runs.length - 1];
-    if (run && Math.abs(c.lon - run[run.length - 1].lon - gap) < 1e-6) run.push(c);
+    // A run never joins columns that came from different parts of a crossing box.
+    if (run && c.part === lastPart && Math.abs(c.lon - run[run.length - 1].lon - gap) < 1e-6) run.push(c);
     else runs.push([c]);
+    lastPart = c.part;
   }
   // Runs in box order, west to east from the box's west edge (a crossing box: the eastern-hemisphere side first).
   const rel = (run: Array<{ lon: number }>): number => (((run[0].lon - box.west) % 360) + 360) % 360;
@@ -259,15 +274,21 @@ function plansFor(layers: readonly CtxLayer[], box: BboxWrap, stride: number, st
   return plans;
 }
 
+const stepsOf = (plans: readonly Plan[]): number => plans.reduce((a, p) => Math.max(a, p.slotIdx.length), 0);
+/** Within the budget and the step cap (and not empty). */
+const fits = (plans: readonly Plan[], budget: number): boolean => {
+  const v = valuesOf(plans);
+  return v > 0 && v <= budget && stepsOf(plans) <= S100_MAX_STEPS;
+};
 const valuesOf = (plans: readonly Plan[]): number => plans.reduce((a, p) => a + nodesOf(p) * p.slotIdx.length, 0);
 
 function suggest(layers: readonly CtxLayer[], box: BboxWrap, stride: number, start: number, end: number, budget: number, plans: Plan[]) {
   const suggestion: S100Suggestion = {};
   for (let p = 1; p <= 1 << 20; p *= 2) {
     if (p <= stride) continue;
-    const v = valuesOf(plansFor(layers, box, p, start, end));
-    if (v === 0) break; // a coarser stride only has fewer nodes
-    if (v <= budget) {
+    const ps = plansFor(layers, box, p, start, end);
+    if (valuesOf(ps) === 0) break; // a coarser stride only has fewer nodes
+    if (fits(ps, budget)) {
       suggestion.stride = p;
       break;
     }
@@ -282,8 +303,7 @@ function suggest(layers: readonly CtxLayer[], box: BboxWrap, stride: number, sta
   let best = -1;
   while (lo <= hi) {
     const mid = (lo + hi) >> 1;
-    const v = valuesOf(plansFor(layers, box, stride, start, cand[mid]));
-    if (v > 0 && v <= budget) {
+    if (fits(plansFor(layers, box, stride, start, cand[mid]), budget)) {
       best = mid;
       lo = mid + 1;
     } else hi = mid - 1;
@@ -339,7 +359,8 @@ export async function sampleS111Grid(state: ApiState, req: S100SampleRequest, op
   const plans = plansFor(layers, box, stride, start, end);
   if (plans.length === 0) throw new S100RequestError('no GRIB nodes and times inside the requested box and window');
   const total = valuesOf(plans);
-  if (total > budget) throw new S100BudgetError(total, budget, suggest(layers, box, stride, start, end, budget, plans));
+  if (total > budget || stepsOf(plans) > S100_MAX_STEPS)
+    throw new S100BudgetError(total, budget, suggest(layers, box, stride, start, end, budget, plans), stepsOf(plans));
 
   const counters: S100SampleCounters = opts.counters ?? { claims: 0, layerProbes: 0, samples: 0, nodes: 0, values: 0, claimPasses: 0 };
   Object.assign(counters, { claims: 0, layerProbes: 0, samples: 0, nodes: 0, values: 0, claimPasses: 0 });
@@ -464,6 +485,7 @@ export async function sampleS111Grid(state: ApiState, req: S100SampleRequest, op
           const ms = Math.hypot(u, v);
           sp[n] = ms / KNOTS_TO_MS;
           di[n] = ms > 1e-6 ? (((Math.atan2(u, v) * RAD2DEG) % 360) + 360) % 360 : 0;
+          if (di[n] >= 360) di[n] = 0; // a value just below 360 rounds to 360 in Float32
           counters.samples++;
           any = true;
           datasetId ??= labelFor(slot.file);

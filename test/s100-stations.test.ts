@@ -8,6 +8,8 @@
 
 import { strict as assert } from 'node:assert';
 import { test } from 'node:test';
+import * as fs from 'node:fs';
+import * as os from 'node:os';
 import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -16,7 +18,7 @@ import { BboxWrap, parseBboxWrap } from '../dist/bbox.js';
 import { createGribSource } from '../dist/gribcurrents.js';
 import { loadHarmonicsDir } from '../dist/harmonics.js';
 import { resolveBuildCounts } from '../dist/resolve.js';
-import { S100BudgetError, S100RequestError } from '../dist/s100Sample.js';
+import { S100BudgetError, S100RequestError, S100_MAX_STEPS } from '../dist/s100Sample.js';
 import { S100StationCounters, sampleS111Stations } from '../dist/s100SampleStations.js';
 import { S111Data } from '../dist/s100Types.js';
 import { createUtcefSource } from '../dist/utcef.js';
@@ -210,8 +212,11 @@ test('abort rejects with AbortError; large station sets yield inside a step', as
   };
   setImmediate(tick);
   let clock = 0;
-  await sampleS111Stations(state, { box: bx, start: T0, end: T0 + HOUR, stepMs: HOUR }, { yieldMs: 20, now: () => (clock += 100) });
-  running = false;
+  try {
+    await sampleS111Stations(state, { box: bx, start: T0, end: T0 + HOUR, stepMs: HOUR }, { yieldMs: 20, now: () => (clock += 100) });
+  } finally {
+    running = false;
+  }
   // 3025 stations x 2 steps: 2 forced yields + about 6000 / 2048 chunk yields
   assert.ok(ticks >= 4, `ticks ${ticks}`);
 });
@@ -361,4 +366,85 @@ test('step arrays are views on ONE shared buffer per quantity', async () => {
     assert.equal(arrs[0].buffer.byteLength, 7 * 3 * 4);
   }
   assertMatchesVector(state, out, 'utcef');
+});
+
+test('the step cap refuses 1 s steps over a long window, whatever the value budget; the suggestions work', async () => {
+  const state = utcefState({ 'a.utcef': [['S1', 53.2, 5.2]] });
+  const req = { box: box('5,53,5.5,53.5'), start: T0, end: T0 + 30_000_000, stepMs: 1000 }; // 30,001 steps, 1 station
+  let err: S100BudgetError | undefined;
+  const counters = newCounters();
+  await sampleS111Stations(state, req, { counters }).catch((e) => (err = e));
+  assert.ok(err instanceof S100BudgetError);
+  assert.equal(err.steps, 30_001);
+  assert.equal(counters.predictions, 0);
+  assert.equal(err.suggestion.stepMs, 2000);
+  assert.equal(err.suggestion.end, T0 + (S100_MAX_STEPS - 1) * 1000);
+  const a = await sampleS111Stations(state, { ...req, stepMs: err.suggestion.stepMs });
+  assert.equal(a.instances[0].times.length, 15_001);
+  const b = await sampleS111Stations(state, { ...req, end: err.suggestion.end! });
+  assert.equal(b.instances[0].times.length, S100_MAX_STEPS);
+});
+
+test('directions stay in [0, 360): UTCEF just below 360 (rounds to 360) is written as 0', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sk-tc-dir-'));
+  try {
+    fs.writeFileSync(
+      path.join(dir, 'd.utcef'),
+      JSON.stringify({
+        metadata: { schema_version: '1.0.0' },
+        dataset: {
+          type: 'FeatureCollection',
+          features: [
+            {
+              type: 'Feature',
+              id: 'N',
+              geometry: { type: 'Point', coordinates: [5.2, 53.2] },
+              properties: {
+                prediction_method: 'harmonic_constituents_currents',
+                data_unit_speed: 'meters_per_second',
+                harmonic_constituents: { M2: { u_amplitude: 0, u_phase_g: 0, v_amplitude: 0, v_phase_g: 0 } },
+                mean_offset: { u_residual: -1e-8, v_residual: 1 },
+              },
+            },
+          ],
+        },
+      }),
+    );
+    const state: ApiState = { data: null, error: null, preferGrib: true, utcef: createUtcefSource(dir, 0) };
+    const out = await sampleS111Stations(state, { box: box('5,53,5.5,53.5'), ...WIN });
+    assert.ok(out.values[0].directions.every((a: Float32Array) => a[0] === 0));
+    assert.equal(resolveVector(state, 53.2, 5.2, T0)?.sample.direction, 360, 'the resolver itself reports 360 here');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+  // Legacy flood/ebb directions are normalised at parse time (360 reads as 0), so only the guard exists there.
+});
+
+test('an explicit source labels the instance with the requested id even when another entry owns the same file', async () => {
+  const state = utcefState({ 'a.utcef': SPECS });
+  state.datasetRank = () => [
+    { id: 'A', type: 'utcef', files: ['a.utcef'] },
+    { id: 'B', type: 'utcef', files: ['a.utcef'] },
+  ];
+  const merged = await sampleS111Stations(state, { box: box('5,53,5.5,53.5'), ...WIN });
+  assert.equal(merged.instances[0].datasetId, 'A');
+  const b = await sampleS111Stations(state, { box: box('5,53,5.5,53.5'), ...WIN, source: 'B' });
+  assert.deepEqual(
+    b.instances.map((i) => i.datasetId),
+    ['B'],
+  );
+  // Two harmonic entries: the legacy source has no per-file provenance, the answer still carries the requested one.
+  const legacy: ApiState = {
+    data: legacyData,
+    error: null,
+    preferGrib: true,
+    datasetRank: () => [
+      { id: 'H1', type: 'harmonic', files: [] },
+      { id: 'H2', type: 'harmonic', files: [] },
+    ],
+  };
+  const lb = await sampleS111Stations(legacy, { box: box('5,53,5.5,53.5'), ...WIN, source: 'H2' });
+  assert.equal(lb.instances[0].datasetId, 'H2');
+  const lm = await sampleS111Stations(legacy, { box: box('5,53,5.5,53.5'), ...WIN });
+  assert.equal(lm.instances[0].datasetId, 'H1');
 });
