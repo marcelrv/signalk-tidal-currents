@@ -12,7 +12,7 @@
  */
 
 import type { ApiState } from './api.js';
-import { CtxLayer, CtxOptions, ResolveCtx, createResolveCtx } from './resolve.js';
+import { CtxOptions, ResolveCtx, createResolveCtx } from './resolve.js';
 
 export interface Box {
   west: number;
@@ -41,8 +41,9 @@ export function normalizeLon(lon: number): number {
  * of 180 is read as -180, an east edge of -180 as 180). The full world is `-180,-90,180,90`.
  * Returns the box, or `{ error }` with a message for a 400 answer.
  */
-export function parseBboxWrap(raw: string): BboxWrap | { error: string } {
-  const tokens = String(raw ?? '').split(',');
+export function parseBboxWrap(raw: unknown): BboxWrap | { error: string } {
+  if (typeof raw !== 'string') return { error: 'bbox must be "west,south,east,north"' }; // e.g. a repeated query parameter
+  const tokens = raw.split(',');
   const nums = tokens.map((t) => (t.trim() === '' ? NaN : Number(t)));
   if (nums.length !== 4 || nums.some((n) => !Number.isFinite(n))) return { error: 'bbox must be "west,south,east,north"' };
   const [west, south, east, north] = nums;
@@ -70,17 +71,12 @@ export function parseBboxWrap(raw: string): BboxWrap | { error: string } {
   };
 }
 
-/** Which element of the snapshot a context layer came from: stack layers by their file set (unique object), type-rank layers by type. */
-const layerKey = (l: CtxLayer): object | string => l.files ?? l.type;
-
 /**
- * The resolve context for a (possibly crossing) box. A plain box is exactly
- * `createResolveCtx(state, maxKm, { bbox })`. A crossing box builds that
- * context for each part, so each part prunes with its own extent test, and
- * keeps a layer when it can reach either part: `layers` is the union in
- * priority order (a GRIB layer keeps the union of its series that reach
- * either part). `fullLayers` and the rest are those of an unpruned context,
- * so position-independent decisions (`ownWin`) are unaffected.
+ * The resolve context for a (possibly crossing) box: ONE `createResolveCtx`
+ * call. The resolver's 10-degree extent buckets wrap modulo 360, so a
+ * crossing box is passed as `east + 360` (west..east+360 spans less than 360
+ * degrees) and keeps exactly the layers that reach either side. A plain box is
+ * `createResolveCtx(state, maxKm, { bbox })` unchanged.
  */
 export function createResolveCtxForBox(
   state: ApiState,
@@ -88,21 +84,6 @@ export function createResolveCtxForBox(
   box: BboxWrap,
   opts: Pick<CtxOptions, 'legacy'> = {},
 ): ResolveCtx {
-  const ctxs = box.parts.map((bbox) => createResolveCtx(state, maxStationKm, { ...opts, bbox }));
-  const first = ctxs[0];
-  if (ctxs.length === 1) return first;
-  const layers: CtxLayer[] = [];
-  for (const full of first.fullLayers) {
-    const key = layerKey(full);
-    const hits = ctxs.map((c) => c.layers.find((l) => layerKey(l) === key)).filter((l): l is CtxLayer => l !== undefined);
-    if (hits.length === 0) continue;
-    if (!full.series) {
-      layers.push(hits[0]);
-      continue;
-    }
-    const keep = new Set(hits.flatMap((h) => h.series!));
-    const series = full.series.filter((s) => keep.has(s));
-    layers.push(series.length === full.series.length ? full : { ...full, series });
-  }
-  return { ...first, layers };
+  const { west, south, east, north } = box;
+  return createResolveCtx(state, maxStationKm, { ...opts, bbox: { west, south, east: box.crosses ? east + 360 : east, north } });
 }

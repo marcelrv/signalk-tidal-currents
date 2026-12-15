@@ -56,6 +56,9 @@ test('parseBboxWrap: ±180 edges are the same meridian and never produce an empt
 
 test('parseBboxWrap: invalid input gives an error message', () => {
   assert.match(err(''), /west,south,east,north/);
+  for (const bad of [['1,2,3,4', '1,2,3,4'], undefined, null, 5, {}]) {
+    assert.match((parseBboxWrap(bad) as { error: string }).error, /west,south,east,north/);
+  }
   assert.match(err('1,2,3'), /west,south,east,north/);
   assert.match(err('1,2,3,4,5'), /west,south,east,north/);
   assert.match(err('a,2,3,4'), /west,south,east,north/);
@@ -144,4 +147,28 @@ test('createResolveCtxForBox: a plain box equals createResolveCtx with that bbox
   const wrap = createResolveCtxForBox(state, 50, ok('172,-16,-173,-15'));
   assert.equal(wrap.layers[0].series!.length, 2);
   assert.equal(createResolveCtxForBox(state, 50, ok('-174,-16,-173,-15')).layers[0].series!.length, 1);
+});
+
+test('createResolveCtxForBox: GRIB stored 0-360 across 180 is pruned right for crossing boxes, in one resolver call', () => {
+  const grib = createGribSource(
+    gribDirOf({
+      // 10 columns from lon 175 to 184 (= -176): straddles the antimeridian.
+      'straddle.grb2': uvFields(-15.9, 175, 1, 10),
+      'far.grb2': uvFields(-15.9, 10, 1, 10),
+    }),
+    0,
+  );
+  const state: ApiState = { data: null, error: null, grib, preferGrib: true };
+  const files = (raw: string) =>
+    createResolveCtxForBox(state, 50, ok(raw))
+      .layers.filter((l) => l.type === 'grib2')
+      .flatMap((l) => l.series!.flatMap((s) => s.files));
+  assert.deepEqual(files('178,-20,-175,-10'), ['straddle.grb2']);
+  assert.deepEqual(files('170,-20,-178,-10'), ['straddle.grb2']);
+  assert.deepEqual(files('-179,-20,-177,-10'), ['straddle.grb2'], 'west side only (184 = -176)');
+  assert.deepEqual(files('-150,-20,-100,-10'), [], 'west of the grid');
+  assert.deepEqual(files('150,-20,160,-10'), []);
+  assert.deepEqual(files('5,-20,15,-10'), ['far.grb2']);
+  // A box crossing the antimeridian far from both grids keeps neither.
+  assert.deepEqual(files('100,50,-100,60'), []);
 });
