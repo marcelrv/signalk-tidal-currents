@@ -55,16 +55,11 @@ import type { Grib2Grid } from './grib2.js';
 import { GridSeries, TimeDependence, bracketIndex, gribSeriesDefinedAt } from './gribcurrents.js';
 import { KNOTS_TO_MS } from './predict.js';
 import { CtxLayer, claimAt, stationReachKm } from './resolve.js';
-import { S100Dynamicity, S100Instance, S111Data, S111InstanceValues } from './s100Types.js';
+import { S100Dynamicity, S100Instance, S100_MAX_STEPS, S111Data, S111InstanceValues } from './s100Types.js';
 
 /** Default value budget: nodes x steps summed over all instances (about 32 MB of raw float32 pairs). Dirk's largest request (#19): about 3.5 x 3.5 degrees, 96 h, at the source's own steps. */
 export const S100_DEFAULT_BUDGET = 4_000_000;
-/**
- * Max time steps of one instance, whatever the value budget says: one station at
- * 1 s steps stays inside 4 M values yet means millions of views, event-loop turns
- * and timestamps. 20,000 allows 96 h at 1 min and 7 d at 30 min.
- */
-export const S100_MAX_STEPS = 20_000;
+export { S100_MAX_STEPS };
 /** Default time (ms) a chunk of sampling may run before the event loop gets a turn. */
 export const S100_DEFAULT_YIELD_MS = 20;
 

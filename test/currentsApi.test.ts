@@ -12,6 +12,7 @@
 import { strict as assert } from 'node:assert';
 import { test } from 'node:test';
 import * as fs from 'node:fs';
+import * as http from 'node:http';
 import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -286,5 +287,81 @@ test('plugin: deleting the harmonic files through the manager clears state.data 
     assert.equal((await rejection(api.findStations(53.2, 5.2))).status, 503, 'the deleted stations are gone at once');
   } finally {
     plugin.stop();
+  }
+});
+
+test('plugin: a download finishing after stop() does not touch the stopped plugin', async () => {
+  const dataDir = fs.mkdtempSync(path.join(ROOT, 'plugin-'));
+  for (const f of ['HARMONIC', 'HARMONIC.IDX']) fs.copyFileSync(path.join(FIXTURES, f), path.join(dataDir, f));
+  const content = http.createServer((_req, res) => {
+    setTimeout(() => {
+      res.writeHead(200, { 'Content-Length': '5' });
+      res.end('hello');
+    }, 150);
+  });
+  await new Promise<void>((r) => content.listen(0, '127.0.0.1', r));
+  const port = (content.address() as { port: number }).port;
+  fs.writeFileSync(
+    path.join(dataDir, 'catalog-cache.json'),
+    JSON.stringify({
+      fetchedAt: new Date().toISOString(),
+      document: {
+        catalog_schema_version: '1.0.0',
+        version: 1,
+        generated: new Date().toISOString(),
+        source_count: 1,
+        sources: [
+          {
+            id: 'late',
+            source: 'test',
+            type: 'utcef',
+            name: 'Late',
+            description: '',
+            contributor: 'Test',
+            url: `http://127.0.0.1:${port}`,
+            tags: [],
+            region: {
+              name: 'T',
+              bounding_box: { min_lat: 0, min_lon: 0, max_lat: 1, max_lon: 1 },
+              boundary_geometry: { type: 'Polygon', coordinates: [] },
+            },
+            update_check: { method: 'sha256', last_checked: new Date().toISOString() },
+            files: [{ filename: 'late.utcef', url: `http://127.0.0.1:${port}/f`, size_bytes: 5 }],
+          },
+        ],
+      },
+    }),
+  );
+  const statusCalls: string[] = [];
+  const app = {
+    emitPropertyValue: () => {},
+    setPluginStatus: (m: string) => statusCalls.push(`status:${m}`),
+    setPluginError: (m: string) => statusCalls.push(`error:${m}`),
+    handleMessage: () => {},
+  };
+  const plugin = pluginConstructor(app);
+  const handlers = new Map<string, (req: any, res: any) => void>();
+  const reg = (m: string) => (p: string, h: (req: any, res: any) => void) => void handlers.set(`${m} ${p}`, h);
+  const group = { get: reg('GET'), post: reg('POST'), put: reg('PUT'), delete: reg('DELETE') };
+  plugin.registerWithRouter({ ...group, access: () => group } as any);
+  plugin.start({ dataDir, publishDelta: false, catalogUrl: `http://127.0.0.1:${port}/catalog.json` });
+  try {
+    const job: any = await new Promise((resolve) => {
+      const res: any = { status: () => res, json: resolve };
+      handlers.get('POST /downloads')!({ params: {}, query: {}, body: { sourceId: 'late' } }, res);
+    });
+    assert.ok(job.id);
+    plugin.stop();
+    const after = statusCalls.length;
+    await new Promise((r) => setTimeout(r, 600)); // the job completes (after stop)
+    const files = fs.readdirSync(dataDir, { recursive: true }).map(String);
+    assert.ok(
+      files.some((f) => f.endsWith('late.utcef')),
+      `premise: the download did finish (${files.join(', ')})`,
+    );
+    assert.deepEqual(statusCalls.slice(after), [], 'no status update on a stopped plugin');
+  } finally {
+    plugin.stop();
+    content.close();
   }
 });

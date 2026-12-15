@@ -108,10 +108,11 @@ export function loadWaterLevelDir(dir: string): WaterLevelData | null {
   for (const name of entries) {
     try {
       const { fields, skipped } = parseGrib2(fs.readFileSync(path.join(dir, name)));
-      // Skipped messages count even when the file yields no water-level field (a truncated file loses its fields too);
-      // a clean current-only file has none, so it stays silent.
-      for (const s of skipped) warnings.push(`${name}: ${s}`);
-      if (!fields.some(isWaterLevelField)) continue; // a current file: not ours
+      const isLevel = fields.some(isWaterLevelField);
+      // A file that yields no water-level field keeps the skipped messages only when it yields nothing at all (an
+      // undecodable file) or they are truncation reasons; a current file's other skips are the current loader's to report.
+      for (const s of skipped) if (isLevel || fields.length === 0 || /truncated/.test(s)) warnings.push(`${name}: ${s}`);
+      if (!isLevel) continue; // a current file: not ours
       const fileSlots = buildLevelSlots(fields, name);
       if (fileSlots.length === 0) {
         warnings.push(`${name}: no usable water-level fields (surface level, discipline 10, category 3, parameter 1) found`);

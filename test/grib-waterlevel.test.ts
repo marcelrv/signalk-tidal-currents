@@ -173,3 +173,21 @@ test('water level: skipped messages of a truncated file warn even though it yiel
   );
   assert.ok(!data.warnings.some((w) => w.startsWith('cur.grb2')), data.warnings.join('\n'));
 });
+
+test('water level: a current file whose parser skipped an unsupported message does not repeat that warning here', () => {
+  const dir = gribDirOf({ 'ok.grb2': [level(0, 2)], 'cur.grb2': uvFields(52.9, 4.9, 0.1, 5) });
+  // An edition-1 message appended to a valid current file: the parser skips it with a reason.
+  const extra = Buffer.alloc(16);
+  extra.write('GRIB', 0, 'latin1');
+  extra[6] = 10;
+  extra[7] = 1;
+  extra.writeBigUInt64BE(16n, 8);
+  fs.appendFileSync(path.join(dir, 'cur.grb2'), extra);
+  const cur = loadGribDir(dir)!;
+  assert.ok(
+    cur.warnings.some((w) => w.startsWith('cur.grb2') && w.includes('edition')),
+    `premise: ${cur.warnings.join('\n')}`,
+  );
+  const data = loadWaterLevelDir(dir)!;
+  assert.ok(!data.warnings.some((w) => w.startsWith('cur.grb2')), data.warnings.join('\n'));
+});

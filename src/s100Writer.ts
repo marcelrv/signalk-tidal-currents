@@ -50,7 +50,7 @@ import { join } from 'node:path';
 import type { Writable } from 'node:stream';
 import { serialize } from 'node:v8';
 
-import { instanceNodes, type S100Instance, type S104Data, type S111Data } from './s100Types.js';
+import { S100_MAX_STEPS, instanceNodes, type S100Instance, type S104Data, type S111Data } from './s100Types.js';
 import {
   CHUNK_BYTES,
   DIR_PREFIX,
@@ -72,9 +72,6 @@ export const DEFAULT_STALL_MS = 60_000;
 export const VERDICT_RETRY_MS = 5 * 60_000;
 
 /** The writer cannot be used here: Node too old or `@dirkwa/s-100` not installed/loadable. Becomes HTTP 501. */
-/** Most times one instance may carry (the header travels over IPC, so it must stay small). */
-export const MAX_TIMES = 20_000;
-
 export class S100UnavailableError extends Error {
   constructor(message: string) {
     super(message);
@@ -228,6 +225,9 @@ class StreamImpl implements S100FileStream {
         .close()
         .catch(() => undefined)
         .then(() => discard(this.job));
+    // An open still in flight closes its own handle once it lands (see handle()); delete the directory only after that,
+    // or Windows cannot remove the file it has just opened.
+    else if (this.opening) void this.opening.catch(() => undefined).then(() => discard(this.job));
     else discard(this.job);
   }
   private finishOk(): void {
@@ -235,16 +235,25 @@ class StreamImpl implements S100FileStream {
     clearTimeout(this.stallTimer);
     this.release();
   }
+  private opening: Promise<unknown> | undefined;
   private async handle(): Promise<Awaited<ReturnType<typeof open>>> {
     if (this.fh) return this.fh;
-    const fh = await open(this.path, 'r');
-    if (this.finished) {
-      // destroyed while opening: nobody will close it later, so do it here (callers check `finished`)
-      await fh.close().catch(() => undefined);
+    const p = (async () => {
+      const fh = await open(this.path, 'r');
+      if (this.finished) {
+        // destroyed while opening: nobody will close it later, so do it here (callers check `finished`)
+        await fh.close().catch(() => undefined);
+      } else {
+        this.fh = fh;
+      }
       return fh;
+    })();
+    this.opening = p;
+    try {
+      return await p;
+    } finally {
+      if (this.opening === p) this.opening = undefined;
     }
-    this.fh = fh;
-    return fh;
   }
   private truncated(): Error {
     return new Error(`S-100 writer: the result file is shorter than announced (${this.pos} of ${this.size} bytes)`);
@@ -374,7 +383,8 @@ function headerInstances(instances: S100Instance[]): JobHeader['instances'] {
 /** The shape the child will check again; refusing here costs no child start. */
 function validate(data: S111Data | S104Data, quantities: Quantity[]): void {
   for (const [k, inst] of data.instances.entries())
-    if (inst.times.length > MAX_TIMES) throw new Error(`instance ${k}: ${inst.times.length} times, at most ${MAX_TIMES} are accepted`);
+    if (inst.times.length > S100_MAX_STEPS)
+      throw new Error(`instance ${k}: ${inst.times.length} times, at most ${S100_MAX_STEPS} are accepted`);
   if (data.values.length !== data.instances.length) throw new Error('values and instances differ in length');
   data.instances.forEach((inst, k) => {
     const n = instanceNodes(inst);
@@ -715,29 +725,48 @@ export const s100WriterTestHooks = {
  */
 export async function pipeS100Stream(stream: S100FileStream, dest: Writable): Promise<void> {
   let gone: Error | undefined;
+  let wake!: () => void;
+  // Settles when the destination fails or closes: a write whose callback never comes (a destroyed Writable) must not hang us.
+  const goneP = new Promise<void>((resolve) => (wake = resolve));
   const onGone = (err?: Error): void => {
     gone ??= err ?? new Error('S-100 stream destination closed early');
     stream.destroy();
+    wake();
   };
-  dest.once('error', onGone);
-  dest.once('close', () => {
+  const onError = (err: Error): void => onGone(err);
+  const onClose = (): void => {
     if (!dest.writableFinished) onGone();
-  });
+  };
+  dest.once('error', onError);
+  dest.once('close', onClose);
   try {
-    for await (const chunk of stream) {
-      if (gone) break;
-      await new Promise<void>((resolve, reject) => {
-        dest.write(chunk, (err) => (err ? reject(err) : resolve()));
-      }).catch((err: unknown) => {
-        onGone(err instanceof Error ? err : new Error(String(err)));
-      });
-      if (gone) break;
+    try {
+      for await (const chunk of stream) {
+        if (gone) break;
+        const written = new Promise<void>((resolve, reject) => {
+          dest.write(chunk, (err) => (err ? reject(err) : resolve()));
+        });
+        written.catch(() => undefined); // a rejection that lost the race below is not unhandled
+        await Promise.race([written, goneP]).catch((err: unknown) => {
+          onGone(err instanceof Error ? err : new Error(String(err)));
+        });
+        if (gone) break;
+      }
+    } finally {
+      stream.destroy();
     }
+    if (gone) throw gone;
+    await Promise.race([
+      new Promise<void>((resolve, reject) => {
+        dest.end((err?: Error | null) => (err ? reject(err) : resolve()));
+      }),
+      goneP.then(() => {
+        throw gone;
+      }),
+    ]);
   } finally {
-    stream.destroy();
+    // Leave no listener behind: a later error on the destination must not be swallowed by this finished copy.
+    dest.off('error', onError);
+    dest.off('close', onClose);
   }
-  if (gone) throw gone;
-  await new Promise<void>((resolve, reject) => {
-    dest.end((err?: Error | null) => (err ? reject(err) : resolve()));
-  });
 }

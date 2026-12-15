@@ -12,11 +12,10 @@ import { fileURLToPath } from 'node:url';
 import { setTimeout as sleep } from 'node:timers/promises';
 
 import { CHUNK_BYTES, DIR_PREFIX, OUT_FILE } from '../dist/s100WriterProtocol.js';
-import { S100Dynamicity, type S104Data, type S111Data } from '../dist/s100Types.js';
+import { S100Dynamicity, S100_MAX_STEPS, type S104Data, type S111Data } from '../dist/s100Types.js';
 import {
   pipeS100Stream,
   s100WriterAvailable,
-  MAX_TIMES,
   VERDICT_RETRY_MS,
   S100UnavailableError,
   s100WriterTestHooks as hooks,
@@ -539,10 +538,10 @@ test('destroy() while the first read is opening the file closes the handle that 
   await hooks.reset();
 });
 
-test('an instance with more than MAX_TIMES times is an input error and starts no child', async () => {
+test('an instance with more than S100_MAX_STEPS times is an input error and starts no child', async () => {
   await useStub();
   const d = tiny(2);
-  d.instances[0].times = new Array<number>(MAX_TIMES + 1).fill(0);
+  d.instances[0].times = new Array<number>(S100_MAX_STEPS + 1).fill(0);
   await assert.rejects(writeS111File(d), /at most/);
   assert.equal(hooks.stats().childrenStarted, 0);
   await hooks.reset();
@@ -805,4 +804,43 @@ test('no cost: importing dist/index.js loads neither s100Writer nor @dirkwa/s-10
   assert.ok(seen.length > 10, 'the probe saw the module graph');
   assert.ok(!seen.some((u) => /s100Writer/.test(u)), 's100Writer not loaded');
   assert.ok(!seen.some((u) => /@dirkwa|h5wasm|wasmoon|xslt-processor/.test(u)), 'no writer package loaded');
+});
+
+test('pipeS100Stream: a destination destroyed while a write is pending (no callback ever) rejects instead of hanging', async () => {
+  await useStub();
+  const stuck = new Writable({
+    write() {
+      /* never calls back */
+    },
+  });
+  stuck.on('error', () => undefined);
+  setTimeout(() => stuck.destroy(), 50);
+  await assert.rejects(pipeS100Stream(await writeS111Stream(tiny(11)), stuck), /closed early/);
+  await tmpEmpty('a stuck destination');
+  await hooks.reset();
+});
+
+test('pipeS100Stream: no listeners are left on the destination after a clean pipe', async () => {
+  await useStub();
+  const sink = new Writable({
+    write(_c, _e, cb) {
+      cb();
+    },
+  });
+  await pipeS100Stream(await writeS111Stream(tiny(12)), sink);
+  assert.equal(sink.listenerCount('error'), 0);
+  assert.equal(sink.listenerCount('close'), 0);
+  await tmpEmpty('a clean pipe');
+  await hooks.reset();
+});
+
+test('a stream destroyed while its file is still opening is cleaned up once the open has settled', async () => {
+  await useStub();
+  const stream = await writeS111Stream(tiny(13));
+  const it = stream[Symbol.asyncIterator]();
+  const first = it.next(); // starts the open
+  stream.destroy(); // before the open lands
+  await first.catch(() => undefined);
+  await tmpEmpty('a destroy during open');
+  await hooks.reset();
 });

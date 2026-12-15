@@ -111,6 +111,15 @@ export interface S104Data {
   values: S104InstanceValues[];
 }
 
+/**
+ * Max time steps of one instance, whatever the value budget says: one station at
+ * 1 s steps stays inside 4 M values yet means millions of views, event-loop turns
+ * and timestamps, and the writer's header (which travels over IPC) must stay small.
+ * 20,000 allows 96 h at 1 min and 7 d at 30 min. The samplers refuse above it and
+ * the writer rejects an instance with more times.
+ */
+export const S100_MAX_STEPS = 20_000;
+
 /** Writer options with the defaults from docs/s100-design.md. */
 export const S111_PRECISION = { speed: 0.01, direction: 1 } as const;
 export const S104_PRECISION = 0.01;

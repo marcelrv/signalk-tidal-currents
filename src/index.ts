@@ -111,6 +111,7 @@ function pluginConstructor(app: any) {
   let timer: ReturnType<typeof setInterval> | null = null;
   let catalogRefreshTimer: ReturnType<typeof setInterval> | null = null;
   let autoDownload: AutoDownloadController | null = null;
+  let unsubscribeAnyDone: (() => void) | null = null;
   const state: ApiState = { data: null, error: 'not started' };
   let mountedV2 = false;
   let deltaPublished = false;
@@ -364,6 +365,7 @@ function pluginConstructor(app: any) {
       // recheck of all three + a status refresh the moment ANY job succeeds
       // or a dataset is deleted.
       const onDataChanged = () => {
+        if (!running) return; // a job finishing after stop() must not reload data or touch the status of a stopped plugin
         // Legacy harmonics have no reload throttle of their own: make state.data match the files on disk
         // (a deleted pair clears it, a downloaded one loads it), but only when the pair changed.
         if (harmonicStamp() !== loadedStamp) attemptLoad();
@@ -372,7 +374,8 @@ function pluginConstructor(app: any) {
         invalidateRank();
         updateStatus();
       };
-      downloadEngine.onAnyDone((job) => {
+      unsubscribeAnyDone?.();
+      unsubscribeAnyDone = downloadEngine.onAnyDone((job) => {
         if (job.state !== 'done') return;
         onDataChanged();
       });
@@ -559,6 +562,8 @@ function pluginConstructor(app: any) {
 
     stop() {
       running = false;
+      unsubscribeAnyDone?.();
+      unsubscribeAnyDone = null;
       // A manager delete after stop must not refresh the status over 'Stopped'.
       mgr.onDataChanged = undefined;
       if (timer) {
