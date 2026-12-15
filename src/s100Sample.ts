@@ -292,6 +292,8 @@ function suggest(layers: readonly CtxLayer[], box: BboxWrap, stride: number, sta
   }
   // Latest end that fits at the requested stride: candidates are the slot times after `start`; the value count
   // (bracketing slots included, via plansFor) never decreases with the end, so binary search.
+  // Known limitation: this suggested shorter end is a planned-work bound (slot times of the planned series). In rare
+  // overlapping-grid cases the retry with it can still yield no values; to be handled with the /s111 endpoint (subproject 6).
   const cand = [...new Set(plans.flatMap((pl) => pl.series.slots.map((sl) => sl.time)))]
     .filter((t) => t >= start && t <= end)
     .sort((a, b) => a - b);
@@ -386,8 +388,11 @@ export async function sampleS111Grid(state: ApiState, req: S100SampleRequest, op
 
   const instances: S100Instance[] = [];
   const values: S111InstanceValues[] = [];
+  /** Depth (m below the surface) of every slot that contributed a value to an emitted instance. */
+  const depths = new Set<number>();
 
   for (const plan of plans) {
+    const planDepths = new Set<number>();
     const { series, layer } = plan;
     const g = series.grid;
     const cols = plan.ks.length;
@@ -457,6 +462,7 @@ export async function sampleS111Grid(state: ApiState, req: S100SampleRequest, op
     const allDi = new Float32Array(nodes * plan.slotIdx.length).fill(NaN);
     let any = false;
     for (const si of plan.slotIdx) {
+      let slotAny = false;
       await turn(true);
       const slot = series.slots[si];
       const t = slot.time;
@@ -487,6 +493,7 @@ export async function sampleS111Grid(state: ApiState, req: S100SampleRequest, op
           if (di[n] >= 360) di[n] = 0; // a value just below 360 rounds to 360 in Float32
           counters.samples++;
           any = true;
+          slotAny = true;
           datasetId ??= labelFor(slot.file);
         }
         chunk += cols;
@@ -495,18 +502,23 @@ export async function sampleS111Grid(state: ApiState, req: S100SampleRequest, op
           await turn(false);
         }
       }
+      if (slotAny) planDepths.add(slot.depth);
       times.push(t);
       speeds.push(sp);
       directions.push(di);
     }
     if (!any) continue; // shadowed by higher-priority sources (or all land) over the whole window
+    for (const d of planDepths) depths.add(d);
+    // A single node row / column has no spacing of its own: report a positive one without moving the node.
+    const dLon = Math.abs(g.di * stride) || Math.abs(g.dj * stride) || 1;
+    const dLat = Math.abs(g.dj * stride) || Math.abs(g.di * stride) || 1;
     instances.push({
       datasetId: datasetId!,
       dataDynamicity: S100Dynamicity.HydrodynamicForecast,
       times,
       grid: {
         origin: [plan.lons[0], lat(0)],
-        spacing: [g.di * stride, g.dj * stride],
+        spacing: [cols > 1 ? g.di * stride : dLon, plan.rows > 1 ? g.dj * stride : dLat],
         columns: cols,
         rows: plan.rows,
       },
@@ -517,5 +529,17 @@ export async function sampleS111Grid(state: ApiState, req: S100SampleRequest, op
   if (instances.length === 0) throw new S100RequestError('no GRIB values inside the requested box and window');
   counters.claims = ctx.counters.claims;
   counters.layerProbes = ctx.counters.layerProbes;
-  return { issued: Date.now(), layout: 'grid', instances, values };
+  // One depth per file (S-111 root attribute): a subsurface field is not written as surface, mixed depths are refused.
+  if (depths.size > 1)
+    throw new S100RequestError(
+      `the requested box and window mix current depths (${[...depths].sort((a, b) => a - b).join(', ')} m); request a window or source with a single depth`,
+    );
+  const [depth] = depths;
+  return {
+    issued: Date.now(),
+    ...(depth !== undefined && depth > 0 ? { depth: { kind: 'heightOrDepth' as const, depth, verticalDatum: 3 } } : {}),
+    layout: 'grid',
+    instances,
+    values,
+  };
 }

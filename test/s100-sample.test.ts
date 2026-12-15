@@ -16,7 +16,7 @@ import { S100BudgetError, S100RequestError, S100SampleCounters, S100_MAX_STEPS, 
 import { S100Instance, S111Data, instanceNodes } from '../dist/s100Types.js';
 import { createUtcefSource } from '../dist/utcef.js';
 import { EncodeField } from './grib2-testutil.js';
-import { HOUR, T0, gribDirOf, uvFields, writeUtcefDir } from './grid-testutil.js';
+import { HOUR, T0, fld, gribDirOf, uvFields, writeUtcefDir } from './grid-testutil.js';
 
 const box = (raw: string): BboxWrap => {
   const b = parseBboxWrap(raw);
@@ -722,4 +722,40 @@ test('a window over the step cap is refused with a window suggestion that works'
   assert.equal(err.suggestion.end, T0 + (S100_MAX_STEPS - 1) * HOUR);
   const ok = await sampleS111Grid(state, { ...req, end: err.suggestion.end! }, { budget: 1e9 });
   assert.equal(ok.instances[0].times.length, S100_MAX_STEPS);
+});
+
+/** Same as `series`, with a depth level (surface type 160) on every field. */
+const atDepth = (fields: ReturnType<typeof series>, m: number) => fields.map((f) => ({ ...f, surfaceType: 160, surfaceValue: m }));
+
+test('depth: subsurface fields at one depth set S111Data.depth, surface data leaves it unset', async () => {
+  const f = (m?: number) => {
+    const s = series(52.9, 4.9, 0.1, 7, [0, 1, 2], ramp(7, 0.2, 0.03), ramp(7, -0.1, 0.02));
+    return m === undefined ? s : atDepth(s, m);
+  };
+  const deep = await sampleS111Grid(stateOf({ 'a.grb2': f(10) }), { box: W, ...WIN });
+  assert.deepEqual(deep.depth, { kind: 'heightOrDepth', depth: 10, verticalDatum: 3 });
+  assert.equal((await sampleS111Grid(stateOf({ 'a.grb2': f() }), { box: W, ...WIN })).depth, undefined);
+  assert.equal((await sampleS111Grid(stateOf({ 'a.grb2': f(0) }), { box: W, ...WIN })).depth, undefined, 'a 0 m level is the surface');
+});
+
+test('depth: mixed depths within one series are refused', async () => {
+  const mk = (h: number[], m: number) => atDepth(series(52.9, 4.9, 0.1, 7, h, ramp(7, 0.2, 0.03), ramp(7, -0.1, 0.02)), m);
+  // Same file and grid, so ONE series whose slots 0-1 are at 10 m and slot 2 at 20 m.
+  const state = stateOf({ 'a.grb2': [...mk([0, 1], 10), ...mk([2], 20)] });
+  await assert.rejects(
+    sampleS111Grid(state, { box: W, ...WIN }),
+    (e: unknown) => e instanceof S100RequestError && /depth/.test(e.message) && /10, 20/.test(e.message),
+  );
+});
+
+test('a one-row grid reports a positive latitude spacing and keeps its row', async () => {
+  const row = (param: number, value: number) => ({ ...fld(param, value, 52.9, 4.9, 0.1, 3), nj: 1, values: [value, value, value] });
+  const state = stateOf({ 'a.grb2': [row(2, 0.3), row(3, 0.1)] });
+  const out = await sampleS111Grid(state, { box: W, ...WIN });
+  const g = out.instances[0].grid!;
+  assert.equal(g.rows, 1);
+  assert.equal(g.columns, 3);
+  assert.ok(Math.abs(g.origin[1] - 52.9) < 1e-9, 'the row is not moved');
+  assert.ok(g.spacing[1] > 0, 'positive latitude spacing');
+  assert.ok(Math.abs(g.spacing[0] - 0.1) < 1e-9);
 });
