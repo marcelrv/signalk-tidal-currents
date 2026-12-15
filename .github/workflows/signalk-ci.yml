@@ -1,11 +1,13 @@
 # SignalK Plugin CI — calls the shared reusable workflow from
-# SignalK/signalk-server, which tests the plugin across Linux (x64/arm64),
-# macOS and Windows (Node 22 + 24) and validates package.json, exports,
+# SignalK/signalk-server, which tests the plugin on the platforms listed in
+# `platforms` below (Linux x64/arm64, macOS and Windows; the reusable workflow
+# defaults to Linux only, so they are named here) on Node 22 + 24 and validates package.json, exports,
 # schema and the start/stop lifecycle. Results show up on the plugin's
 # App Store "Indicators" tab.
 #
-# armv7 (Cerbo GX, QEMU) and the SignalK server integration test are
-# opt-in via the manual workflow_dispatch trigger.
+# The SignalK server integration test is opt-in via the manual
+# workflow_dispatch trigger. The reusable workflow has no armv7 job any more
+# (`enable-armv7` is accepted and ignored).
 
 name: SignalK Plugin CI
 
@@ -64,6 +66,7 @@ jobs:
       test-command: npm test
       build-command: npm run build --if-present
       node-versions: '["22", "24"]'
+      platforms: '["linux", "linux-arm64", "macos", "windows"]'
       enable-armv7: false
       enable-signalk-integration: false
 
@@ -75,6 +78,7 @@ jobs:
       test-command: npm test
       build-command: npm run build --if-present
       node-versions: '["22", "24"]'
+      platforms: '["linux", "linux-arm64", "macos", "windows"]'
       enable-armv7: ${{ inputs.enable-armv7 }}
       enable-signalk-integration: ${{ inputs.enable-signalk-integration }}
       signalk-server-versions: ${{ inputs.signalk-server-versions }}
