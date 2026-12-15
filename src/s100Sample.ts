@@ -57,8 +57,8 @@ import { KNOTS_TO_MS } from './predict.js';
 import { CtxLayer, claimAt, stationReachKm } from './resolve.js';
 import { S100Dynamicity, S100Instance, S111Data, S111InstanceValues } from './s100Types.js';
 
-/** Default value budget: nodes x steps summed over all instances (about 40 MB of raw float32 pairs). */
-export const S100_DEFAULT_BUDGET = 5_000_000;
+/** Default value budget: nodes x steps summed over all instances (about 32 MB of raw float32 pairs). Dirk's largest request (#19): about 3.5 x 3.5 degrees, 96 h, at the source's own steps. */
+export const S100_DEFAULT_BUDGET = 4_000_000;
 /** Default time (ms) a chunk of sampling may run before the event loop gets a turn. */
 export const S100_DEFAULT_YIELD_MS = 20;
 

@@ -217,8 +217,10 @@ Order: OpenAPI and the in-process contract first, then `/coverage`, then
      value. GRIB nodes are read from their slots (they are the source's
      own nodes) and interpolated in time only. Target: the budget below in
      under 5 s on a Pi 4.
-   - **Budget.** Nodes × steps ≤ 5 M values per file as a starting point
-     (about 40 MB raw float32 pairs, transient). Re-tune after measuring
+   - **Budget.** Nodes × steps ≤ 4 M values per file (about 32 MB raw
+     float32 pairs, transient). The number is Dirk's answer on #19: his largest
+     request is about 3.5° × 3.5° for 96 h at the source's own steps, about 4
+     million cells × steps, and `413` above it. Re-tune after measuring
      with the real writer (no shuffle) and on a Pi. Above it: `413` with a
      suggested `res` stride or window in the JSON body.
    - **Pipeline.** Main thread: sample per time step through the resolver,
@@ -349,8 +351,10 @@ Order and parallel work:
 ## Open points
 
 - Pi follow-up: `ownWinFor` scans every station of a source per range key without yielding (43 ms for 90k stations on the dev box, about 200 ms per build on a Pi); the station sampler inherits it. Yield inside the fill loop if it shows up on the Pi.
-- Dirk's answers on #19: one or several areas per request, size budget,
-  change notification type, S-100 edition his reader targets.
+- Dirk's answers on #19 (settled): one bbox per request (he tiles larger
+  areas); size budget about 4 M cells × steps, `413` above it; change
+  notification as SSE like `/downloads/events`; editions S-111 2.0 and S-104
+  2.0 (the GDAL 3.13 editions).
 - New for Dirk: will the charts provider use the in-process handle; can
   it request grid and station files separately (driven by `/coverage`);
   how does his reader combine instances with different time steps, and
