@@ -85,7 +85,10 @@ the run-to-run noise seen while the machine was shared; the `/grid`,
 RSS/heap before requiring `dist/index.js`; require, construct the plugin and
 call `registerWithRouter` with a stub router (after load); `start()` with the
 default config (deltas on, unroutable catalog URL) on an empty data dir, wait
-1.5 s for the fire-and-forget work, GC (after start). Mock app has `get`,
+1.5 s for the fire-and-forget work, GC (after start); then wait out the
+auto-download boot tick (`AUTO_DOWNLOAD_BOOT_DELAY_MS`, 10 s, plus 2 s margin)
+and GC again (after boot tick), because that tick is the first run of the
+auto-download code. Mock app has `get`,
 `emitPropertyValue`, `getSelfPath`, `getDataDirPath` and the status/message
 hooks.
 
@@ -107,3 +110,9 @@ Full bench after these fixes (one run, quiet box): `/vector` 0.71 harbour and
 0.22 sea; `/timeline` 62.7 harbour and 1.86 sea; `/grid` 29.9 Europe, 7.6
 harbour, 11.4 world; `/stations?bbox` 46.2 Europe and 1.9 harbour: all back
 at the baseline (the 3-8% in the table above was machine load).
+
+Boot-tick snapshot (added later, one run, dev server): RSS 48.2 before, 57.07
+after load, 62.26 after start, 62.26 after boot tick; heap 4.19, 6.56, 8.45,
+8.45. The tick adds nothing measurable on an empty data dir (no installs, and
+the catalog fetch fails offline); with real installs it would be larger, which
+is why it is now printed.
