@@ -131,6 +131,20 @@ harmonic currents — see `specs/utcef-specification.md` in `router-data`).
   (nodes × steps) fails with `S100BudgetError` before sampling, with a stride /
   window suggestion; yields via `setImmediate` between steps, aborts with
   `AbortError`.
+- `src/s100SampleStations.ts` — `sampleS111Stations(state, {box, start, end,
+  stepMs?, source?}, opts)` → `S111Data` with `layout: 'stations'` (4b): one
+  instance per UTCEF dataset plus one for the legacy stations that have a
+  flood/ebb axis (reference stations without one never win, so they drop out),
+  each station at its own position (lon normalised to [-180,180)), regular
+  times `start..end` every `stepMs` (default 30 min, whole seconds). A value is
+  written only where the station wins its OWN position (`ownWinFor` per step,
+  `claimAt` only for the time-dependent ones), else NaN; `source=<id>` ignores
+  higher-priority sources. Each owned station is predicted once per step
+  (time-outer, `utcefSampleAt` / `currentSampleAt`, never `resolveAt`); legacy
+  speed is the magnitude and the flood/ebb direction, as `/grid?stations=1`.
+  Budget = stations × steps (`S100BudgetError` suggests a power-of-two `stepMs`
+  multiple and/or an earlier `end`). UTCEF `metadata.grid` datasets (router-data#29)
+  are not handled yet.
 - `src/gribwaterlevel.ts` — scalar water level GRIB2 (discipline 10, category
   3, parameter 1; surface only: type unspecified, 1, or 160 at depth 0 —
   `isUsableWaterLevelField` in `grib2.ts`, shared with `loadGribDir`). Same
