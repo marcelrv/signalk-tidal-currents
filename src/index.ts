@@ -30,7 +30,7 @@ import { AUTO_DOWNLOAD_CHOICES, AutoDownloadController, createAutoDownloadSchedu
 import { createCatalogClient } from './catalog.js';
 import { createDownloadEngine } from './downloads.js';
 import { GRIB_EXT_RE, createGribSource, gribSlotCount } from './gribcurrents.js';
-import { HarmonicsData, loadHarmonicsDir } from './harmonics.js';
+import { HarmonicsData, findHarmonicFiles, loadHarmonicsDir } from './harmonics.js';
 import { ManagerReadRouterLike, ManagerRouterLike, ManagerState, registerManagerRoutes } from './managerApi.js';
 import { readManifest } from './manifest.js';
 import {
@@ -364,6 +364,9 @@ function pluginConstructor(app: any) {
       // recheck of all three + a status refresh the moment ANY job succeeds
       // or a dataset is deleted.
       const onDataChanged = () => {
+        // Legacy harmonics have no reload throttle of their own: make state.data match the files on disk
+        // (a deleted pair clears it, a downloaded one loads it), but only when the pair changed.
+        if (harmonicStamp() !== loadedStamp) attemptLoad();
         state.grib?.invalidate();
         state.utcef?.invalidate();
         invalidateRank();
@@ -443,7 +446,24 @@ function pluginConstructor(app: any) {
         }
       };
 
+      /** Which harmonic pair `state.data` was loaded from (path + size + mtime), so a data change reloads only when it differs. */
+      const harmonicStamp = (): string => {
+        const pair = findHarmonicFiles(dataDir);
+        if (!pair) return 'none';
+        return [pair.harmonic, pair.idx]
+          .map((f) => {
+            try {
+              const st = fs.statSync(f);
+              return `${f}:${st.size}:${st.mtimeMs}`;
+            } catch {
+              return `${f}:gone`;
+            }
+          })
+          .join('|');
+      };
+      let loadedStamp = 'none';
       const attemptLoad = (): boolean => {
+        loadedStamp = harmonicStamp();
         try {
           const data: HarmonicsData = loadHarmonicsDir(dataDir);
           state.data = data;

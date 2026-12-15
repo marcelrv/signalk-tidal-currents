@@ -255,3 +255,36 @@ test('plugin: starts fine on a server without PropertyValues', () => {
   plugin.start({ dataDir, publishDelta: false, catalogUrl: 'http://127.0.0.1:9/catalog.json' });
   plugin.stop();
 });
+
+test('plugin: deleting the harmonic files through the manager clears state.data (stations stop being served)', async () => {
+  const dataDir = fs.mkdtempSync(path.join(ROOT, 'plugin-'));
+  for (const f of ['HARMONIC', 'HARMONIC.IDX']) fs.copyFileSync(path.join(FIXTURES, f), path.join(dataDir, f));
+  const emitted: Array<{ name: string; value: unknown }> = [];
+  const app = {
+    emitPropertyValue: (name: string, value: unknown) => emitted.push({ name, value }),
+    setPluginStatus: () => {},
+    setPluginError: () => {},
+    handleMessage: () => {},
+  };
+  const plugin = pluginConstructor(app);
+  const handlers = new Map<string, (req: any, res: any) => void>();
+  const reg = (m: string) => (p: string, h: (req: any, res: any) => void) => void handlers.set(`${m} ${p}`, h);
+  const group = { get: reg('GET'), post: reg('POST'), put: reg('PUT'), delete: reg('DELETE') };
+  plugin.registerWithRouter({ ...group, access: () => group } as any);
+  plugin.start({ dataDir, publishDelta: false, catalogUrl: 'http://127.0.0.1:9/catalog.json' });
+  try {
+    const api = emitted[0].value as CurrentsApiV1;
+    assert.ok((await api.findStations(53.2, 5.2)).length > 0);
+    const remove = (id: string) =>
+      new Promise<number>((resolve) => {
+        const res = { status: () => res, json: () => resolve(code), code: 200 } as any;
+        let code = 200;
+        res.status = (c: number) => ((code = c), res);
+        handlers.get('DELETE /datasets/:id')!({ params: { id }, query: {}, body: undefined }, res);
+      });
+    assert.equal(await remove('orphan:harmonic:HARMONIC'), 200);
+    assert.equal((await rejection(api.findStations(53.2, 5.2))).status, 503, 'the deleted stations are gone at once');
+  } finally {
+    plugin.stop();
+  }
+});

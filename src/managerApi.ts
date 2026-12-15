@@ -95,7 +95,8 @@ export interface ManagerState {
   autoDownload: AutoDownloadController;
   /**
    * Called after a dataset's files were removed here. The plugin drops its
-   * GRIB/UTCEF reload throttles and the memoized dataset rank, so the next
+   * GRIB/UTCEF reload throttles and the memoized dataset rank, and reloads (or
+   * clears) the legacy harmonic data when its file pair changed, so the next
    * request no longer sees the removed data (download completion takes the
    * same path through the engine's onAnyDone). Optional: tests omit it.
    */

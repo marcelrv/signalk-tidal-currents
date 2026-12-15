@@ -6,7 +6,10 @@ import { test } from 'node:test';
 
 import { loadGribDir, GRIB_TIME_SLACK_MS, GRIB_SINGLE_SLOT_SLACK_MS } from '../dist/gribcurrents.js';
 import { loadWaterLevelDir, levelSeriesInRange, waterLevelAt } from '../dist/gribwaterlevel.js';
-import { EncodeField } from './grib2-testutil.js';
+import * as fs from 'node:fs';
+import * as path from 'node:path';
+
+import { EncodeField, encodeGrib2File } from './grib2-testutil.js';
 import { T0, HOUR, fld, gribDirOf, uvFields } from './grid-testutil.js';
 
 /** A water-level field (discipline 10, category 3, parameter 1) on an n x n grid at 0.1 deg from (52.9, 4.9). */
@@ -156,4 +159,17 @@ test('water-level sampling: where one bracketing slot is missing the other answe
   const data = loadWaterLevelDir(gribDirOf({ 'wl.grb2': [level(0, holey), level(1, 3)] }))!;
   assert.ok(Math.abs(waterLevelAt(data, 53.0, 4.9, T0 + HOUR / 4)! - 3) < 2e-3, 'only the later slot has a value');
   assert.ok(Math.abs(waterLevelAt(data, 53.0, 5.2, T0 + HOUR / 2)! - 2) < 2e-3, 'both: linear in time');
+});
+
+test('water level: skipped messages of a truncated file warn even though it yields no field; a clean current file stays silent', () => {
+  const dir = gribDirOf({ 'ok.grb2': [level(0, 2)], 'cur.grb2': uvFields(52.9, 4.9, 0.1, 5) });
+  const bytes = encodeGrib2File([level(0, 3)]);
+  fs.writeFileSync(path.join(dir, 'trunc.grb2'), bytes.subarray(0, bytes.length - 20));
+  const data = loadWaterLevelDir(dir)!;
+  assert.deepEqual(data.files, ['ok.grb2']);
+  assert.ok(
+    data.warnings.some((w) => w.startsWith('trunc.grb2') && w.includes('truncated')),
+    data.warnings.join('\n'),
+  );
+  assert.ok(!data.warnings.some((w) => w.startsWith('cur.grb2')), data.warnings.join('\n'));
 });

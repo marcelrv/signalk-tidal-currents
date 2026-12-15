@@ -94,8 +94,8 @@ export function buildLevelSeries(all: LevelSlot[]): LevelSeries[] {
 
 /**
  * Parse every GRIB2 file in a directory (recursively) for water-level fields.
- * Files without any water-level field are skipped silently (they are current
- * files); a file with water-level fields but none usable, and an undecodable
+ * Files without any water-level field are skipped silently unless the parser
+ * skipped messages in them (they are current files); a file with water-level fields but none usable, and an undecodable
  * file, add a warning. Null when the directory is absent or holds
  * no GRIB file or no water-level field.
  */
@@ -108,8 +108,10 @@ export function loadWaterLevelDir(dir: string): WaterLevelData | null {
   for (const name of entries) {
     try {
       const { fields, skipped } = parseGrib2(fs.readFileSync(path.join(dir, name)));
-      if (!fields.some(isWaterLevelField)) continue; // a current file (or an undecodable-but-silent one): not ours
+      // Skipped messages count even when the file yields no water-level field (a truncated file loses its fields too);
+      // a clean current-only file has none, so it stays silent.
       for (const s of skipped) warnings.push(`${name}: ${s}`);
+      if (!fields.some(isWaterLevelField)) continue; // a current file: not ours
       const fileSlots = buildLevelSlots(fields, name);
       if (fileSlots.length === 0) {
         warnings.push(`${name}: no usable water-level fields (surface level, discipline 10, category 3, parameter 1) found`);
