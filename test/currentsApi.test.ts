@@ -367,7 +367,7 @@ test('plugin: a download finishing after stop() does not touch the stopped plugi
 });
 
 test('plugin: a harmonic load that failed with the files present is retried on the next data change', async (t) => {
-  if (process.getuid?.() === 0) return t.skip('root ignores file modes');
+  if (process.getuid?.() === 0 || process.platform === 'win32') return t.skip('root and Windows ignore file modes');
   const dataDir = fs.mkdtempSync(path.join(ROOT, 'plugin-'));
   for (const f of ['HARMONIC', 'HARMONIC.IDX']) fs.copyFileSync(path.join(FIXTURES, f), path.join(dataDir, f));
   fs.chmodSync(path.join(dataDir, 'HARMONIC'), 0o000); // a temporary read error
