@@ -86,6 +86,12 @@ export interface S104InstanceValues {
 export interface S111Data {
   /** Epoch ms the answer was issued (generation time). */
   issued: number;
+  /**
+   * The water the currents describe. One depth per file (a root attribute in S-111), so sources with
+   * different depths are a file-split constraint, like `verticalDatum` in S-104. Default: 0 m below
+   * mean sea level (datum 3), i.e. surface values; `layerAverage` would claim a layer mean.
+   */
+  depth?: { kind: 'heightOrDepth'; depth: number; verticalDatum: number } | { kind: 'layerAverage'; thickness: number };
   layout: 'grid' | 'stations';
   instances: S100Instance[];
   /** Same order and length as `instances`. */

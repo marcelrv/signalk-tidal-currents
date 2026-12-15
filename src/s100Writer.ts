@@ -3,35 +3,41 @@
 
 /**
  * Main-thread side of the S-111 / S-104 writer. The encoder (`@dirkwa/s-100`
- * with h5wasm) runs in a lazily created `worker_threads` Worker
- * (`s100WriterWorker.ts`), because its values callback is synchronous and
- * deflate runs on the calling thread: on the main thread a large file would
- * stall deltas and REST for seconds.
+ * with h5wasm) runs in a lazily started child process (`s100WriterChild.ts`,
+ * `child_process.fork`): its values callback is synchronous and deflate runs
+ * on the calling thread, so on the plugin's thread a large file would stall
+ * deltas and REST for seconds. A process rather than a worker thread because
+ * when the child exits the OS takes back its whole WASM heap; a worker thread
+ * left 40-45 MB in the plugin process (see docs/s100-bench.md, "Writer").
  *
  * Nothing here imports the writer package (not even its types), so loading
  * this module costs nothing and works on Node 18. The package is optional:
- * Node < 22.18, or the package missing, gives {@link S100UnavailableError}
- * (HTTP 501 in the routes), and everything else keeps working.
+ * Node < 22.18, or the package missing or broken, gives
+ * {@link S100UnavailableError} (HTTP 501 in the routes); the rest of the
+ * plugin keeps working.
  *
- * Lifecycle: the worker is created on the first call, jobs run one at a time
- * in call order, and the worker is terminated after {@link DEFAULT_IDLE_MS}
- * without work, which returns its WASM heap to the OS. A crash or error in
- * the worker rejects the job it was running; the next job starts a fresh one.
+ * Lifecycle: the child is started by the first call, jobs run one at a time
+ * in call order, and the child is killed after {@link DEFAULT_IDLE_MS} without
+ * work. It exits by itself when this process goes away. A crash, an
+ * unexpected exit or a non-input error rejects the running job; queued jobs
+ * and later calls get a fresh child. While idle neither the child nor its
+ * channel holds this process's event loop open.
  *
- * Ownership: the value arrays of the data passed in are TRANSFERRED to the
- * worker when the job is dispatched (the caller's typed arrays are detached,
- * length 0), and the result bytes are transferred back. Do not read or reuse
- * the arrays after the call; keep a copy first if you need them.
+ * Data is COPIED to the child (structured clone over IPC, `advanced`
+ * serialization): the caller's arrays are left intact. The result bytes are
+ * copied back.
  */
 
+import { fork, type ChildProcess } from 'node:child_process';
 import { createRequire } from 'node:module';
-import { Worker } from 'node:worker_threads';
 
 import type { S104Data, S111Data } from './s100Types.js';
-import type { WorkerRequest, WorkerResponse } from './s100WriterWorker.js';
+import type { ChildRequest, ChildResponse } from './s100WriterChild.js';
 
-/** Idle time after which the worker is terminated. */
+/** Idle time after which the child is killed. */
 export const DEFAULT_IDLE_MS = 60_000;
+/** How long a temporary "unavailable" verdict (package missing, failed to load) is kept before the next call tries again. */
+export const VERDICT_RETRY_MS = 5 * 60_000;
 
 /** The writer cannot be used here: Node too old or `@dirkwa/s-100` not installed/loadable. Becomes HTTP 501. */
 export class S100UnavailableError extends Error {
@@ -42,15 +48,17 @@ export class S100UnavailableError extends Error {
 }
 
 export interface S111WriteOptions {
-  /** Rounding before compression; default `S111_PRECISION` (0.01 kn, 1 degree). */
-  precision?: { speed?: number; direction?: number };
+  /** Rounding before compression; default `S111_PRECISION` (0.01 kn, 1 degree) per field. `null` = no rounding. */
+  precision?: { speed?: number; direction?: number } | null;
 }
 export interface S104WriteOptions {
-  /** Metres; default `S104_PRECISION` (0.01). */
-  precision?: number;
+  /** Metres; default `S104_PRECISION` (0.01). `null` = no rounding. */
+  precision?: number | null;
 }
 
 export type S100WriterAvailability = { ok: true } | { ok: false; reason: string };
+/** Internal verdict: a failure is `permanent` when retrying cannot help (Node too old). */
+type Verdict = { ok: true } | { ok: false; reason: string; permanent?: boolean };
 
 const MIN_NODE: [number, number] = [22, 18];
 const PACKAGE = '@dirkwa/s-100';
@@ -61,9 +69,13 @@ function nodeTooOld(version: string): boolean {
 }
 
 /** Cheap check, no load: Node version and whether the package resolves. */
-function defaultProbe(): S100WriterAvailability {
-  if (nodeTooOld(process.versions.node)) {
-    return { ok: false, reason: `S-100 output needs Node ${MIN_NODE.join('.')} or newer (running ${process.versions.node})` };
+function realProbe(nodeVersion: string): Verdict {
+  if (nodeTooOld(nodeVersion)) {
+    return {
+      ok: false,
+      permanent: true,
+      reason: `S-100 output needs Node ${MIN_NODE.join('.')} or newer (running ${nodeVersion})`,
+    };
   }
   try {
     createRequire(import.meta.url).resolve(`${PACKAGE}/package.json`);
@@ -77,151 +89,197 @@ function defaultProbe(): S100WriterAvailability {
 }
 
 interface Job {
-  request: Omit<WorkerRequest, 'id'>;
-  transfer: ArrayBuffer[];
+  request: Omit<ChildRequest, 'id'>;
   resolve: (bytes: Uint8Array) => void;
   reject: (err: Error) => void;
 }
 
-let probe: () => S100WriterAvailability = defaultProbe;
-let verdict: S100WriterAvailability | undefined;
+let nodeVersion = process.versions.node;
+let probe: (() => Verdict) | undefined;
+let now: () => number = Date.now;
+let verdict: { v: Verdict; at: number } | undefined;
 let idleMs = DEFAULT_IDLE_MS;
-let failLoad = false;
+let childArgs: string[] = [];
 
-let worker: Worker | undefined;
+let child: ChildProcess | undefined;
 let current: { id: number; job: Job } | undefined;
 const queue: Job[] = [];
 let nextId = 1;
 let idleTimer: NodeJS.Timeout | undefined;
-let workersStarted = 0;
+let started = 0;
 
-/** Whether the writer can be used here; the verdict is cached after the first call. */
+/** Whether the writer can be used here. A failure is cached (for good on a too-old Node, 5 minutes otherwise). */
 export async function s100WriterAvailable(): Promise<S100WriterAvailability> {
-  verdict ??= probe();
-  return verdict;
+  if (verdict && !verdict.v.ok && !verdict.v.permanent && now() - verdict.at >= VERDICT_RETRY_MS) verdict = undefined;
+  verdict ??= { v: probe ? probe() : realProbe(nodeVersion), at: now() };
+  return verdict.v.ok ? { ok: true } : { ok: false, reason: verdict.v.reason };
 }
 
 export function writeS111File(data: S111Data, opts: S111WriteOptions = {}): Promise<Uint8Array> {
-  const arrays: ArrayBufferView[] = [];
-  for (const v of data.values) arrays.push(...v.speeds, ...v.directions);
-  collectStations(data.instances, arrays);
-  return submit({ kind: 's111', data, opts }, arrays);
+  return submit({ kind: 's111', data, opts });
 }
 
 export function writeS104File(data: S104Data, opts: S104WriteOptions = {}): Promise<Uint8Array> {
-  const arrays: ArrayBufferView[] = [];
-  for (const v of data.values) arrays.push(...v.heights);
-  return submit({ kind: 's104', data, opts }, arrays);
+  return submit({ kind: 's104', data, opts });
 }
 
-function collectStations(instances: S111Data['instances'], into: ArrayBufferView[]): void {
-  for (const i of instances) if (i.stations) into.push(i.stations.longitude, i.stations.latitude);
-}
-
-async function submit(request: Job['request'], views: ArrayBufferView[]): Promise<Uint8Array> {
+async function submit(request: Job['request']): Promise<Uint8Array> {
   const v = await s100WriterAvailable();
   if (!v.ok) throw new S100UnavailableError(v.reason);
-  // One entry per distinct ArrayBuffer (views may share one; a SharedArrayBuffer cannot be transferred).
-  const transfer = [...new Set(views.map((a) => a.buffer).filter((b): b is ArrayBuffer => b instanceof ArrayBuffer))];
   return new Promise<Uint8Array>((resolve, reject) => {
-    queue.push({ request, transfer, resolve, reject });
+    queue.push({ request, resolve, reject });
     pump();
   });
 }
 
-function startWorker(): Worker {
-  // A URL (not a path string) keeps Windows drive letters and spaces safe; the
-  // file sits next to this module in dist/ and, for tests, in dist/ as well.
-  const w = new Worker(new URL('./s100WriterWorker.js', import.meta.url), { workerData: { failLoad } });
-  workersStarted++;
-  w.unref();
-  w.on('message', (msg: WorkerResponse) => onMessage(w, msg));
-  w.on('error', (err) => onWorkerGone(w, err));
-  w.on('exit', (code) => onWorkerGone(w, new Error(`S-100 writer worker exited unexpectedly (code ${code})`)));
-  return w;
+function startChild(): ChildProcess {
+  // A URL keeps Windows paths safe. execArgv: [] so --inspect and friends are not inherited; stdout is
+  // ignored, stderr is inherited so a crash is visible.
+  const c = fork(new URL('./s100WriterChild.js', import.meta.url), childArgs, {
+    serialization: 'advanced',
+    execArgv: [],
+    stdio: ['ignore', 'ignore', 'inherit', 'ipc'],
+  });
+  started++;
+  idleRefs(c, false);
+  c.on('message', (msg: ChildResponse) => onMessage(c, msg));
+  c.on('error', (err) => onChildGone(c, err));
+  c.on('exit', (code, signal) =>
+    onChildGone(c, new Error(`S-100 writer process exited unexpectedly (${signal ? `signal ${signal}` : `code ${code}`})`)),
+  );
+  return c;
+}
+
+/** Hold the event loop open only while a job runs. */
+function idleRefs(c: ChildProcess, busy: boolean): void {
+  if (busy) {
+    c.ref();
+    c.channel?.ref();
+  } else {
+    c.unref();
+    c.channel?.unref();
+  }
 }
 
 function pump(): void {
   if (current || queue.length === 0) return;
   clearTimeout(idleTimer);
   const job = queue.shift() as Job;
-  worker ??= startWorker();
+  let c: ChildProcess;
+  try {
+    c = child ??= startChild();
+  } catch (err) {
+    job.reject(err instanceof Error ? err : new Error(String(err)));
+    return pump();
+  }
   const id = nextId++;
   current = { id, job };
-  worker.ref(); // keep the process alive while a file is being written
-  try {
-    worker.postMessage({ ...job.request, id }, job.transfer);
-  } catch (err) {
+  idleRefs(c, true);
+  const failSend = (err: Error): void => {
+    if (current?.id !== id) return;
     current = undefined;
-    job.reject(err instanceof Error ? err : new Error(String(err)));
-    pump();
+    if (child === c) idleRefs(c, false);
+    job.reject(err);
+    if (queue.length > 0) pump();
+    else armIdle();
+  };
+  try {
+    c.send({ ...job.request, id }, (err) => err && failSend(err));
+  } catch (err) {
+    failSend(err instanceof Error ? err : new Error(String(err)));
   }
 }
 
-function onMessage(w: Worker, msg: WorkerResponse): void {
-  if (w !== worker || !current || msg.id !== current.id) return;
+function onMessage(c: ChildProcess, msg: ChildResponse): void {
+  if (c !== child || !current || msg.id !== current.id) return;
   const { job } = current;
   current = undefined;
-  w.unref();
+  idleRefs(c, false);
   if (msg.ok) {
     job.resolve(msg.bytes);
-  } else if (msg.unavailable) {
-    verdict = { ok: false, reason: msg.message };
-    job.reject(new S100UnavailableError(msg.message));
   } else {
-    job.reject(new Error(msg.message));
+    if (msg.code === 'unavailable') {
+      verdict = { v: { ok: false, reason: msg.message }, at: now() };
+      job.reject(new S100UnavailableError(msg.message));
+    } else {
+      job.reject(new Error(msg.message));
+    }
+    // Anything but a wrong input may have left the child's WASM in a bad state: the next job gets a fresh one.
+    if (msg.code !== 'input') killChild();
   }
   if (queue.length > 0) pump();
-  else armIdle();
+  else if (child) armIdle();
 }
 
-function onWorkerGone(w: Worker, err: Error): void {
-  if (w !== worker) return; // a worker we terminated ourselves
-  worker = undefined;
+function onChildGone(c: ChildProcess, err: Error): void {
+  if (c !== child) return; // one we killed ourselves
+  child = undefined;
   clearTimeout(idleTimer);
   if (current) {
     const { job } = current;
     current = undefined;
     job.reject(err);
   }
-  void w.terminate();
-  pump(); // queued jobs go to a fresh worker
+  c.kill();
+  pump(); // queued jobs go to a fresh child
+}
+
+function killChild(): void {
+  const c = child;
+  child = undefined;
+  clearTimeout(idleTimer);
+  c?.kill();
 }
 
 function armIdle(): void {
   clearTimeout(idleTimer);
   idleTimer = setTimeout(() => {
-    if (current || queue.length > 0 || !worker) return;
-    const w = worker;
-    worker = undefined;
-    void w.terminate();
+    if (!current && queue.length === 0) killChild();
   }, idleMs);
   idleTimer.unref();
 }
 
 /** Test hooks; not part of the plugin's API. */
 export const s100WriterTestHooks = {
-  /** Replace the availability probe, idle timeout and worker load failure; call `reset()` to undo. */
-  configure(o: { probe?: () => S100WriterAvailability; idleMs?: number; failWorkerLoad?: boolean }): void {
+  /**
+   * Change the availability probe, idle time, Node version, clock, or run the child with a fake writer
+   * (`stub`, see `s100WriterChild.ts`) or with an injected load failure. Call `reset()` to undo.
+   */
+  configure(o: {
+    probe?: () => S100WriterAvailability & { permanent?: boolean };
+    idleMs?: number;
+    nodeVersion?: string;
+    now?: () => number;
+    stub?: boolean;
+    failLoad?: boolean;
+  }): void {
     if (o.probe) probe = o.probe;
     if (o.idleMs !== undefined) idleMs = o.idleMs;
-    if (o.failWorkerLoad !== undefined) failLoad = o.failWorkerLoad;
+    if (o.nodeVersion !== undefined) nodeVersion = o.nodeVersion;
+    if (o.now) now = o.now;
+    childArgs = [...(o.stub ? ['--stub'] : []), ...(o.failLoad ? ['--fail-load'] : [])];
     verdict = undefined;
   },
-  /** Terminate the worker, clear the cached verdict, restore defaults. */
+  /** Kill the child, clear the verdict, restore defaults. Resolves when the child is gone. */
   async reset(): Promise<void> {
-    probe = defaultProbe;
+    probe = undefined;
+    nodeVersion = process.versions.node;
+    now = Date.now;
     idleMs = DEFAULT_IDLE_MS;
-    failLoad = false;
+    childArgs = [];
     verdict = undefined;
+    started = 0;
     clearTimeout(idleTimer);
-    const w = worker;
-    worker = undefined;
-    if (w) await w.terminate();
+    const c = child;
+    child = undefined;
+    if (c && c.exitCode === null && c.signalCode === null) {
+      const gone = new Promise<void>((r) => c.once('exit', () => r()));
+      c.kill();
+      await gone;
+    }
   },
-  stats: () => ({ workersStarted, workerAlive: worker !== undefined, queued: queue.length, running: current !== undefined }),
-  /** The live worker's thread id, to tell workers apart. */
-  workerThreadId: () => worker?.threadId,
-  /** Kill the live worker the hard way, as a crash would. */
-  killWorker: (): Promise<number> | undefined => worker?.terminate(),
+  stats: () => ({ childrenStarted: started, childAlive: child !== undefined, queued: queue.length, running: current !== undefined }),
+  childPid: (): number | undefined => child?.pid,
+  /** Kill the live child the hard way, as a crash would. */
+  crashChild: (): boolean => child?.kill('SIGKILL') ?? false,
 };

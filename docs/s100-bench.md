@@ -133,57 +133,109 @@ boot tick), heap 4.19 / 6.56 / 8.46 / 8.46 MB, `start()` 25.6 ms: unchanged.
 
 ## Writer (subproject 5), dev server
 
-Real `@dirkwa/s-100` 1.4.0 through `src/s100Writer.ts` (worker thread,
-transferred buffers), node v24.24.0, same machine as above. Data: the
-**real** UTCEF datasets from router-data (`ptc_philippines_indonesia`,
+Real `@dirkwa/s-100` 1.4.0 through `src/s100Writer.ts` (a forked child
+process, data copied over IPC with `serialization: 'advanced'`), node
+v24.24.0, same machine as above. An earlier version used a `worker_threads`
+Worker; see "Why a child process" below.
+
+### Sizes on real UTCEF predictions
+
+Data: the real UTCEF datasets from router-data (`ptc_philippines_indonesia`,
 `norkyst_norway_hd`), predicted with the plugin's own `utcefSampleAt`, 30 min
-steps, written with the default precision (0.01 kn, 1 degree), one instance
-(`dataDynamicity` 2). Tool: `scripts/s111-size-sim/measure-writer.mjs`
-(needs `npm run build` and router-data next to the repo). Sizes in MB (1 MB =
-10^6 bytes); write time is main-thread wall time from the call to the
-bytes, including the worker round trip; prediction is the same as in the
-simulation.
+steps, one instance (`dataDynamicity` 2). Tool:
+`scripts/s111-size-sim/measure-writer.mjs` (needs `npm run build` and
+router-data next to the repo). Sizes in MB (1 MB = 10^6 bytes). Write ms is
+main-thread wall time of the first call of that process, i.e. it **includes
+the cold child start** (about 130 ms, see below). **Caveat:**
+`utcefSampleAt` already rounds speed to 0.01 kn and direction to 0.1 degree,
+so the "precision null" column is *not* full-mantissa data; the truly
+unrounded rows are in the next table.
 
-| Area                          | layout   | nodes | steps | simulated (gzip+shuffle, unrounded) | writer, default precision | writer, unrounded (1e-6) | write ms (warm) | predict ms |
-| ----------------------------- | -------- | ----- | ----- | ----------------------------------- | ------------------------- | ------------------------ | --------------- | ---------- |
-| Philippines 2°×2°, 7 d        | grid     | 1,089 | 337   | 2.6                                 | 1.80                      | 1.99                     | 184             | 167        |
-| Philippines 4°×4°, 7 d        | grid     | 4,225 | 337   | 5.7                                 | 3.66                      | 4.32                     | 530             | 636        |
-| Philippines 4°×4°, 7 d        | stations | 2,535 | 337   | 4.7                                 | 3.23                      | 3.87                     | 432             | 660        |
-| Philippines 4°×4°, 3 d        | grid     | 4,225 | 145   | 2.4                                 | 1.57                      | 1.86                     | 225             | 267        |
-| Norway 5-7°E, 60-62°N, 7 d    | stations | 1,516 | 337   | (6.3 for 2,905 stations)            | 2.47                      | 2.85                     | 287             | 554        |
-| Norway 9-11°E, 63-65°N, 7 d   | stations | 1,706 | 337   | (6.3 for 2,905 stations)            | 2.73                      | 3.18                     | 295             | 743        |
+| Area                        | layout   | nodes | steps | simulated (gzip+shuffle) | writer, default precision | writer, `precision: null` | first call ms | predict ms |
+| --------------------------- | -------- | ----- | ----- | ------------------------ | ------------------------- | ------------------------- | ------------- | ---------- |
+| Philippines 2°×2°, 7 d      | grid     | 1,089 | 337   | 2.6                      | 1.80                      | 1.99                      | 382           | 173        |
+| Philippines 4°×4°, 7 d      | grid     | 4,225 | 337   | 5.7                      | 3.66                      | 4.32                      | 867           | 676        |
+| Philippines 4°×4°, 7 d      | stations | 2,535 | 337   | 4.7                      | 3.23                      | 3.87                      | 646           | 628        |
+| Philippines 4°×4°, 3 d      | grid     | 4,225 | 145   | 2.4                      | 1.57                      | 1.86                      | 430           | 268        |
+| Norway 5-7°E, 60-62°N, 7 d  | stations | 1,516 | 337   | (6.3 for 2,905 stations) | 2.47                      | 2.85                      | 474           | 496        |
+| Norway 9-11°E, 63-65°N, 7 d | stations | 1,706 | 337   | (6.3 for 2,905 stations) | 2.73                      | 3.18                      | 467           | 682        |
 
-The grid layout writes every lattice node (4,225, FILL where no station), which is why
-grid > stations in size; the simulation's grid number did the same.
-The Norway boxes
-are not the one used for the simulation (its bbox was not recorded; 2,905
-stations there against 1,516 and 1,706 here), so compare per station: 2.17 KB in
-the simulation, 1.63 and 1.60 KB with the writer.
+The grid layout writes every lattice node (4,225, FILL where no station),
+which is why grid > stations in size; the simulation's grid number did the
+same. The Norway boxes are not the one used for the simulation (its bbox was
+not recorded; 2,905 stations there against 1,516 and 1,706 here), so
+compare per station: 2.17 KB in the simulation, 1.63 and 1.60 KB with the
+writer.
 
-Findings:
+### Sizes on full-mantissa synthetic data
 
-- The real writer is **smaller** than the simulation for every row (0.62-0.75
-  of it) even though it has no shuffle: the 1-degree / 0.01 kn rounding
-  more than makes up for it. Unrounded, the writer is still below the
-  simulation (cause not investigated: chunking and compound layout
-  differ from `write.py`). Rounding alone saves 13-17 %.
-- The design table's "Areas" figures (2.6 / 5.7 / 4.7 / 2.4 / 6.3 MB) are
-  therefore conservative; the budget can use them or the new numbers.
-- Write time is 0.2-0.5 s warm for 3-4 MB files: the same order as
-  prediction. It runs in the worker, so the event loop is not blocked.
-- **Worker start (cold):** the first call, with a tiny file (6 nodes, 2
-  steps), takes 147-148 ms (worker thread + loading `@dirkwa/s-100` and
-  h5wasm); a warm call takes 3-5 ms. After the idle exit a new worker costs
-  about 110 ms (module cache warm).
-- **Memory:** process RSS 49 MB before the first call, 113 MB after it (worker
-  with h5wasm, small file), 98 MB after the idle exit and a forced GC
-  (glibc keeps part of the freed heap; the worker's own isolate is gone).
-  The "RSS without requests stays flat" gate holds because the worker is not
-  created until the first call (nothing imports `s100Writer` yet).
-- **Still open:** armv7 / Raspberry Pi verification (h5wasm on 32-bit
-  ARM, cold start, write time for the budget). Expect the 5-10x slowdown
-  assumed in the design for time; WASM memory on armv7 is the risk.
+`scripts/s111-size-sim/measure-writer-synthetic.mjs`: smooth tidal-like u/v
+fields, float32 with all mantissa bits, so rounding has real work to do.
+Row 1 has the shape of the Philippines 4°×4° stations box (2,535 × 337).
+Row 2 is a GRIB-like grid (160 × 120 nodes, 73 hourly steps, 30 % land as
+NaN).
+
+| data                             | writer, default precision | writer, `precision: null` | write ms (warm, default / null) |
+| -------------------------------- | ------------------------- | ------------------------- | ------------------------------- |
+| 2,535 stations × 337 steps       | 3.49                      | 7.11                      | 421-432 / 361-374               |
+| GRIB-like grid 19,200 × 73 steps | 3.73                      | 7.70                      | 587-593 / 460-465               |
+
+An independent run of the same stations shape (reviewer, other synthetic
+field) gave 3.96 MB default and 7.22 MB unrounded, against 6.27 MB for raw
+deflate-6 and 5.44 MB for deflate-6 + shuffle: the writer's rounding is what
+beats the simulation's shuffle, and the default precision roughly halves
+full-mantissa data.
+
+### Findings
+
+- The real writer is smaller than the simulation on every real-data row
+  (0.62-0.75 of it) even without shuffle, because of the rounding. The
+  design table's "Areas" figures (2.6 / 5.7 / 4.7 / 2.4 / 6.3 MB) are
+  therefore conservative. On data that is already rounded (UTCEF), the
+  writer's rounding saves 13-17 %; on full-mantissa data about 50 %.
+- Write time is 0.2-0.6 s warm for 2-4 MB files, the same order as
+  prediction. It runs in the child, so the plugin's event loop is not blocked.
+- **Spawn time (cold):** the first call, with a 2-node, 1-step file, takes
+  129-135 ms: `fork` + Node start-up + loading
+  `@dirkwa/s-100` and h5wasm + the warm-up write. A warm call takes 3 ms. After
+  an idle kill a new child costs the same again.
+- **Still open:** armv7 / Raspberry Pi verification (h5wasm on 32-bit ARM,
+  cold start, write time for the budget). Expect the 5-10x slowdown assumed
+  in the design for time; WASM memory on armv7 is the risk.
+
+### Memory, and why a child process
+
+Run: `node --expose-gc scripts/s111-size-sim/measure-writer-synthetic.mjs`
+(Linux, `/proc`). The parent here is the benchmark process with the two
+synthetic answers (about 25 MB) kept resident, built before the baseline;
+"after" is after the 1.5 s idle kill and a forced GC. Two runs, RSS in MB:
+
+| moment                                                | parent  | child |
+| ----------------------------------------------------- | ------- | ----- |
+| before any call                                       | 78-79   | n/a   |
+| child up (after a 2-node file)                        | 79-80   | 96    |
+| peak during the four large jobs (VmHWM)               | 143-144 | 241-251 |
+| after the child is gone, idle kill + GC               | 103-104 | n/a   |
+
+The parent returns to within about 25 MB of its baseline, but not to it:
+this is memory the parent itself used to serialize and receive the data (a
+single big message is tens of MB transiently) that V8/glibc keep; a
+reviewer's earlier measurement with malloc_trim brought the residue to 0-4
+MB (`MALLOC_TRIM_THRESHOLD_` / `MALLOC_ARENA_MAX` did not change it here).
+The child's 241-251 MB peak is the WASM heap and the copies of the data; it
+goes back to the OS when the child exits.
+
+Why a child process and not a worker thread: the reviewer measured that
+with a `worker_threads` Worker 40-45 MB stayed in the plugin process after
+the idle exit, even after malloc_trim (126-139 MB against 57 MB with no
+writer at all), which breaks "a user who made one map an hour ago carries
+nothing". With `fork` the parent goes back to (near) baseline, spawn plus
+load takes about 76-135 ms, and the IPC copy costs under 30 ms for 11 MB.
+The trade-off is that the input arrays are copied (not transferred), so the
+caller keeps its data.
 
 Installed size (npm install, dev machine): `@dirkwa/s-100` 352 KB, `h5wasm`
-15 MB (`dist/esm` 4.1 MB, `dist/node` 4.1 MB, `dist/iife` 5.5 MB; a Node process uses one of the builds), `wasmoon` 0.5 MB, `xslt-processor` 6.1 MB (portrayal, unused);
-`ol` (optional peer) is not installed. About 22 MB in total.
+15 MB (`dist/esm` 4.1 MB, `dist/node` 4.1 MB, `dist/iife` 5.5 MB; a Node
+process uses one of the builds), `wasmoon` 0.5 MB, `xslt-processor` 6.1 MB
+(portrayal, unused); `ol` (optional peer) is not installed. About 22 MB in
+total, only on Node >= 22.18 (optional dependency).

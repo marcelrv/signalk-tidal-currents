@@ -145,23 +145,31 @@ harmonic currents — see `specs/utcef-specification.md` in `router-data`).
   Budget = stations × steps (`S100BudgetError` suggests a power-of-two `stepMs`
   multiple and/or an earlier `end`). UTCEF `metadata.grid` datasets (router-data#29)
   are not handled yet.
-- `src/s100Writer.ts` + `src/s100WriterWorker.ts` — S-111/S-104 file writer.
-  `writeS111File(S111Data)` / `writeS104File(S104Data)` → `Promise<Uint8Array>`;
+- `src/s100Writer.ts` + `src/s100WriterChild.ts` — S-111/S-104 file writer.
+  `writeS111File(S111Data)` / `writeS104File(S104Data)` → `Promise<Uint8Array>`
+  (`precision: null` = no rounding; an undefined field keeps its default);
   `s100WriterAvailable()` → `{ok}|{ok:false,reason}`. `@dirkwa/s-100` is an
-  **optionalDependency** (Node >= 22.18; the plugin keeps `>=18`), imported
-  ONLY inside the worker by a variable specifier (`import(spec)`, no static
-  import, no types needed at build; the plugin is ESM so no `new Function`
-  trick). The main side imports nothing heavy; nothing imports it until the
-  routes do (test: dist/index.js loads neither). One lazily created Worker
-  (`new URL('./s100WriterWorker.js', import.meta.url)` — a URL, Windows-safe),
-  serial job queue, terminated after 60 s idle; a crash rejects the running
-  job and queued jobs run on a fresh worker. Value buffers (and station
-  coordinates) are **transferred**: the caller's arrays are detached after
-  dispatch — never reuse them. Unavailable (old Node, package missing or
-  unloadable) → `S100UnavailableError` (→ HTTP 501), verdict cached. Depth is
-  written as `heightOrDepth` 0 m below datum 3 (MSL), not `layerAverage`: the
-  sources are surface-level values, not a layer mean. Tests use
-  `s100WriterTestHooks` (probe, idle time, injected load failure, kill).
+  **optionalDependency** (Node >= 22.18; the plugin keeps `>=18`; it adds about
+  22 MB to an install, portrayal deps included). It is imported ONLY inside the
+  child, by a variable specifier (`import(spec)`: no static import, no types
+  needed at build; the plugin is ESM so no `new Function` trick); the first
+  load does a tiny warm-up write so a broken h5wasm start is `unavailable`.
+  The main side imports nothing heavy and nothing imports it until the routes
+  do (test: dist/index.js loads neither). **A forked child process, not a
+  worker thread**: after a worker's idle exit 40-45 MB stayed in the plugin
+  process; a child's heap goes back to the OS (docs/s100-bench.md, "Writer").
+  `fork(URL, {serialization: 'advanced', execArgv: [], stdio: stderr inherited})`;
+  one lazily started child, serial queue, killed after 60 s idle, exits on
+  IPC `disconnect` (never orphaned), child and channel are ref'd only while a
+  job runs. Data is **copied** (the caller's arrays stay intact). A crash or
+  any error that is not an input-validation error rejects the running job and
+  the child is replaced; queued jobs run on the fresh one. Unavailable (old
+  Node: permanent; package missing or unloadable: cached 5 min, then
+  retried) → `S100UnavailableError` (→ HTTP 501). Depth comes from the
+  optional `S111Data.depth`, default `heightOrDepth` 0 m below datum 3 (MSL):
+  the sources are surface-level values, not a layer mean. Tests use
+  `s100WriterTestHooks` (probe, idle time, Node version, clock, `stub` = a fake
+  writer in the child so the lifecycle tests run without the package).
 - `src/gribwaterlevel.ts` — scalar water level GRIB2 (discipline 10, category
   3, parameter 1; surface only: type unspecified, 1, or 160 at depth 0 —
   `isUsableWaterLevelField` in `grib2.ts`, shared with `loadGribDir`). Same

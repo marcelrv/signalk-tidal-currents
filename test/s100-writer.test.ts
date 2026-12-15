@@ -10,6 +10,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { S100Dynamicity, type S104Data, type S111Data } from '../dist/s100Types.js';
 import {
   s100WriterAvailable,
+  VERDICT_RETRY_MS,
   S100UnavailableError,
   s100WriterTestHooks as hooks,
   writeS104File,
@@ -19,7 +20,7 @@ import {
 const avail = await s100WriterAvailable();
 const skip = avail.ok ? false : `writer unavailable: ${avail.reason}`;
 
-// The package is optional and untyped here (loaded by variable specifier, like the worker does).
+// The package is optional and untyped here (loaded by variable specifier, like the child does).
 const readerOf = async (name: string): Promise<any> => import(`@dirkwa/s-100/${name}`);
 
 after(() => hooks.reset());
@@ -210,27 +211,180 @@ test('S-104 grid round trip with verticalDatum', { skip }, async () => {
   }
 });
 
-test('value buffers are transferred to the worker, not copied', { skip }, async () => {
+test('real writer: precision null keeps full float32, an undefined field keeps its default, depth from the data', { skip }, async () => {
+  await hooks.reset();
+  const mk = (): S111Data => {
+    const d = gridData();
+    d.instances.length = 1;
+    d.values.length = 1;
+    d.values[0].speeds = d.values[0].speeds.map((a) => a.map((v) => (Number.isNaN(v) ? v : v + 0.00123)));
+    return d;
+  };
+  const { openS111 } = await readerOf('s111');
+  const { openH5 } = await readerOf('hdf5');
+  const speedAt = async (bytes: Uint8Array): Promise<number> => {
+    const ds = await openS111(bytes);
+    try {
+      return ds.series[0].read(0).speed[0] as number;
+    } finally {
+      ds.close();
+    }
+  };
+  const exact = mk().values[0].speeds[0][0];
+  assert.equal(await speedAt(await writeS111File(mk(), { precision: null })), exact);
+  const rounded = await speedAt(await writeS111File(mk(), { precision: { speed: undefined, direction: 1 } }));
+  assert.ok(Math.abs(rounded * 100 - Math.round(rounded * 100)) < 1e-3, `rounded to 0.01 kn: ${rounded}`);
+
+  const layer = mk();
+  layer.depth = { kind: 'layerAverage', thickness: 10 };
+  const h5 = await openH5(await writeS111File(layer));
+  try {
+    const attrs = h5.file.get('/').attrs;
+    assert.equal(Number(attrs.depthTypeIndex.value), 2);
+    assert.equal(Number(attrs.surfaceCurrentDepth.value), 10);
+  } finally {
+    h5.close();
+  }
+});
+
+// --- Lifecycle, with a fake writer in the child: runs on any Node, with or without the package. ---
+
+/** A tiny grid answer with `n` time steps (the stub writer reports the counts; 7 hangs, 8 crashes the child). */
+function tiny(n: number): S111Data {
+  const times = Array.from({ length: n }, (_, i) => Date.UTC(2026, 0, 1, 0, i));
+  const arr = (): Float32Array[] => times.map(() => Float32Array.of(1, 2));
+  return {
+    issued: 0,
+    layout: 'grid',
+    instances: [
+      {
+        datasetId: 't',
+        dataDynamicity: S100Dynamicity.AstronomicalPrediction,
+        times,
+        grid: { origin: [0, 0], spacing: [1, 1], columns: 2, rows: 1 },
+      },
+    ],
+    values: [{ speeds: arr(), directions: arr() }],
+  };
+}
+const stubTimes = (bytes: Uint8Array): number[] => (JSON.parse(new TextDecoder().decode(bytes)) as { times: number[] }).times;
+const useStub = async (extra: Parameters<typeof hooks.configure>[0] = {}): Promise<void> => {
+  await hooks.reset();
+  hooks.configure({ probe: () => ({ ok: true }), stub: true, ...extra });
+};
+const waitFor = async (cond: () => boolean, what: string): Promise<void> => {
+  const deadline = Date.now() + 10_000;
+  while (!cond()) {
+    assert.ok(Date.now() < deadline, `timed out waiting for ${what}`);
+    await sleep(10);
+  }
+};
+const alive = (pid: number): boolean => {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+};
+
+test('the caller keeps its arrays: the input is unchanged (copied, not transferred)', async () => {
+  await useStub();
   const data = gridData();
-  const sample = data.values[0].speeds[0];
-  const lonBuf = Float64Array.of(1, 2);
-  assert.equal(sample.length, 12);
-  const p = writeS111File(data);
-  await p;
-  for (const v of data.values) for (const a of [...v.speeds, ...v.directions]) assert.equal(a.length, 0, 'input array detached');
-  assert.equal(sample.buffer.byteLength, 0);
-  assert.equal(lonBuf.length, 2); // control: an unrelated array is untouched
+  const before = structuredClone(data);
+  const lon = Float64Array.of(1, 2);
+  const st: S111Data = {
+    issued: 0,
+    layout: 'stations',
+    instances: [
+      {
+        datasetId: 's',
+        dataDynamicity: 2,
+        times: [0],
+        stations: { longitude: lon, latitude: Float64Array.of(3, 4), ids: [] },
+      },
+    ],
+    values: [{ speeds: [Float32Array.of(1, 2)], directions: [Float32Array.of(3, 4)] }],
+  };
+  await writeS111File(data);
+  await writeS111File(st);
+  assert.deepEqual(data, before);
+  assert.deepEqual(Array.from(lon), [1, 2]);
+  await hooks.reset();
 });
 
-test('an error in the writer rejects that job only', { skip }, async () => {
-  const bad = gridData();
+test('an input error rejects that job only; the child survives', async () => {
+  await useStub();
+  const bad = tiny(2);
   bad.values[0].speeds[1] = new Float32Array(3); // wrong node count
-  await assert.rejects(writeS111File(bad), /does not have 12 nodes/);
-  const bytes = await writeS111File(gridData());
-  assert.ok(bytes.length > 1000);
+  assert.deepEqual(stubTimes(await writeS111File(tiny(2))), [2]);
+  const pid = hooks.childPid();
+  await assert.rejects(writeS111File(bad), /does not have 2 nodes/);
+  assert.equal(hooks.childPid(), pid, 'same child after an input error');
+  assert.deepEqual(stubTimes(await writeS111File(tiny(3))), [3]);
+  assert.equal(hooks.stats().childrenStarted, 1);
+  await hooks.reset();
 });
 
-test('unavailable: failing probe gives S100UnavailableError, then recovery', async () => {
+test('three concurrent calls complete in order on one child', async () => {
+  await useStub();
+  const done: number[] = [];
+  const jobs = [1, 2, 3].map((n) => writeS111File(tiny(n)).then((b) => (done.push(n), stubTimes(b)[0])));
+  assert.deepEqual(await Promise.all(jobs), [1, 2, 3]);
+  assert.deepEqual(done, [1, 2, 3]);
+  assert.equal(hooks.stats().childrenStarted, 1);
+  await hooks.reset();
+});
+
+test('idle: the child is killed after the idle time and a later call starts a new one', async () => {
+  await useStub({ idleMs: 100 });
+  await writeS111File(tiny(1));
+  const pid = hooks.childPid() as number;
+  assert.ok(alive(pid));
+  await waitFor(() => !hooks.stats().childAlive, 'idle kill');
+  await waitFor(() => !alive(pid), 'the child process to be gone');
+  assert.deepEqual(stubTimes(await writeS111File(tiny(2))), [2]);
+  assert.equal(hooks.stats().childrenStarted, 2);
+  assert.notEqual(hooks.childPid(), pid);
+  await hooks.reset();
+});
+
+test('a crash rejects the running job; the queued job runs on a fresh child', async () => {
+  await useStub();
+  await writeS111File(tiny(1));
+  const pid = hooks.childPid();
+  const doomed = writeS111File(tiny(7)); // the stub never answers a 7-step file
+  const queued = writeS111File(tiny(2));
+  await waitFor(() => hooks.stats().running, 'the job to be dispatched');
+  assert.equal(hooks.stats().queued, 1);
+  assert.ok(hooks.crashChild());
+  await assert.rejects(doomed, /exited unexpectedly/);
+  assert.deepEqual(stubTimes(await queued), [2]);
+  assert.notEqual(hooks.childPid(), pid);
+  assert.equal(hooks.stats().childrenStarted, 2);
+  await hooks.reset();
+});
+
+test('the child dying by itself mid-job (process.exit) rejects that job and the next call recovers', async () => {
+  await useStub();
+  await assert.rejects(writeS111File(tiny(8)), /exited unexpectedly \(code 3\)/);
+  assert.deepEqual(stubTimes(await writeS111File(tiny(2))), [2]);
+  await hooks.reset();
+});
+
+test('a send failure rejects only that job and releases the queue', async () => {
+  await useStub({ idleMs: 100 });
+  const bad = tiny(2) as S111Data & { extra?: unknown };
+  bad.extra = () => 1; // a function cannot be structured-cloned
+  await assert.rejects(writeS111File(bad as S111Data));
+  assert.equal(hooks.stats().running, false);
+  assert.deepEqual(stubTimes(await writeS111File(tiny(4))), [4]);
+  // idle was re-armed: the child still goes away afterwards
+  await waitFor(() => !hooks.stats().childAlive, 'idle kill after a send failure');
+  await hooks.reset();
+});
+
+test('unavailable: failing probe gives S100UnavailableError and starts no child', async () => {
   await hooks.reset();
   hooks.configure({ probe: () => ({ ok: false, reason: 'no writer here' }) });
   assert.deepEqual(await s100WriterAvailable(), { ok: false, reason: 'no writer here' });
@@ -242,88 +396,57 @@ test('unavailable: failing probe gives S100UnavailableError, then recovery', asy
     writeS104File({ issued: 0, verticalDatum: 3, instances: [], values: [] }),
     (e: unknown) => e instanceof S100UnavailableError,
   );
-  assert.equal(hooks.stats().workerAlive, false, 'no worker is started to refuse');
+  assert.equal(hooks.stats().childrenStarted, 0);
   await hooks.reset();
-  assert.equal((await s100WriterAvailable()).ok, avail.ok);
 });
 
-test('unavailable: the worker cannot load the package -> S100UnavailableError, verdict cached', async () => {
-  await hooks.reset();
-  hooks.configure({ probe: () => ({ ok: true }), failWorkerLoad: true });
+test('unavailable: the child cannot load the package -> 501 path, then retried after 5 minutes', async () => {
+  let clock = 1_000;
+  await useStub({ failLoad: true, now: () => clock });
   await assert.rejects(
-    writeS111File(gridData()),
-    (e: unknown) => e instanceof S100UnavailableError && /cannot load/.test((e as Error).message),
+    writeS111File(tiny(2)),
+    (e: unknown) => e instanceof S100UnavailableError && /cannot load|injected/.test((e as Error).message),
   );
-  const v = await s100WriterAvailable();
-  assert.equal(v.ok, false);
-  await assert.rejects(writeS111File(gridData()), S100UnavailableError);
-  await hooks.reset();
-  assert.equal((await s100WriterAvailable()).ok, avail.ok);
-});
-
-test('unavailable on old Node reports the version', async () => {
-  // Same message shape the default probe gives, produced by a stand-in probe.
-  hooks.configure({ probe: () => ({ ok: false, reason: 'S-100 output needs Node 22.18 or newer (running 18.20.0)' }) });
-  await assert.rejects(writeS104File({ issued: 0, verticalDatum: 3, instances: [], values: [] }), /22\.18/);
+  assert.equal((await s100WriterAvailable()).ok, false);
+  const pid = hooks.childPid();
+  assert.equal(pid, undefined, 'the child that failed to load was killed');
+  await assert.rejects(writeS111File(tiny(2)), S100UnavailableError);
+  assert.equal(hooks.stats().childrenStarted, 1, 'the cached verdict avoids a second start');
+  clock += VERDICT_RETRY_MS + 1;
+  assert.equal((await s100WriterAvailable()).ok, true, 'a temporary verdict expires (the probe says ok again)');
   await hooks.reset();
 });
 
-test('idle termination: the worker exits after the idle time and a later call starts a new one', { skip }, async () => {
+test('unavailable: Node too old is judged by the real version check and never expires', async () => {
+  let clock = 0;
   await hooks.reset();
-  hooks.configure({ idleMs: 150 });
-  const before = hooks.stats().workersStarted;
-  await writeS111File(gridData());
-  assert.equal(hooks.stats().workerAlive, true);
-  const firstThread = hooks.workerThreadId();
-  const deadline = Date.now() + 5000;
-  while (hooks.stats().workerAlive && Date.now() < deadline) await sleep(25);
-  assert.equal(hooks.stats().workerAlive, false, 'worker terminated when idle');
-  const bytes = await writeS111File(gridData());
-  assert.ok(bytes.length > 1000);
-  assert.equal(hooks.stats().workersStarted, before + 2);
-  assert.notEqual(hooks.workerThreadId(), firstThread);
-  await hooks.reset();
-});
-
-test('a worker crash rejects the running job; the next call starts a fresh worker', { skip }, async () => {
-  await hooks.reset();
-  await writeS111File(gridData()); // warm: worker exists
-  const started = hooks.stats().workersStarted;
-  const doomed = writeS111File(gridData());
-  const second = writeS111File(gridData()); // queued behind it
-  await sleep(0);
-  await hooks.killWorker();
-  await assert.rejects(doomed, /exited unexpectedly|terminated/);
-  assert.ok((await second).length > 1000, 'the queued job runs on a fresh worker');
-  assert.equal(hooks.stats().workersStarted, started + 1);
+  hooks.configure({ nodeVersion: '18.20.4', now: () => clock });
+  const a = await s100WriterAvailable();
+  assert.equal(a.ok, false);
+  assert.match((a as { reason: string }).reason, /Node 22\.18 or newer \(running 18\.20\.4\)/);
+  await assert.rejects(writeS104File({ issued: 0, verticalDatum: 3, instances: [], values: [] }), S100UnavailableError);
+  clock += 10 * VERDICT_RETRY_MS;
+  assert.equal((await s100WriterAvailable()).ok, false, 'permanent');
+  hooks.configure({ nodeVersion: '22.17.9' });
+  assert.equal((await s100WriterAvailable()).ok, false);
+  hooks.configure({ nodeVersion: '22.18.0', probe: () => ({ ok: true }) });
+  assert.equal((await s100WriterAvailable()).ok, true);
   await hooks.reset();
 });
 
-test('three concurrent calls complete in order on one worker', { skip }, async () => {
-  await hooks.reset();
-  const before = hooks.stats().workersStarted;
-  const done: number[] = [];
-  const mk = (n: number): S111Data => {
-    const d = gridData();
-    // distinguish the jobs by the number of steps of instance 1
-    d.instances.length = 1;
-    d.values.length = 1;
-    d.instances[0].times = d.instances[0].times.slice(0, n);
-    d.values[0].speeds = d.values[0].speeds.slice(0, n);
-    d.values[0].directions = d.values[0].directions.slice(0, n);
-    return d;
-  };
-  const jobs = [1, 2, 3].map((n) => writeS111File(mk(n)).then((b) => (done.push(n), b)));
-  const results = await Promise.all(jobs);
-  assert.deepEqual(done, [1, 2, 3]);
-  assert.equal(hooks.stats().workersStarted, before + 1);
-  const { openS111 } = await readerOf('s111');
-  for (let i = 0; i < 3; i++) {
-    const ds = await openS111(results[i]);
-    assert.equal(ds.series[0].times.length, i + 1);
-    ds.close();
-  }
-  await hooks.reset();
+test('the idle writer holds the event loop open for nobody: a script that writes and returns exits on its own', async () => {
+  const script = `
+    import { writeS111File, s100WriterTestHooks as h } from ${JSON.stringify(new URL('../dist/s100Writer.js', import.meta.url).href)};
+    h.configure({ probe: () => ({ ok: true }), stub: true });
+    const times = [0];
+    const a = () => [Float32Array.of(1, 2)];
+    await writeS111File({ issued: 0, layout: 'grid', instances: [{ datasetId: 'x', dataDynamicity: 2, times, grid: { origin: [0, 0], spacing: [1, 1], columns: 2, rows: 1 } }], values: [{ speeds: a(), directions: a() }] });
+    console.log('written');
+  `;
+  const t = Date.now();
+  const out = execFileSync(process.execPath, ['--input-type=module', '-e', script], { encoding: 'utf8', timeout: 20_000 });
+  assert.match(out, /written/);
+  assert.ok(Date.now() - t < 15_000, 'did not wait for the 60 s idle timer');
 });
 
 test('no cost: importing dist/index.js loads neither s100Writer nor @dirkwa/s-100', (t) => {

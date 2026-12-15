@@ -3,15 +3,16 @@
 //
 // Real-writer size/time measurement (docs/s100-bench.md, "Writer"): predicts
 // every UTCEF current station inside a bbox with the plugin's own predictor,
-// then writes the result through src/s100Writer.ts (worker + @dirkwa/s-100)
+// then writes the result through src/s100Writer.ts (child process + @dirkwa/s-100)
 // as a grid (stations on a regular lattice) or as stations, at the default
-// precision and, for comparison, practically unrounded (the writer needs a positive precision).
+// precision and, for comparison, with `precision: null` (no rounding in the writer). NOTE: the
+// plugin's `utcefSampleAt` already rounds to 0.01 kn / 0.1 degree, so the null-precision column is
+// NOT full-mantissa data; see measure-writer-synthetic.mjs for that.
 //
 // Needs `npm run build` and the dataset (router-data). Usage:
 //   node scripts/s111-size-sim/measure-writer.mjs <file.utcef> <days> <stepMin> <w,s,e,n> <grid|stations>
 import fs from 'node:fs';
 import zlib from 'node:zlib';
-import { execFileSync } from 'node:child_process';
 
 const { parseUtcef, utcefSampleAt } = await import(new URL('../../dist/utcef.js', import.meta.url));
 const { writeS111File, s100WriterTestHooks } = await import(new URL('../../dist/s100Writer.js', import.meta.url));
@@ -23,7 +24,11 @@ if (!file || !days || !stepMin || !bbox || !layout) {
 }
 let buf = fs.readFileSync(file);
 if (buf[0] === 0x1f && buf[1] === 0x8b) buf = zlib.gunzipSync(buf);
-else if (buf[0] === 0x50 && buf[1] === 0x4b) buf = execFileSync('unzip', ['-p', file], { maxBuffer: 2e9 });
+else if (buf[0] === 0x50 && buf[1] === 0x4b) {
+  // ZIP container, single deflated entry: skip the local header and inflate (no external unzip).
+  const start = 30 + buf.readUInt16LE(26) + buf.readUInt16LE(28);
+  buf = buf.readUInt16LE(8) === 0 ? buf.subarray(start, start + buf.readUInt32LE(18)) : zlib.inflateRawSync(buf.subarray(start));
+}
 const [w, s, e, n] = bbox.split(',').map(Number);
 const st = parseUtcef(buf.toString('utf8'), file, []).currentStations.filter(
   (x) => x.longitude >= w && x.longitude <= e && x.latitude >= s && x.latitude <= n,
@@ -38,6 +43,7 @@ const sp = st.length ? times.map(() => new Float32Array(0)) : [];
 const dr = sp.slice();
 
 // Node order: stations sorted south->north, west->east on the lattice, or as listed.
+let nodes;
 let order = st.map((_, i) => i);
 let instance;
 if (layout === 'grid') {
@@ -51,12 +57,12 @@ if (layout === 'grid') {
   const idx = st.map((x) => Math.round((x.latitude - lats[0]) / dy) * columns + Math.round((x.longitude - lons[0]) / dx));
   order = idx;
   instance = { grid: { origin: [lons[0], lats[0]], spacing: [dx, dy], columns, rows } };
-  var nodes = columns * rows;
+  nodes = columns * rows;
 } else {
   instance = {
     stations: { longitude: Float64Array.from(st, (x) => x.longitude), latitude: Float64Array.from(st, (x) => x.latitude), ids: [] },
   };
-  var nodes = st.length;
+  nodes = st.length;
 }
 const speeds = times.map(() => new Float32Array(nodes).fill(NaN));
 const dirs = times.map(() => new Float32Array(nodes).fill(NaN));
@@ -90,13 +96,13 @@ console.log(
 );
 for (const [label, opts] of [
   ['default precision (0.01 kn, 1 deg)', {}],
-  ['practically unrounded (precision 1e-6)', { precision: { speed: 1e-6, direction: 1e-6 } }],
+  ['no rounding in the writer (precision null)', { precision: null }],
   ['default again (warm worker)', {}],
 ]) {
-  const cold = s100WriterTestHooks.stats().workersStarted === 0;
+  const cold = s100WriterTestHooks.stats().childrenStarted === 0;
   const t = performance.now();
   const bytes = await writeS111File(mk(), opts);
   const ms = Math.round(performance.now() - t);
-  console.log(`  ${label}: ${mb(bytes.length)} MB, ${ms} ms${cold ? ' (includes cold worker start + module load)' : ''}`);
+  console.log(`  ${label}: ${mb(bytes.length)} MB, ${ms} ms${cold ? ' (includes cold child start + module load)' : ''}`);
 }
-await s100WriterTestHooks.reset();
+// No reset: the idle child holds nothing open, the process exits by itself.
