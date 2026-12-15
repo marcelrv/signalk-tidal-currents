@@ -29,7 +29,7 @@ import {
   GribCurrentsData,
   GridSeries,
   TimeDependence,
-  TimeSlot,
+  gribAnsweringSlot,
   gribClaimSeries,
   gribSeriesInRange,
   gribSeriesSample,
@@ -502,25 +502,23 @@ function claimLoop(
  * - A claim won by a stack layer: that layer's `datasetId`.
  * - A claim won by a type-rank fallback layer: the first stack entry (in
  *   priority order) of the same type whose files contain the answering file —
- *   GRIB: the file of the series slot nearest `timeMs` (a series can mix
- *   files of several datasets, so the slot answering at that time decides;
- *   with interpolation the nearer of the two bracketing slots); UTCEF:
- *   `station.file`.
+ *   GRIB: the file of the slot that answers the sampler at (lat, lon, timeMs)
+ *   (`gribAnsweringSlot`: of the two bracketing slots the only one with a
+ *   value there, else the nearer; a series can mix files of several
+ *   datasets); UTCEF: `station.file`.
  * - Legacy harmonic station answered by the fallback layer: the legacy
  *   dataset has no per-file provenance, so it maps to the first stack entry
  *   of type `harmonic` if the stack has one, else `undefined`.
  * - `undefined` when no stack entry owns the file (e.g. hand-built data with
  *   no `file`, or a file no longer in the stack).
  */
-export function datasetIdOfClaim(ctx: ResolveCtx, claim: Claim, timeMs: number): string | undefined {
+export function datasetIdOfClaim(ctx: ResolveCtx, claim: Claim, lat: number, lon: number, timeMs: number): string | undefined {
   if (claim.layer.datasetId !== undefined) return claim.layer.datasetId;
   let file: string | undefined;
   let type: SourceType;
   if (claim.source === 'grib') {
     type = 'grib2';
-    let best: TimeSlot | undefined;
-    for (const slot of claim.series.slots) if (!best || Math.abs(slot.time - timeMs) < Math.abs(best.time - timeMs)) best = slot;
-    file = best?.file;
+    file = gribAnsweringSlot(claim.series, lat, lon, timeMs)?.file;
   } else if (claim.source === 'utcef') {
     type = 'utcef';
     file = claim.station.file;

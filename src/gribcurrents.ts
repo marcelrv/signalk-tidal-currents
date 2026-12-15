@@ -378,7 +378,7 @@ function sampleSlot(slot: TimeSlot, lat: number, lon: number): { u: number; v: n
 }
 
 /** Index of the slot at/just before `timeMs` in a sorted list, or -1 when out of range (beyond the clamp slack). */
-function bracketIndex(slots: TimeSlot[], timeMs: number): number {
+export function bracketIndex(slots: TimeSlot[], timeMs: number): number {
   if (slots.length === 0) return -1;
   const slack = gribTimeSlackMs(slots);
   if (timeMs < slots[0].time - slack) return -1;
@@ -395,6 +395,24 @@ function bracketIndex(slots: TimeSlot[], timeMs: number): number {
 }
 
 const scratchCell: GridCell = { i0: 0, i1: 0, j0: 0, j1: 0, wx: 0, wy: 0 };
+
+/**
+ * The slot whose file answers `gribSeriesSample` at a point: of the two
+ * bracketing slots, the only one with a value there, else the nearer one in
+ * time. Null when the sample would be null. Same bracket and slack as the
+ * sampler; for reporting (dataset identity), not on the probe path.
+ */
+export function gribAnsweringSlot(series: GridSeries, lat: number, lon: number, timeMs: number): TimeSlot | null {
+  const lo = bracketIndex(series.slots, timeMs);
+  if (lo < 0) return null;
+  const s0 = series.slots[lo];
+  const s1 = series.slots[Math.min(lo + 1, series.slots.length - 1)];
+  const a = sampleSlot(s0, lat, lon);
+  if (s1 === s0) return a ? s0 : null;
+  const b = sampleSlot(s1, lat, lon);
+  if (a && b) return timeMs - s0.time <= s1.time - timeMs ? s0 : s1;
+  return a ? s0 : b ? s1 : null;
+}
 
 /** Is `timeMs` inside the series' slots (± the clamp slack)? The only time dependence of a coverage probe besides partially-defined cells. */
 export function gribSeriesInRange(series: GridSeries, timeMs: number): boolean {

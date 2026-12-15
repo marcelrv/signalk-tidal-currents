@@ -294,32 +294,59 @@ test('datasetIdOfClaim: stack winner, UTCEF/GRIB fallback by answering file, leg
   const ctx = createResolveCtx(withStack, 50);
 
   // Stack winners.
-  assert.equal(datasetIdOfClaim(ctx, claimAt(ctx, 53.2, 5.2, T0)!, T0), 'ia');
-  assert.equal(datasetIdOfClaim(ctx, claimAt(ctx, 53.2, 5.2, T0 + 10 * HOUR)!, T0 + 10 * HOUR), 'ib');
+  assert.equal(datasetIdOfClaim(ctx, claimAt(ctx, 53.2, 5.2, T0)!, 53.2, 5.2, T0), 'ia');
+  assert.equal(datasetIdOfClaim(ctx, claimAt(ctx, 53.2, 5.2, T0 + 10 * HOUR)!, 53.2, 5.2, T0 + 10 * HOUR), 'ib');
 
   // Fallback winners: claims taken without a stack, mapped through the stack.
   const bare = createResolveCtx(base, 50);
   const g0 = claimAt(bare, 53.2, 5.2, T0)!;
   assert.equal(g0.layer.stack, false);
-  assert.equal(datasetIdOfClaim(ctx, g0, T0), 'ia');
-  assert.equal(datasetIdOfClaim(ctx, g0, T0 + 9 * HOUR), 'ib', 'the slot nearest the time names the file');
+  assert.equal(datasetIdOfClaim(ctx, g0, 53.2, 5.2, T0), 'ia');
+  assert.equal(datasetIdOfClaim(ctx, g0, 53.2, 5.2, T0 + 9 * HOUR), 'ib', 'the slot nearest the time names the file');
   const noGrib = createResolveCtx({ ...base, sourcePriority: ['utcef', 'harmonic'] }, 50);
   const u = claimAt(noGrib, 53.2, 5.2, T0)!;
   assert.equal(u.source, 'utcef');
   assert.equal(u.layer.stack, false);
-  assert.equal(datasetIdOfClaim(ctx, u, T0), 'iu');
+  assert.equal(datasetIdOfClaim(ctx, u, 53.2, 5.2, T0), 'iu');
   // A station in a file the stack does not list has no dataset.
   const y = claimAt(noGrib, 54.5, 8.0, T0)!;
   assert.equal(y.source, 'utcef');
-  assert.equal(datasetIdOfClaim(ctx, y, T0), undefined);
+  assert.equal(datasetIdOfClaim(ctx, y, 54.5, 8.0, T0), undefined);
   // The stack with no entry at all: nothing to map to.
-  assert.equal(datasetIdOfClaim(createResolveCtx(base, 50), u, T0), undefined);
+  assert.equal(datasetIdOfClaim(createResolveCtx(base, 50), u, 53.2, 5.2, T0), undefined);
 
   // Legacy station: the stack's harmonic entry if any, else undefined.
   const legacyOnly = createResolveCtx({ ...base, grib: undefined, utcef: undefined }, 50);
   const st = claimAt(legacyOnly, 53.2, 5.2, T0);
   assert.ok(st, 'legacy fixture claims at the probe point');
   assert.equal(st.source, 'station');
-  assert.equal(datasetIdOfClaim(ctx, st, T0), 'ih');
-  assert.equal(datasetIdOfClaim(createResolveCtx({ ...base, datasetRank: () => stack.slice(0, 3) }, 50), st, T0), undefined);
+  assert.equal(datasetIdOfClaim(ctx, st, 53.2, 5.2, T0), 'ih');
+  assert.equal(datasetIdOfClaim(createResolveCtx({ ...base, datasetRank: () => stack.slice(0, 3) }, 50), st, 53.2, 5.2, T0), undefined);
+});
+
+test('datasetIdOfClaim: where one bracketing slot has no value, its neighbour names the file (matches the stack winner)', () => {
+  const n = 7;
+  const holey = new Array<number>(n * n).fill(1);
+  for (let j = 0; j < n; j++) holey[j * n] = NaN; // column 0 (lon 4.9) is missing in a.grb2
+  const grib = createGribSource(
+    gribDirOf({
+      'a.grb2': uvFields(52.9, 4.9, 0.1, n, { u: holey }),
+      'b.grb2': uvFields(52.9, 4.9, 0.1, n, { forecastHours: 1 }),
+    }),
+    0,
+  );
+  const stack = [
+    { id: 'ia', type: 'grib2' as const, files: ['a.grb2'] },
+    { id: 'ib', type: 'grib2' as const, files: ['b.grb2'] },
+  ];
+  const base = { data: null, error: null, grib, preferGrib: true };
+  const ctx = createResolveCtx({ ...base, datasetRank: () => stack }, 50);
+  const bare = createResolveCtx(base, 50);
+  const t = T0 + 10 * 60_000; // nearer slot a (+0 h), but a has no value at lon 4.9
+  const fallback = claimAt(bare, 53.0, 4.9, t)!;
+  assert.equal(fallback.layer.stack, false);
+  assert.equal(datasetIdOfClaim(ctx, fallback, 53.0, 4.9, t), 'ib');
+  assert.equal(datasetIdOfClaim(ctx, claimAt(ctx, 53.0, 4.9, t)!, 53.0, 4.9, t), 'ib');
+  // Elsewhere both slots have values: the nearer one names the file.
+  assert.equal(datasetIdOfClaim(ctx, claimAt(bare, 53.0, 5.2, t)!, 53.0, 5.2, t), 'ia');
 });
