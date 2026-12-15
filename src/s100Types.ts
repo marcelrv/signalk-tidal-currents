@@ -1,0 +1,102 @@
+// SPDX-FileCopyrightText: 2026 Marcel Verpaalen
+// SPDX-License-Identifier: Apache-2.0
+
+/**
+ * The plugin-side shape of an S-111 / S-104 answer, between the sampling
+ * engine (`s100Sample.ts`, which fills it from the resolver) and the writer
+ * worker (`s100Writer.ts`, which hands it to `@dirkwa/s-100`). Plain data
+ * and typed arrays only, so it can be posted to a worker with the value
+ * buffers transferred. Deliberately free of any import from `@dirkwa/s-100`:
+ * the writer is an optional dependency loaded on first use, and nothing that
+ * runs for a user who never asks for S-100 may pull it in.
+ *
+ * Maps one-to-one onto the writer's `SurfaceCurrentFile` / `WaterLevelFile`:
+ * one {@link S100Instance} per feature instance (one per data source), each
+ * on its own grid or at its own stations, with its own times. One answer
+ * holds grid instances or station instances, never both (the data coding
+ * format is a container attribute in S-100 Part 10c).
+ */
+
+/** S-100 Part 10c `dataDynamicity` values used here. */
+export const S100Dynamicity = {
+  /** Harmonic prediction (UTCEF, legacy stations). */
+  AstronomicalPrediction: 2,
+  /** Model forecast (GRIB). */
+  HydrodynamicForecast: 5,
+} as const;
+export type S100Dynamicity = (typeof S100Dynamicity)[keyof typeof S100Dynamicity];
+
+/**
+ * A regular lon/lat grid. Nodes run row by row from the south-west node
+ * (index = row * columns + column), as the writer and the S-100 reader
+ * expect. Longitudes in [-180, 180]; a source grid crossing ±180° becomes
+ * two instances, one each side.
+ */
+export interface S100Grid {
+  /** Longitude and latitude of the south-west node, degrees. */
+  origin: [number, number];
+  /** Degrees between nodes, east and north; both > 0. */
+  spacing: [number, number];
+  columns: number;
+  rows: number;
+}
+
+/** Fixed stations, one entry per station, in value order. Longitudes in [-180, 180). */
+export interface S100Stations {
+  longitude: Float64Array;
+  latitude: Float64Array;
+  /** The plugin's station ids, same order (not written to the file; for tests and diagnostics). */
+  ids: string[];
+}
+
+interface InstanceBase {
+  /** The dataset that answers this instance (`datasetIdOfClaim`), e.g. an install id or `orphan:grib:<file>`. */
+  datasetId: string;
+  dataDynamicity: S100Dynamicity;
+  /** Epoch ms per time step, strictly increasing, whole seconds. */
+  times: number[];
+}
+
+/** One feature instance: on a grid or at stations, never both. */
+export type S100Instance = InstanceBase & ({ grid: S100Grid; stations?: undefined } | { stations: S100Stations; grid?: undefined });
+
+/** S-111 values of one instance: one array per time, `nodes` long each; NaN = no value (FILL). */
+export interface S111InstanceValues {
+  /** Knots, >= 0. */
+  speeds: Float32Array[];
+  /** Degrees true the current flows towards, [0, 360). */
+  directions: Float32Array[];
+}
+
+/** S-104 values of one instance: metres above the answer's vertical datum, one array per time; NaN = no value. */
+export interface S104InstanceValues {
+  heights: Float32Array[];
+}
+
+/** A complete S-111 answer, ready for the writer. */
+export interface S111Data {
+  /** Epoch ms the answer was issued (generation time). */
+  issued: number;
+  layout: 'grid' | 'stations';
+  instances: S100Instance[];
+  /** Same order and length as `instances`. */
+  values: S111InstanceValues[];
+}
+
+/** A complete S-104 answer, ready for the writer. Grid only; one vertical datum per file. */
+export interface S104Data {
+  issued: number;
+  /** S-100 vertical datum code (e.g. 12 = LAT). */
+  verticalDatum: number;
+  instances: (S100Instance & { grid: S100Grid })[];
+  values: S104InstanceValues[];
+}
+
+/** Writer options with the defaults from docs/s100-design.md. */
+export const S111_PRECISION = { speed: 0.01, direction: 1 } as const;
+export const S104_PRECISION = 0.01;
+
+/** Number of nodes of an instance (grid columns × rows, or stations). */
+export function instanceNodes(i: S100Instance): number {
+  return i.grid ? i.grid.columns * i.grid.rows : i.stations.longitude.length;
+}
