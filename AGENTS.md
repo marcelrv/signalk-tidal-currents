@@ -111,7 +111,7 @@ harmonic currents — see `specs/utcef-specification.md` in `router-data`).
   box as `east + 360` (the resolver's 10° extent buckets wrap mod 360) — don't
   merge per-part contexts by object identity.
 - `src/s100Types.ts` — the plugin-side S-111/S-104 answer shape shared by the
-  sampler and the writer worker (`S111Data`: instances with `grid` or
+  sampler and the writer child (`S111Data`: instances with `grid` or
   `stations`, own `times`, one `Float32Array` per time; NaN = FILL). Plain data
   only: no import from `@dirkwa/s-100` (an optional dependency), so nothing
   that runs for a non-S-100 user pulls it in.
@@ -145,31 +145,44 @@ harmonic currents — see `specs/utcef-specification.md` in `router-data`).
   Budget = stations × steps (`S100BudgetError` suggests a power-of-two `stepMs`
   multiple and/or an earlier `end`). UTCEF `metadata.grid` datasets (router-data#29)
   are not handled yet.
-- `src/s100Writer.ts` + `src/s100WriterChild.ts` — S-111/S-104 file writer.
-  `writeS111File(S111Data)` / `writeS104File(S104Data)` → `Promise<Uint8Array>`
-  (`precision: null` = no rounding; an undefined field keeps its default);
+- `src/s100Writer.ts` + `src/s100WriterChild.ts` (+ `s100WriterProtocol.ts`:
+  message types and sizes, importable without running the child) — S-111/S-104
+  file writer. **Serve with the stream form**: `writeS111Stream(S111Data, {precision?,
+  signal?})` / `writeS104Stream` → `Promise<S100FileStream>` (`size`,
+  `AsyncIterable<Uint8Array>` of <= 64 KB chunks valid until the next one,
+  `destroy()`); it resolves once the file is complete in the child, so a 501/500
+  surfaces before any byte. `writeS111File` / `writeS104File` concatenate into one
+  standalone `Uint8Array` (holds the whole file here; tests, small files).
+  `precision: null` = no rounding; an undefined field keeps its default.
   `s100WriterAvailable()` → `{ok}|{ok:false,reason}`. `@dirkwa/s-100` is an
-  **optionalDependency** (Node >= 22.18; the plugin keeps `>=18`; it adds about
-  22 MB to an install, portrayal deps included). It is imported ONLY inside the
-  child, by a variable specifier (`import(spec)`: no static import, no types
-  needed at build; the plugin is ESM so no `new Function` trick); the first
-  load does a tiny warm-up write so a broken h5wasm start is `unavailable`.
-  The main side imports nothing heavy and nothing imports it until the routes
-  do (test: dist/index.js loads neither). **A forked child process, not a
-  worker thread**: after a worker's idle exit 40-45 MB stayed in the plugin
-  process; a child's heap goes back to the OS (docs/s100-bench.md, "Writer").
-  `fork(URL, {serialization: 'advanced', execArgv: [], stdio: stderr inherited})`;
-  one lazily started child, serial queue, killed after 60 s idle, exits on
-  IPC `disconnect` (never orphaned), child and channel are ref'd only while a
-  job runs. Data is **copied** (the caller's arrays stay intact). A crash or
-  any error that is not an input-validation error rejects the running job and
-  the child is replaced; queued jobs run on the fresh one. Unavailable (old
-  Node: permanent; package missing or unloadable: cached 5 min, then
-  retried) → `S100UnavailableError` (→ HTTP 501). Depth comes from the
-  optional `S111Data.depth`, default `heightOrDepth` 0 m below datum 3 (MSL):
-  the sources are surface-level values, not a layer mean. Tests use
-  `s100WriterTestHooks` (probe, idle time, Node version, clock, `stub` = a fake
-  writer in the child so the lifecycle tests run without the package).
+  **optionalDependency** (Node >= 22.18; the plugin keeps `>=18`; about 22 MB per
+  install, portrayal deps included), imported ONLY inside the child by a variable
+  specifier (no static import, no types at build; the plugin is ESM so no
+  `new Function` trick); the first load does a tiny warm-up write so a broken
+  h5wasm start is `unavailable`. Nothing imports it until the routes do (test:
+  dist/index.js loads neither). **A forked child process, not a worker thread**
+  (a worker left 40-45 MB in the plugin process after its idle exit):
+  `fork(URL, {serialization: 'advanced', execArgv: [], stderr inherited})`, one
+  lazily started child, serial queue, killed after 60 s idle, exits on IPC
+  `disconnect` and quietly on a broken channel, ref'd only while a job runs.
+  **Memory rule: nothing big in the plugin process.** Data is copied as small
+  messages (header; stations in pieces of 4096; values one step per message, in
+  pieces of <= 64 KB), the file comes back in 64 KB chunks with a window of 4
+  unacked (backpressure); a consumer that stops reading is cut off after 60 s
+  (the child is killed, the queue moves on), as is one that `break`s, `destroy()`s
+  or aborts. Each message's ArrayBuffer is freed only at a V8 collection and
+  glibc keeps the high-water mark, so a minor GC runs every 16 messages during a
+  job (`v8.setFlagsFromString('--expose-gc')` + `vm`; skipped if unavailable):
+  without it the plugin kept +30 MB per 12 MB of traffic, with it +6-9 MB
+  (docs/s100-bench.md, "Writer"). Never send a big buffer in one message.
+  A crash or any non-input error rejects the running job and replaces the child;
+  an `unavailable` answer fails all queued jobs at once. Unavailable (old Node:
+  permanent; package missing or unloadable: cached 5 min) → `S100UnavailableError`
+  (→ HTTP 501). Depth: optional `S111Data.depth`, default `heightOrDepth` 0 m
+  below datum 3 (MSL): surface-level values, not a layer mean. Tests use
+  `s100WriterTestHooks` (probe, idle/stall time, Node version, clock, message
+  size tracking, `stub` = a fake writer in the child: lifecycle tests run without
+  the package).
 - `src/gribwaterlevel.ts` — scalar water level GRIB2 (discipline 10, category
   3, parameter 1; surface only: type unspecified, 1, or 160 at depth 0 —
   `isUsableWaterLevelField` in `grib2.ts`, shared with `loadGribDir`). Same

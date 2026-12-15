@@ -2,17 +2,20 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import { strict as assert } from 'node:assert';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { after, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as sleep } from 'node:timers/promises';
 
+import { CHUNK_BYTES, CHUNK_WINDOW } from '../dist/s100WriterProtocol.js';
 import { S100Dynamicity, type S104Data, type S111Data } from '../dist/s100Types.js';
 import {
   s100WriterAvailable,
   VERDICT_RETRY_MS,
   S100UnavailableError,
   s100WriterTestHooks as hooks,
+  writeS104Stream,
+  writeS111Stream,
   writeS104File,
   writeS111File,
 } from '../dist/s100Writer.js';
@@ -372,16 +375,158 @@ test('the child dying by itself mid-job (process.exit) rejects that job and the 
   await hooks.reset();
 });
 
-test('a send failure rejects only that job and releases the queue', async () => {
+test('a send failure rejects only that job, replaces the child and releases the queue', async () => {
   await useStub({ idleMs: 100 });
-  const bad = tiny(2) as S111Data & { extra?: unknown };
-  bad.extra = () => 1; // a function cannot be structured-cloned
-  await assert.rejects(writeS111File(bad as S111Data));
+  const bad = tiny(2);
+  bad.instances[0].times[0] = (() => 1) as unknown as number; // a function cannot be structured-cloned
+  await assert.rejects(writeS111File(bad));
   assert.equal(hooks.stats().running, false);
   assert.deepEqual(stubTimes(await writeS111File(tiny(4))), [4]);
   // idle was re-armed: the child still goes away afterwards
   await waitFor(() => !hooks.stats().childAlive, 'idle kill after a send failure');
   await hooks.reset();
+});
+
+test('stream: chunks of at most 64 KB, the right size and bytes, and a standalone buffer from the file wrapper', async () => {
+  await useStub();
+  const stream = await writeS111Stream(tiny(9));
+  assert.equal(stream.size, 300_000);
+  let total = 0;
+  let n = 0;
+  for await (const c of stream) {
+    assert.ok(c.length <= CHUNK_BYTES && c.length > 0);
+    for (let i = 0; i < c.length; i += 997) assert.equal(c[i], (total + i) % 251);
+    total += c.length;
+    n++;
+  }
+  assert.equal(total, 300_000);
+  assert.equal(n, Math.ceil(300_000 / CHUNK_BYTES));
+  const file = await writeS111File(tiny(9));
+  assert.equal(file.byteOffset, 0);
+  assert.equal(file.buffer.byteLength, file.length);
+  assert.equal(file.length, 300_000);
+  await hooks.reset();
+});
+
+test('a job crosses the channel as small messages (values one step at a time, stations in pieces)', async () => {
+  await useStub();
+  hooks.configure({ stub: true, trackMessageSizes: true });
+  const nodes = 40_000;
+  const data: S111Data = {
+    issued: 0,
+    layout: 'stations',
+    instances: [
+      {
+        datasetId: 'big',
+        dataDynamicity: 2,
+        times: [0, 1000, 2000],
+        stations: { longitude: new Float64Array(nodes), latitude: new Float64Array(nodes), ids: [] },
+      },
+    ],
+    values: [{ speeds: [0, 1, 2].map(() => new Float32Array(nodes)), directions: [0, 1, 2].map(() => new Float32Array(nodes)) }],
+  };
+  // views on one shared buffer, as the samplers allocate them
+  const shared = new Float32Array(nodes * 3);
+  data.values[0].speeds = [0, 1, 2].map((i) => shared.subarray(i * nodes, (i + 1) * nodes));
+  assert.deepEqual(stubTimes(await writeS111File(data)), [3]);
+  const max = hooks.stats().maxMessageBytes;
+  assert.ok(max > 0 && max < 128 * 1024, `largest message ${max} bytes`);
+  await hooks.reset();
+});
+
+test('backpressure: the child sends only a small window ahead of an idle consumer', async () => {
+  await useStub({ stallMs: 30_000 });
+  const stream = await writeS111Stream(tiny(10)); // 10 MB
+  assert.equal(stream.size, 10_000_000);
+  await waitFor(() => hooks.stats().buffered >= CHUNK_WINDOW, 'the window to fill');
+  await sleep(200);
+  assert.equal(hooks.stats().buffered, CHUNK_WINDOW, 'no more than the window is buffered here');
+  let total = 0;
+  for await (const c of stream) total += c.length;
+  assert.equal(total, 10_000_000);
+  await hooks.reset();
+});
+
+test('a consumer that breaks off cancels the job; the next job gets a fresh child', async () => {
+  await useStub();
+  const stream = await writeS111Stream(tiny(10));
+  for await (const c of stream) {
+    assert.ok(c.length > 0);
+    break;
+  }
+  assert.deepEqual(stubTimes(await writeS111File(tiny(2))), [2]);
+  assert.equal(hooks.stats().childrenStarted, 2);
+  await hooks.reset();
+});
+
+test('a consumer that stops reading is cut off after the stall time and the queue moves on', async () => {
+  await useStub({ stallMs: 100 });
+  const stream = await writeS111Stream(tiny(10));
+  const queued = writeS111File(tiny(3));
+  await sleep(400);
+  await assert.rejects(stream[Symbol.asyncIterator]().next(), /stalled/);
+  assert.deepEqual(stubTimes(await queued), [3]);
+  await hooks.reset();
+});
+
+test('an AbortSignal drops a queued job and cancels a running one', async () => {
+  await useStub();
+  const first = await writeS111Stream(tiny(10));
+  const ac = new AbortController();
+  const queued = writeS111File(tiny(2));
+  const abortable = writeS111Stream(tiny(2), { signal: ac.signal });
+  await waitFor(() => hooks.stats().queued === 2, 'two queued jobs');
+  ac.abort();
+  await assert.rejects(abortable, { name: 'AbortError' });
+  assert.equal(hooks.stats().queued, 1);
+  first.destroy(); // cancels the running one; the queued job proceeds on a fresh child
+  assert.deepEqual(stubTimes(await queued), [2]);
+  // aborting a stream that is being read ends it with an AbortError
+  const live = new AbortController();
+  const s = await writeS111Stream(tiny(10), { signal: live.signal });
+  const it = s[Symbol.asyncIterator]();
+  await it.next();
+  live.abort();
+  await assert.rejects(
+    async () => {
+      for (;;) if ((await it.next()).done) return;
+    },
+    { name: 'AbortError' },
+  );
+  await hooks.reset();
+});
+
+test('unavailable: every queued job fails at once, without a child per job', async () => {
+  await useStub({ failLoad: true });
+  const results = await Promise.allSettled([
+    writeS111File(tiny(2)),
+    writeS111File(tiny(3)),
+    writeS104File({ issued: 0, verticalDatum: 3, instances: [], values: [] }),
+  ]);
+  for (const r of results) {
+    assert.equal(r.status, 'rejected');
+    assert.ok((r as PromiseRejectedResult).reason instanceof S100UnavailableError);
+  }
+  assert.equal(hooks.stats().childrenStarted, 1);
+  await hooks.reset();
+});
+
+test('the child leaves quietly when the parent dies mid-job (no stack trace)', async () => {
+  const script = `
+    import { writeS111Stream, s100WriterTestHooks as h } from ${JSON.stringify(new URL('../dist/s100Writer.js', import.meta.url).href)};
+    h.configure({ probe: () => ({ ok: true }), stub: true });
+    const times = Array.from({ length: 10 }, (_, i) => i);
+    const a = () => times.map(() => Float32Array.of(1, 2));
+    const s = await writeS111Stream({ issued: 0, layout: 'grid', instances: [{ datasetId: 'x', dataDynamicity: 2, times, grid: { origin: [0, 0], spacing: [1, 1], columns: 2, rows: 1 } }], values: [{ speeds: a(), directions: a() }] });
+    await s[Symbol.asyncIterator]().next();
+    console.log(h.childPid());
+    process.exit(0);
+  `;
+  const r = spawnSync(process.execPath, ['--input-type=module', '-e', script], { encoding: 'utf8', timeout: 20_000 });
+  assert.equal(r.stderr, '', 'nothing on stderr');
+  const pid = Number(r.stdout.trim());
+  assert.ok(pid > 0);
+  await waitFor(() => !alive(pid), 'the orphan to exit');
 });
 
 test('unavailable: failing probe gives S100UnavailableError and starts no child', async () => {
@@ -396,6 +541,7 @@ test('unavailable: failing probe gives S100UnavailableError and starts no child'
     writeS104File({ issued: 0, verticalDatum: 3, instances: [], values: [] }),
     (e: unknown) => e instanceof S100UnavailableError,
   );
+  await assert.rejects(writeS104Stream({ issued: 0, verticalDatum: 3, instances: [], values: [] }), S100UnavailableError);
   assert.equal(hooks.stats().childrenStarted, 0);
   await hooks.reset();
 });
@@ -441,6 +587,7 @@ test('the idle writer holds the event loop open for nobody: a script that writes
     const times = [0];
     const a = () => [Float32Array.of(1, 2)];
     await writeS111File({ issued: 0, layout: 'grid', instances: [{ datasetId: 'x', dataDynamicity: 2, times, grid: { origin: [0, 0], spacing: [1, 1], columns: 2, rows: 1 } }], values: [{ speeds: a(), directions: a() }] });
+    await h.reset(); // must not hang although the idle child is unref'd
     console.log('written');
   `;
   const t = Date.now();

@@ -15,22 +15,19 @@
  * broken h5wasm start-up shows as `unavailable` (501) and not as a failed
  * request.
  *
- * Exits when the parent disconnects (never orphaned). `--stub` replaces the
- * package by a fake writer (tests of the lifecycle without the package): it
- * returns JSON of the series' time counts, hangs when a series has 7 times
- * and exits abruptly when it has 8.
+ * The parent sends a job as many small messages and gets the file back as
+ * 64 KB chunks with a small ack window; see `s100Writer.ts` for why nothing
+ * big ever crosses the channel. Exits when the parent disconnects (never
+ * orphaned) and quietly when the channel breaks.
+ *
+ * `--stub` replaces the package by a fake writer (tests of the lifecycle
+ * without the package): it returns JSON of the series' time counts, hangs when
+ * a series has 7 times, exits abruptly when it has 8, and returns 300,000 bytes
+ * (9 times) or 10 MB (10 times) of a counting pattern.
  */
 
 import { instanceNodes, S104_PRECISION, S111_PRECISION, type S100Instance, type S104Data, type S111Data } from './s100Types.js';
-
-export type ChildRequest =
-  | { id: number; kind: 's111'; data: S111Data; opts: { precision?: { speed?: number; direction?: number } | null } }
-  | { id: number; kind: 's104'; data: S104Data; opts: { precision?: number | null } };
-
-export type ChildResponse =
-  | { id: number; ok: true; bytes: Uint8Array }
-  /** `unavailable`: the package or its WASM cannot load; `input`: the data is wrong (the child stays usable); `error`: anything else (the parent restarts the child). */
-  | { id: number; ok: false; code: 'unavailable' | 'input' | 'error'; message: string };
+import { CHUNK_BYTES, CHUNK_WINDOW, type FromChild, type JobHeader, type Quantity, type ToChild } from './s100WriterProtocol.js';
 
 /** The slice of the writer's API used here (local types: the package is optional). */
 interface WriterModule {
@@ -80,6 +77,8 @@ function stubModule(): WriterModule {
     const lens = (file as { series: { times: string[] }[] }).series.map((s) => s.times.length);
     if (lens.includes(8)) process.exit(3);
     if (lens.includes(7)) return new Promise(() => undefined); // hangs until the parent kills us
+    const big = lens.includes(9) ? 300_000 : lens.includes(10) ? 10_000_000 : 0;
+    if (big) return Promise.resolve(Uint8Array.from({ length: big }, (_, i) => i % 251));
     return Promise.resolve(new TextEncoder().encode(JSON.stringify({ stub: true, times: lens })));
   };
   return { writeS111: run, writeS104: run };
@@ -154,25 +153,146 @@ async function writeS104(data: S104Data, opts: { precision?: number | null }): P
   });
 }
 
+// --- Job assembly and result streaming ---
+
+interface JobState {
+  id: number;
+  header: JobHeader;
+  stations: ({ longitude: Float64Array; latitude: Float64Array } | undefined)[];
+  /** [instance][quantity] -> one slot per time step */
+  values: Record<string, (Float32Array | undefined)[]>[];
+}
+let job: JobState | undefined;
+let inflight = 0;
+let wake: (() => void) | undefined;
+
+const pieceOf = <T extends Float32Array | Float64Array>(whole: T, offset: number, piece: T, what: string): void => {
+  if (!Number.isInteger(offset) || offset < 0 || offset + piece.length > whole.length) throw new InputError(`${what}: piece out of range`);
+  whole.set(piece as never, offset);
+};
+
+function onJob(id: number, header: JobHeader): void {
+  const quantities: Quantity[] = header.kind === 's111' ? ['speeds', 'directions'] : ['heights'];
+  job = {
+    id,
+    header,
+    stations: header.instances.map((i) =>
+      i.stations === undefined ? undefined : { longitude: new Float64Array(i.stations), latitude: new Float64Array(i.stations) },
+    ),
+    values: header.instances.map((i) =>
+      Object.fromEntries(quantities.map((q) => [q, new Array<Float32Array | undefined>(i.times.length)])),
+    ),
+  };
+}
+
+function nodesOf(h: JobHeader['instances'][number]): number {
+  return h.grid ? h.grid.columns * h.grid.rows : (h.stations ?? 0);
+}
+
+function onValues(m: Extract<ToChild, { type: 'values' }>): void {
+  const inst = job?.header.instances[m.instance];
+  const steps = job?.values[m.instance]?.[m.quantity];
+  if (!job || !inst || !steps || !(m.step >= 0 && m.step < steps.length))
+    throw new InputError('values: unknown instance, quantity or step');
+  const arr = (steps[m.step] ??= new Float32Array(nodesOf(inst)));
+  pieceOf(arr, m.offset, m.data, `${m.quantity} step ${m.step}`);
+}
+
+function assemble(j: JobState): S111Data | S104Data {
+  const instances = j.header.instances.map((h, k) => {
+    const base = { datasetId: h.datasetId, dataDynamicity: h.dataDynamicity as S100Instance['dataDynamicity'], times: h.times };
+    const st = j.stations[k];
+    return h.grid ? { ...base, grid: h.grid } : { ...base, stations: { longitude: st!.longitude, latitude: st!.latitude, ids: [] } };
+  });
+  const arrays = (k: number, q: Quantity): Float32Array[] => {
+    const a = j.values[k][q];
+    if (a.some((x) => x === undefined)) throw new InputError(`${q} of instance ${k}: a step is missing`);
+    return a as Float32Array[];
+  };
+  if (j.header.kind === 's111') {
+    return {
+      issued: j.header.issued,
+      depth: j.header.depth,
+      layout: j.header.layout,
+      instances,
+      values: instances.map((_, k) => ({ speeds: arrays(k, 'speeds'), directions: arrays(k, 'directions') })),
+    } as S111Data;
+  }
+  return {
+    issued: j.header.issued,
+    verticalDatum: j.header.verticalDatum,
+    instances,
+    values: instances.map((_, k) => ({ heights: arrays(k, 'heights') })),
+  } as S104Data;
+}
+
+/** Send to the parent; if the parent is gone (EPIPE, disconnected) leave quietly, never with a stack trace. */
+function out(msg: FromChild): Promise<void> {
+  return new Promise((resolve) => {
+    if (!process.connected || !process.send) return process.exit(0);
+    try {
+      process.send(msg, (err: Error | null) => (err ? process.exit(0) : resolve()));
+    } catch {
+      process.exit(0);
+    }
+  });
+}
+
+async function sendFile(id: number, bytes: Uint8Array): Promise<void> {
+  await out({ type: 'start', id, size: bytes.length });
+  inflight = 0;
+  for (let o = 0; o < bytes.length; o += CHUNK_BYTES) {
+    while (inflight >= CHUNK_WINDOW) await new Promise<void>((r) => (wake = r)); // backpressure: wait for an ack
+    inflight++;
+    await out({ type: 'chunk', id, bytes: bytes.subarray(o, Math.min(o + CHUNK_BYTES, bytes.length)) });
+  }
+  await out({ type: 'end', id });
+}
+
+async function run(id: number): Promise<void> {
+  const j = job;
+  job = undefined;
+  if (!j || j.id !== id) throw new InputError('run: no such job');
+  const data = assemble(j);
+  const bytes =
+    j.header.kind === 's111' ? await writeS111(data as S111Data, j.header.opts) : await writeS104(data as S104Data, j.header.opts);
+  await sendFile(id, bytes);
+}
+
+function fail(id: number, err: unknown): Promise<void> {
+  job = undefined;
+  return out({
+    type: 'error',
+    id,
+    code: err instanceof LoadError ? 'unavailable' : err instanceof InputError ? 'input' : 'error',
+    message: err instanceof Error ? err.message : String(err),
+  });
+}
+
 if (process.send) {
-  const send = process.send.bind(process);
   process.on('disconnect', () => process.exit(0)); // the parent is gone: never be orphaned
-  process.on('message', (req: ChildRequest) => {
-    const run = req.kind === 's111' ? writeS111(req.data, req.opts) : writeS104(req.data, req.opts);
-    run.then(
-      (bytes) => {
-        const res: ChildResponse = { id: req.id, ok: true, bytes };
-        send(res);
-      },
-      (err: unknown) => {
-        const res: ChildResponse = {
-          id: req.id,
-          ok: false,
-          code: err instanceof LoadError ? 'unavailable' : err instanceof InputError ? 'input' : 'error',
-          message: err instanceof Error ? err.message : String(err),
-        };
-        send(res);
-      },
-    );
+  process.on('error', () => process.exit(0));
+  process.on('message', (m: ToChild) => {
+    try {
+      switch (m.type) {
+        case 'job':
+          return onJob(m.id, m.header);
+        case 'stations': {
+          const st = job?.id === m.id ? job.stations[m.instance] : undefined;
+          if (!st) throw new InputError('stations: unknown instance');
+          pieceOf(st.longitude, m.offset, m.longitude, 'longitude');
+          return pieceOf(st.latitude, m.offset, m.latitude, 'latitude');
+        }
+        case 'values':
+          return onValues(m);
+        case 'ack':
+          inflight = Math.max(0, inflight - 1);
+          return wake?.();
+        case 'run':
+          void run(m.id).catch((err: unknown) => fail(m.id, err));
+      }
+    } catch (err) {
+      void fail(m.id, err);
+    }
   });
 }

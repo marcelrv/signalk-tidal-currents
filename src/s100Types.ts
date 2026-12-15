@@ -4,9 +4,9 @@
 /**
  * The plugin-side shape of an S-111 / S-104 answer, between the sampling
  * engine (`s100Sample.ts`, which fills it from the resolver) and the writer
- * worker (`s100Writer.ts`, which hands it to `@dirkwa/s-100`). Plain data
- * and typed arrays only, so it can be posted to a worker with the value
- * buffers transferred. Deliberately free of any import from `@dirkwa/s-100`:
+ * writer (`s100Writer.ts`, which copies it to a child process in small
+ * messages, where `@dirkwa/s-100` encodes it). Plain data and typed arrays
+ * only, so it survives structured clone. Deliberately free of any import from `@dirkwa/s-100`:
  * the writer is an optional dependency loaded on first use, and nothing that
  * runs for a user who never asks for S-100 may pull it in.
  *
@@ -64,11 +64,15 @@ export type S100Instance = InstanceBase & ({ grid: S100Grid; stations?: undefine
  * S-111 values of one instance: one array per time, `nodes` long each; NaN = no value (FILL).
  *
  * The step arrays may be VIEWS (`subarray`) on one shared buffer per quantity
- * (the samplers allocate nodes x times once: big buffers go back to the OS when
- * freed, many small ones do not). Consumers must respect `byteOffset` /
- * `length`, must not keep a single step beyond the answer (it pins the whole
- * buffer), and must send an instance in ONE message to a worker: structured
- * clone copies a view's entire backing buffer per message.
+ * (the samplers allocate nodes x times once: while glibc's mmap threshold is
+ * still low a big buffer goes back to the OS when freed, many small ones do
+ * not). Consumers must respect `byteOffset` / `length` and must not keep a
+ * single step beyond the answer (it pins the whole buffer). The writer sends
+ * one step per message (in pieces of at most 64 KB): with `advanced`
+ * serialization a view's message holds only the view's own bytes, not its
+ * backing buffer, so this costs nothing extra. Do not send a big buffer in one
+ * message: that raises the mmap threshold and the freed memory then stays in
+ * the plugin's heap (see docs/s100-bench.md, "Writer").
  */
 export interface S111InstanceValues {
   /** Knots, >= 0. */

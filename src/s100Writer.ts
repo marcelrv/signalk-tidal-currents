@@ -16,26 +16,50 @@
  * {@link S100UnavailableError} (HTTP 501 in the routes); the rest of the
  * plugin keeps working.
  *
+ * **No big allocation in this process.** A big IPC message raises glibc's
+ * dynamic mmap threshold (up to 32 MB); after that large buffers, the
+ * sampler's too, come from the fragmenting brk heap and the freed memory is
+ * not returned to the OS. So every message in either direction stays well
+ * under 128 KB: the job goes to the child as a small header, station
+ * coordinates in pieces of 4096, and the values one step at a time (a step of
+ * more than 16384 nodes in pieces of 64 KB); the file comes back in 64 KB
+ * chunks, a few ahead of the consumer (the child waits for acks, which is the
+ * backpressure). Use the stream form ({@link writeS111Stream}) to serve a
+ * file without ever holding it here; {@link writeS111File} concatenates and
+ * needs the whole file in one buffer.
+ *
+ * **Scavenge during a job.** Even small messages leave memory behind: each
+ * message's ArrayBuffer is freed only when V8 collects it, V8 does so late for
+ * external memory, and glibc keeps the freed high-water mark (measured: +30 MB
+ * for 12 MB of traffic, which stays after the child is gone). So every
+ * {@link SCAVENGE_EVERY} messages (either direction) a cheap minor GC is run
+ * (`gc({type: 'minor'})`, reached without a process flag via
+ * `v8.setFlagsFromString('--expose-gc')`; skipped quietly where that fails).
+ * Only while a job runs; nothing happens for a user who never writes a file.
+ *
  * Lifecycle: the child is started by the first call, jobs run one at a time
  * in call order, and the child is killed after {@link DEFAULT_IDLE_MS} without
  * work. It exits by itself when this process goes away. A crash, an
  * unexpected exit or a non-input error rejects the running job; queued jobs
- * and later calls get a fresh child. While idle neither the child nor its
+ * and later calls get a fresh child (but all queued jobs fail at once when the
+ * writer turns out to be unavailable). While idle neither the child nor its
  * channel holds this process's event loop open.
  *
- * Data is COPIED to the child (structured clone over IPC, `advanced`
- * serialization): the caller's arrays are left intact. The result bytes are
- * copied back.
+ * Data is COPIED to the child: the caller's arrays are left intact.
  */
 
 import { fork, type ChildProcess } from 'node:child_process';
 import { createRequire } from 'node:module';
+import { serialize, setFlagsFromString } from 'node:v8';
+import { runInNewContext } from 'node:vm';
 
-import type { S104Data, S111Data } from './s100Types.js';
-import type { ChildRequest, ChildResponse } from './s100WriterChild.js';
+import { instanceNodes, type S100Instance, type S104Data, type S111Data } from './s100Types.js';
+import { STATIONS_PIECE, VALUES_PIECE, type FromChild, type JobHeader, type Quantity, type ToChild } from './s100WriterProtocol.js';
 
 /** Idle time after which the child is killed. */
 export const DEFAULT_IDLE_MS = 60_000;
+/** A stream whose consumer does not read for this long is cancelled (the child is killed, the queue moves on). */
+export const DEFAULT_STALL_MS = 60_000;
 /** How long a temporary "unavailable" verdict (package missing, failed to load) is kept before the next call tries again. */
 export const VERDICT_RETRY_MS = 5 * 60_000;
 
@@ -88,18 +112,151 @@ function realProbe(nodeVersion: string): Verdict {
   return { ok: true };
 }
 
-interface Job {
-  request: Omit<ChildRequest, 'id'>;
-  resolve: (bytes: Uint8Array) => void;
-  reject: (err: Error) => void;
-}
-
 let nodeVersion = process.versions.node;
 let probe: (() => Verdict) | undefined;
 let now: () => number = Date.now;
 let verdict: { v: Verdict; at: number } | undefined;
 let idleMs = DEFAULT_IDLE_MS;
 let childArgs: string[] = [];
+let stallMs = DEFAULT_STALL_MS;
+let trackSizes = false;
+let maxMessage = 0;
+
+/** A written file, as a stream of chunks of at most 64 KB. The chunk views are only valid until the next one is requested: copy what you keep. */
+export interface S100FileStream extends AsyncIterable<Uint8Array> {
+  /** Total file size in bytes (for `Content-Length`). */
+  readonly size: number;
+  /** Stop early: cancels the job (the child is killed if it is still running). Idempotent. Breaking out of `for await` does the same. */
+  destroy(): void;
+}
+
+export interface S100StreamOptions {
+  /** Cancels the job: queued jobs are dropped, a running one kills the child, an open stream ends with an error. */
+  signal?: AbortSignal;
+}
+
+interface Job {
+  header: JobHeader;
+  data: S111Data | S104Data;
+  signal?: AbortSignal;
+  onAbort?: () => void;
+  open: (s: S100FileStream) => void;
+  fail: (err: Error) => void;
+  stream?: StreamImpl;
+  /** The child sent `end`: it is done with the job. */
+  ended: boolean;
+}
+
+/** Consumer side of one job's chunks, with the ack that lets the child send the next one. */
+class StreamImpl implements S100FileStream {
+  private chunks: Uint8Array[] = [];
+  private waiter: (() => void) | undefined;
+  private err: Error | undefined;
+  private done = false;
+  private finished = false;
+  private stallTimer: NodeJS.Timeout | undefined;
+  constructor(
+    readonly size: number,
+    private readonly job: Job,
+    private readonly id: number,
+  ) {}
+
+  get buffered(): number {
+    return this.chunks.length;
+  }
+  push(bytes: Uint8Array): void {
+    if (this.finished) return;
+    this.chunks.push(bytes);
+    this.wakeUp();
+    this.armStall();
+  }
+  end(): void {
+    this.done = true;
+    this.wakeUp();
+  }
+  error(err: Error): void {
+    this.err ??= err;
+    this.wakeUp();
+  }
+  private wakeUp(): void {
+    const w = this.waiter;
+    this.waiter = undefined;
+    w?.();
+  }
+  private armStall(): void {
+    clearTimeout(this.stallTimer);
+    if (this.chunks.length === 0 || this.finished) return;
+    this.stallTimer = setTimeout(() => {
+      this.error(new Error('S-100 stream consumer stalled: the job was cancelled'));
+      this.destroy();
+    }, stallMs);
+    this.stallTimer.unref();
+  }
+  destroy(): void {
+    if (this.finished) return;
+    this.finished = true;
+    clearTimeout(this.stallTimer);
+    this.chunks = [];
+    this.err ??= new Error('S-100 stream destroyed');
+    this.wakeUp();
+    // A job still running in the child is cancelled by killing the child; one the child has finished needs nothing.
+    if (!this.job.ended && current?.job === this.job) cancelCurrent();
+  }
+  [Symbol.asyncIterator](): AsyncIterator<Uint8Array> {
+    return {
+      next: async (): Promise<IteratorResult<Uint8Array>> => {
+        for (;;) {
+          if (this.finished && !this.chunks.length) {
+            if (this.done || this.err?.message === 'S-100 stream destroyed') return { done: true, value: undefined };
+            throw this.err as Error;
+          }
+          const bytes = this.chunks.shift();
+          if (bytes) {
+            this.armStall();
+            if (!this.job.ended) sendAck(this.id);
+            if (this.chunks.length === 0 && this.done) this.finished = true;
+            return { done: false, value: bytes };
+          }
+          if (this.err) throw this.err;
+          if (this.done) {
+            this.finished = true;
+            return { done: true, value: undefined };
+          }
+          await new Promise<void>((r) => (this.waiter = r));
+        }
+      },
+      return: (): Promise<IteratorResult<Uint8Array>> => {
+        this.destroy();
+        return Promise.resolve({ done: true, value: undefined });
+      },
+    };
+  }
+}
+
+/** A minor GC after this many messages, see the module comment. */
+export const SCAVENGE_EVERY = 16;
+let scavenge: ((o: { type: 'minor' }) => void) | null | undefined;
+let messages = 0;
+/** Count one message; every SCAVENGE_EVERY-th runs a minor GC. `force` runs one now (end of a job). */
+function tick(force = false): void {
+  if (!force && ++messages % SCAVENGE_EVERY !== 0) return;
+  if (scavenge === undefined) {
+    scavenge = (globalThis as { gc?: (o: { type: 'minor' }) => void }).gc ?? null;
+    if (!scavenge) {
+      try {
+        setFlagsFromString('--expose-gc');
+        scavenge = runInNewContext('gc') as (o: { type: 'minor' }) => void;
+      } catch {
+        scavenge = null;
+      }
+    }
+  }
+  try {
+    scavenge?.({ type: 'minor' });
+  } catch {
+    scavenge = null;
+  }
+}
 
 let child: ChildProcess | undefined;
 let current: { id: number; job: Job } | undefined;
@@ -115,21 +272,107 @@ export async function s100WriterAvailable(): Promise<S100WriterAvailability> {
   return verdict.v.ok ? { ok: true } : { ok: false, reason: verdict.v.reason };
 }
 
-export function writeS111File(data: S111Data, opts: S111WriteOptions = {}): Promise<Uint8Array> {
-  return submit({ kind: 's111', data, opts });
+/** Writes an S-111 file as a stream of chunks; resolves when the file is complete in the child, so errors (including 501) arrive before any byte. */
+export function writeS111Stream(data: S111Data, opts: S111WriteOptions & S100StreamOptions = {}): Promise<S100FileStream> {
+  const header: JobHeader = {
+    kind: 's111',
+    issued: data.issued,
+    depth: data.depth,
+    layout: data.layout,
+    instances: headerInstances(data.instances),
+    opts: { precision: opts.precision },
+  };
+  return submit(header, data, opts.signal);
 }
 
-export function writeS104File(data: S104Data, opts: S104WriteOptions = {}): Promise<Uint8Array> {
-  return submit({ kind: 's104', data, opts });
+/** Writes an S-104 file as a stream of chunks; see {@link writeS111Stream}. */
+export function writeS104Stream(data: S104Data, opts: S104WriteOptions & S100StreamOptions = {}): Promise<S100FileStream> {
+  const header: JobHeader = {
+    kind: 's104',
+    issued: data.issued,
+    verticalDatum: data.verticalDatum,
+    instances: headerInstances(data.instances),
+    opts: { precision: opts.precision },
+  };
+  return submit(header, data, opts.signal);
 }
 
-async function submit(request: Job['request']): Promise<Uint8Array> {
+/** Convenience: the whole file in one standalone `Uint8Array`. It holds the entire file here; prefer {@link writeS111Stream} to serve one. */
+export async function writeS111File(data: S111Data, opts: S111WriteOptions = {}): Promise<Uint8Array> {
+  return collect(await writeS111Stream(data, opts));
+}
+
+/** Convenience: the whole file in one standalone `Uint8Array`. It holds the entire file here; prefer {@link writeS104Stream} to serve one. */
+export async function writeS104File(data: S104Data, opts: S104WriteOptions = {}): Promise<Uint8Array> {
+  return collect(await writeS104Stream(data, opts));
+}
+
+async function collect(stream: S100FileStream): Promise<Uint8Array> {
+  const out = new Uint8Array(stream.size); // standalone: byteOffset 0, exact length
+  let o = 0;
+  for await (const c of stream) {
+    out.set(c, o);
+    o += c.length;
+  }
+  if (o !== out.length) throw new Error(`S-100 writer: expected ${out.length} bytes, got ${o}`);
+  return out;
+}
+
+function headerInstances(instances: S100Instance[]): JobHeader['instances'] {
+  return instances.map((i) => ({
+    datasetId: i.datasetId,
+    dataDynamicity: i.dataDynamicity,
+    times: i.times,
+    ...(i.grid ? { grid: i.grid } : { stations: i.stations.longitude.length }),
+  }));
+}
+
+/** The shape the child will check again; refusing here costs no child start. */
+function validate(data: S111Data | S104Data, quantities: Quantity[]): void {
+  if (data.values.length !== data.instances.length) throw new Error('values and instances differ in length');
+  data.instances.forEach((inst, k) => {
+    const n = instanceNodes(inst);
+    for (const q of quantities) {
+      const arrays = (data.values[k] as unknown as Record<string, Float32Array[]>)[q];
+      if (arrays.length !== inst.times.length)
+        throw new Error(`instance ${k} ${q}: ${arrays.length} value arrays for ${inst.times.length} times`);
+      if (arrays.some((a) => a.length !== n)) throw new Error(`instance ${k} ${q}: a value array does not have ${n} nodes`);
+    }
+    if (inst.stations && inst.stations.latitude.length !== n) throw new Error(`instance ${k}: station arrays differ in length`);
+  });
+}
+
+async function submit(header: JobHeader, data: S111Data | S104Data, signal?: AbortSignal): Promise<S100FileStream> {
+  validate(data, header.kind === 's111' ? ['speeds', 'directions'] : ['heights']);
+  if (signal?.aborted) throw abortError();
   const v = await s100WriterAvailable();
   if (!v.ok) throw new S100UnavailableError(v.reason);
-  return new Promise<Uint8Array>((resolve, reject) => {
-    queue.push({ request, resolve, reject });
+  return new Promise<S100FileStream>((open, fail) => {
+    const job: Job = { header, data, signal, open, fail, ended: false };
+    if (signal) {
+      job.onAbort = () => {
+        const q = queue.indexOf(job);
+        if (q >= 0) {
+          queue.splice(q, 1);
+          fail(abortError());
+        } else if (current?.job === job) {
+          const err = abortError();
+          if (job.stream) job.stream.error(err);
+          else fail(err);
+          cancelCurrent();
+        } else job.stream?.destroy();
+      };
+      signal.addEventListener('abort', job.onAbort, { once: true });
+    }
+    queue.push(job);
     pump();
   });
+}
+
+const abortError = (): Error => Object.assign(new Error('S-100 write aborted'), { name: 'AbortError' });
+
+function finishJob(job: Job): void {
+  if (job.signal && job.onAbort) job.signal.removeEventListener('abort', job.onAbort);
 }
 
 function startChild(): ChildProcess {
@@ -142,7 +385,7 @@ function startChild(): ChildProcess {
   });
   started++;
   idleRefs(c, false);
-  c.on('message', (msg: ChildResponse) => onMessage(c, msg));
+  c.on('message', (msg: FromChild) => onMessage(c, msg));
   c.on('error', (err) => onChildGone(c, err));
   c.on('exit', (code, signal) =>
     onChildGone(c, new Error(`S-100 writer process exited unexpectedly (${signal ? `signal ${signal}` : `code ${code}`})`)),
@@ -161,6 +404,54 @@ function idleRefs(c: ChildProcess, busy: boolean): void {
   }
 }
 
+function sendMsg(c: ChildProcess, msg: ToChild): Promise<void> {
+  tick();
+  return new Promise((resolve, reject) => {
+    try {
+      if (trackSizes) maxMessage = Math.max(maxMessage, serialize(msg).length);
+      c.send(msg, (err) => (err ? reject(err) : resolve()));
+    } catch (err) {
+      reject(err instanceof Error ? err : new Error(String(err)));
+    }
+  });
+}
+
+function sendAck(id: number): void {
+  if (child && current?.id === id) child.send({ type: 'ack', id } satisfies ToChild, () => undefined);
+}
+
+/** Send the job as small messages, one at a time (each send is awaited, which is also the pacing). */
+async function sendJob(c: ChildProcess, id: number, job: Job): Promise<void> {
+  const live = (): boolean => child === c && current?.id === id;
+  await sendMsg(c, { type: 'job', id, header: job.header });
+  const { data } = job;
+  for (let k = 0; k < data.instances.length && live(); k++) {
+    const st = data.instances[k].stations;
+    if (st) {
+      for (let o = 0; o < st.longitude.length && live(); o += STATIONS_PIECE) {
+        await sendMsg(c, {
+          type: 'stations',
+          id,
+          instance: k,
+          offset: o,
+          longitude: st.longitude.subarray(o, o + STATIONS_PIECE),
+          latitude: st.latitude.subarray(o, o + STATIONS_PIECE),
+        });
+      }
+    }
+    const quantities = Object.entries(data.values[k] as unknown as Record<string, Float32Array[]>) as [Quantity, Float32Array[]][];
+    for (const [quantity, steps] of quantities) {
+      for (let step = 0; step < steps.length && live(); step++) {
+        const arr = steps[step];
+        for (let o = 0; o < arr.length && live(); o += VALUES_PIECE) {
+          await sendMsg(c, { type: 'values', id, instance: k, quantity, step, offset: o, data: arr.subarray(o, o + VALUES_PIECE) });
+        }
+      }
+    }
+  }
+  if (live()) await sendMsg(c, { type: 'run', id });
+}
+
 function pump(): void {
   if (current || queue.length === 0) return;
   clearTimeout(idleTimer);
@@ -169,56 +460,98 @@ function pump(): void {
   try {
     c = child ??= startChild();
   } catch (err) {
-    job.reject(err instanceof Error ? err : new Error(String(err)));
+    finishJob(job);
+    job.fail(err instanceof Error ? err : new Error(String(err)));
     return pump();
   }
   const id = nextId++;
   current = { id, job };
   idleRefs(c, true);
-  const failSend = (err: Error): void => {
-    if (current?.id !== id) return;
-    current = undefined;
-    if (child === c) idleRefs(c, false);
-    job.reject(err);
-    if (queue.length > 0) pump();
-    else armIdle();
-  };
-  try {
-    c.send({ ...job.request, id }, (err) => err && failSend(err));
-  } catch (err) {
-    failSend(err instanceof Error ? err : new Error(String(err)));
-  }
+  sendJob(c, id, job).catch((err: unknown) => {
+    // The channel is unusable or the data could not be cloned: the child may hold half a job, so replace it.
+    if (child === c && current?.id === id) failCurrent(err instanceof Error ? err : new Error(String(err)));
+  });
 }
 
-function onMessage(c: ChildProcess, msg: ChildResponse): void {
-  if (c !== child || !current || msg.id !== current.id) return;
-  const { job } = current;
+/** Reject the running job (or end its open stream with an error), drop the child, move on. */
+function failCurrent(err: Error): void {
+  const cur = current;
+  if (!cur) return;
   current = undefined;
-  idleRefs(c, false);
-  if (msg.ok) {
-    job.resolve(msg.bytes);
-  } else {
-    if (msg.code === 'unavailable') {
-      verdict = { v: { ok: false, reason: msg.message }, at: now() };
-      job.reject(new S100UnavailableError(msg.message));
-    } else {
-      job.reject(new Error(msg.message));
-    }
-    // Anything but a wrong input may have left the child's WASM in a bad state: the next job gets a fresh one.
-    if (msg.code !== 'input') killChild();
-  }
+  killChild();
+  finishJob(cur.job);
+  if (cur.job.stream) cur.job.stream.error(err);
+  else cur.job.fail(err);
   if (queue.length > 0) pump();
-  else if (child) armIdle();
+}
+
+function cancelCurrent(): void {
+  const cur = current;
+  if (!cur) return;
+  current = undefined;
+  killChild();
+  finishJob(cur.job);
+  if (queue.length > 0) pump();
+}
+
+function onMessage(c: ChildProcess, msg: FromChild): void {
+  const cur = current;
+  if (c !== child || !cur || msg.id !== cur.id) return;
+  const { job } = cur;
+  switch (msg.type) {
+    case 'start': {
+      job.stream = new StreamImpl(msg.size, job, cur.id);
+      job.open(job.stream);
+      return;
+    }
+    case 'chunk':
+      tick();
+      job.stream?.push(msg.bytes);
+      return;
+    case 'end':
+      tick(true);
+      current = undefined;
+      job.ended = true;
+      finishJob(job);
+      job.stream?.end();
+      idleRefs(c, false);
+      if (queue.length > 0) pump();
+      else armIdle();
+      return;
+    case 'error': {
+      const err = msg.code === 'unavailable' ? new S100UnavailableError(msg.message) : new Error(msg.message);
+      if (msg.code === 'unavailable') verdict = { v: { ok: false, reason: msg.message }, at: now() };
+      current = undefined;
+      finishJob(job);
+      if (job.stream) job.stream.error(err);
+      else job.fail(err);
+      idleRefs(c, false);
+      // Anything but a wrong input may have left the child's WASM in a bad state: the next job gets a fresh one.
+      if (msg.code !== 'input') killChild();
+      if (msg.code === 'unavailable') {
+        // Every queued job would meet the same wall: fail them all now instead of starting a child for each.
+        for (const q of queue.splice(0)) {
+          finishJob(q);
+          q.fail(err);
+        }
+      }
+      if (queue.length > 0) pump();
+      else if (child) armIdle();
+      return;
+    }
+  }
 }
 
 function onChildGone(c: ChildProcess, err: Error): void {
   if (c !== child) return; // one we killed ourselves
   child = undefined;
   clearTimeout(idleTimer);
-  if (current) {
-    const { job } = current;
-    current = undefined;
-    job.reject(err);
+  const cur = current;
+  current = undefined;
+  if (cur) {
+    finishJob(cur.job);
+    if (cur.job.stream) cur.job.stream.error(err);
+    else cur.job.fail(err);
   }
   c.kill();
   pump(); // queued jobs go to a fresh child
@@ -242,21 +575,26 @@ function armIdle(): void {
 /** Test hooks; not part of the plugin's API. */
 export const s100WriterTestHooks = {
   /**
-   * Change the availability probe, idle time, Node version, clock, or run the child with a fake writer
-   * (`stub`, see `s100WriterChild.ts`) or with an injected load failure. Call `reset()` to undo.
+   * Change the availability probe, idle time, stream stall time, Node version, clock, or run the child with a
+   * fake writer (`stub`, see `s100WriterChild.ts`) or with an injected load failure. Call `reset()` to undo.
    */
   configure(o: {
     probe?: () => S100WriterAvailability & { permanent?: boolean };
     idleMs?: number;
+    stallMs?: number;
     nodeVersion?: string;
     now?: () => number;
     stub?: boolean;
     failLoad?: boolean;
+    /** Record the largest serialized parent-to-child message (`stats().maxMessageBytes`). */
+    trackMessageSizes?: boolean;
   }): void {
     if (o.probe) probe = o.probe;
     if (o.idleMs !== undefined) idleMs = o.idleMs;
+    if (o.stallMs !== undefined) stallMs = o.stallMs;
     if (o.nodeVersion !== undefined) nodeVersion = o.nodeVersion;
     if (o.now) now = o.now;
+    if (o.trackMessageSizes !== undefined) trackSizes = o.trackMessageSizes;
     childArgs = [...(o.stub ? ['--stub'] : []), ...(o.failLoad ? ['--fail-load'] : [])];
     verdict = undefined;
   },
@@ -266,19 +604,33 @@ export const s100WriterTestHooks = {
     nodeVersion = process.versions.node;
     now = Date.now;
     idleMs = DEFAULT_IDLE_MS;
+    stallMs = DEFAULT_STALL_MS;
     childArgs = [];
     verdict = undefined;
     started = 0;
+    trackSizes = false;
+    maxMessage = 0;
     clearTimeout(idleTimer);
     const c = child;
     child = undefined;
+    current = undefined;
+    queue.length = 0;
     if (c && c.exitCode === null && c.signalCode === null) {
       const gone = new Promise<void>((r) => c.once('exit', () => r()));
+      c.ref(); // an unref'd child would let a plain script exit before this resolves
       c.kill();
       await gone;
     }
   },
-  stats: () => ({ childrenStarted: started, childAlive: child !== undefined, queued: queue.length, running: current !== undefined }),
+  stats: () => ({
+    childrenStarted: started,
+    childAlive: child !== undefined,
+    queued: queue.length,
+    running: current !== undefined,
+    /** Chunks received for the running (or last) stream and not yet read. */
+    buffered: current?.job.stream?.buffered ?? 0,
+    maxMessageBytes: maxMessage,
+  }),
   childPid: (): number | undefined => child?.pid,
   /** Kill the live child the hard way, as a crash would. */
   crashChild: (): boolean => child?.kill('SIGKILL') ?? false,
