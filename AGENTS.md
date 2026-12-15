@@ -26,11 +26,13 @@ harmonic currents — see `specs/utcef-specification.md` in `router-data`).
 
 - `.github/workflows/signalk-ci.yml` calls the reusable
   `SignalK/signalk-server/.github/workflows/plugin-ci.yml@master`:
-  Linux x64/arm64, macOS, Windows × Node 22/24 on every push/PR, plus
+  the `platforms` input (`["linux","linux-arm64","macos","windows"]`; the
+  reusable workflow's default is Linux x64/arm64 ONLY, so macOS and Windows
+  run only because the caller names them) × Node 22/24 on every push/PR, plus
   package/exports/schema/lifecycle validation. The App Store shows this
-  per-platform matrix on the plugin's *Indicators* tab. armv7 (Cerbo GX)
-  and the signalk-server integration test run via manual
-  workflow_dispatch.
+  per-platform matrix on the plugin's *Indicators* tab. The reusable
+  workflow has no armv7 job (`enable-armv7` is accepted and ignored); the
+  signalk-server integration test runs via manual workflow_dispatch.
 - Network-dependent tests must **skip, not fail, when offline** (see
   opencpn-data.test.ts) and write only to
   `os.tmpdir()` or gitignored caches.
@@ -146,13 +148,17 @@ harmonic currents — see `specs/utcef-specification.md` in `router-data`).
   multiple and/or an earlier `end`). UTCEF `metadata.grid` datasets (router-data#29)
   are not handled yet.
 - `src/s100Writer.ts` + `src/s100WriterChild.ts` (+ `s100WriterProtocol.ts`:
-  message types and sizes, importable without running the child) — S-111/S-104
-  file writer. **Serve with the stream form**: `writeS111Stream(S111Data, {precision?,
-  signal?})` / `writeS104Stream` → `Promise<S100FileStream>` (`size`,
-  `AsyncIterable<Uint8Array>` of <= 64 KB chunks valid until the next one,
-  `destroy()`); it resolves once the file is complete in the child, so a 501/500
-  surfaces before any byte. `writeS111File` / `writeS104File` concatenate into one
-  standalone `Uint8Array` (holds the whole file here; tests, small files).
+  message types, file names, segment order; importable without running the
+  child) — S-111/S-104 file writer. **Serve with the stream form**:
+  `writeS111Stream(S111Data, {precision?, signal?})` / `writeS104Stream` →
+  `Promise<S100FileStream>` (`size`, `AsyncIterable<Uint8Array>` of <= 64 KB
+  chunks, `destroy()`). **Every chunk is a view on ONE reused buffer, valid only
+  until the next one is requested** (write or copy it first; for an HTTP
+  response wait for `res.write`'s callback). It resolves once the file is
+  complete in the child, so a 501/500 surfaces before any byte; the caller's
+  arrays are read until then (don't mutate them). `writeS111File` /
+  `writeS104File` read the file straight into one exact-size, standalone
+  `Uint8Array` (tests, small files; holds the whole file here).
   `precision: null` = no rounding; an undefined field keeps its default.
   `s100WriterAvailable()` → `{ok}|{ok:false,reason}`. `@dirkwa/s-100` is an
   **optionalDependency** (Node >= 22.18; the plugin keeps `>=18`; about 22 MB per
@@ -165,25 +171,28 @@ harmonic currents — see `specs/utcef-specification.md` in `router-data`).
   `fork(URL, {serialization: 'advanced', execArgv: [], stderr inherited})`, one
   lazily started child, serial queue, killed after 60 s idle, exits on IPC
   `disconnect` and quietly on a broken channel, ref'd only while a job runs.
-  **Memory rule: nothing big serialized or allocated in the plugin process.**
-  IPC carries only small control messages (job header, run, start, error); the
-  data goes over a raw pipe (stdio fd 4): the job's typed arrays are written as
-  `Buffer` views (no copy, no serializer), the file comes back as the pipe's own
-  <= 64 KB reads, paused after 4 unread chunks (the kernel pipe then blocks the
-  child). A consumer that stops reading is cut off after 60 s (the child is
-  killed, the queue moves on), as is one that `break`s, `destroy()`s or aborts.
-  The plugin never changes V8 flags or calls GC. What is left: the result chunks
-  are garbage that glibc keeps as a high-water mark (about +10 MB after a few
-  writes with the stream form, more with the concatenating wrapper; see
-  docs/s100-bench.md, "Writer"). Never send a big buffer in one IPC message.
-  A crash or any child error rejects the running job and replaces the child;
-  an `unavailable` answer fails all queued jobs at once. Unavailable (old Node:
-  permanent; package missing or unloadable: cached 5 min) → `S100UnavailableError`
-  (→ HTTP 501). Depth: optional `S111Data.depth`, default `heightOrDepth` 0 m
-  below datum 3 (MSL): surface-level values, not a layer mean. Tests use
-  `s100WriterTestHooks` (probe, idle/stall time, Node version, clock, message
-  size tracking, `stub` = a fake writer in the child: lifecycle tests run without
-  the package).
+  **Memory rule: no data through memory in the plugin process.** IPC, pipes and
+  many small buffers all leave glibc high-water memory behind (+30-45 MB after a
+  few jobs), so the data goes through **temp files**: per job a private
+  `os.tmpdir()/signalk-tidal-s100-XXXXXX` dir; the parent writes the arrays to
+  `in.bin` straight from the caller's typed-array views (`FileHandle.write`, no
+  copy), sends a small IPC `job` message, the child reads it and writes the HDF5
+  bytes to `out.bin`, the stream reads that with `FileHandle.read` into one
+  reused 64 KB buffer (pull = backpressure). Files go on stream end,
+  `destroy()`, `break`, abort, stall (60 s without a read), error or crash (after
+  the killed child has exited); dirs older than an hour are removed whenever a
+  child starts. Cost: each job writes about input + output bytes to tmp (tmpfs =
+  RAM; storage writes on a Pi SD card). A result file shorter than announced
+  fails the read. The plugin never changes V8 flags or calls GC. Never send a big
+  buffer in one IPC message. Any child error rejects the running job and
+  replaces the child; an `unavailable` answer fails all queued jobs at once.
+  Unavailable (old Node: permanent; package missing or unloadable: cached
+  5 min) → `S100UnavailableError` (→ HTTP 501). A signal aborted while
+  availability was awaited is rechecked before queueing. Depth: optional
+  `S111Data.depth`, default `heightOrDepth` 0 m below datum 3 (MSL):
+  surface-level values, not a layer mean. Tests use `s100WriterTestHooks`
+  (probe, idle/stall time, Node version, clock, tmpBase, message size tracking,
+  `stub` = a fake writer in the child: lifecycle tests run without the package).
 - `src/gribwaterlevel.ts` — scalar water level GRIB2 (discipline 10, category
   3, parameter 1; surface only: type unspecified, 1, or 160 at depth 0 —
   `isUsableWaterLevelField` in `grib2.ts`, shared with `loadGribDir`). Same

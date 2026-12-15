@@ -209,67 +209,75 @@ Requirement: the S-100 feature must have no significant memory impact on the
 plugin. What matters is the RSS of the PLUGIN process after a request, not of
 the child (which is killed when idle and takes its WASM heap with it).
 
-**What was wrong first.** With one big IPC message in each direction (the job as one
-11 MB message, the file back as one 4-5 MB message) a reviewer measured the
-parent at 169-176 MB after 2-20 write cycles, against 60 MB with no writer; all of it
-freed memory kept by glibc (`malloc_trim` brought it back to 61). A big IPC
-buffer raises glibc's dynamic mmap threshold, after which large buffers come
-from the brk heap and fragment it.
+**What was tried, in order** (each number: plugin RSS growth after a few jobs,
+against a control without a writer):
 
-**What is done** (`s100Writer.ts`). The plugin process never changes V8
-flags or forces a GC. Instead it allocates and serializes as little as
-possible:
+| data path between plugin and child                                      | left behind in the plugin                |
+| ----------------------------------------------------------------------- | ---------------------------------------- |
+| worker thread, arrays transferred                                       | +40-45 MB (never returned)               |
+| fork, one IPC message each way (job 11 MB, file 4-5 MB)                 | +110 MB (reviewer)                       |
+| fork, small IPC messages, one time step each                            | +30 MB                                   |
+| fork, raw pipe for the data (result read in 80 reads of 64 KB per file) | +30-45 MB (reviewer, fresh data per job) |
+| fork, temp files, result read through one reused 64 KB buffer           | +2-20 MB (below)                         |
 
-1. IPC carries only small control messages (the job header, `run`, `start`,
-   `error`); a test checks the largest is below 128 KB.
-2. The data goes over a separate raw pipe (stdio fd 4). The job's typed
-   arrays are written as `Buffer` views on the caller's own memory: no
-   serializer, no copy. (Chunked IPC messages, one time step each, still left
-   +30 MB: the serializer's buffers and each message's ArrayBuffer are garbage
-   that V8 frees late and glibc keeps as a high-water mark.)
-3. The file comes back as the pipe's own reads (at most 64 KB, each its own
-   small Buffer); after 4 unread chunks the socket is paused and the kernel
-   pipe blocks the child. `writeS111Stream` hands the chunks on without
-   concatenating.
+IPC and pipe traffic leaves freed memory in the receiving and sending process:
+big messages raise glibc's dynamic mmap threshold, many small buffers are
+garbage that V8 frees late and glibc keeps as a high-water mark. A new buffer
+per file read left +20, `createReadStream` +16-19 (reviewer). Reusing one
+buffer is what helps, so the data now goes through files:
+the parent writes the job's arrays to `in.bin` straight from the sampler's
+typed-array views (`FileHandle.write`, no copy, no serializer), the child
+writes `out.bin`, and `writeS111Stream` reads it with `FileHandle.read` into
+one 64 KB buffer. The plugin never changes V8 flags or forces a GC.
 
-**Measured** (`node scripts/s111-size-sim/measure-writer-memory.mjs`; Linux,
-default malloc, no tuning). A fresh process per row. Answer: 65 × 65 grid, 337
-steps (3.8 MB file at the default precision), built before the baseline;
-one cycle = 3 writes then the child is killed; 3 s wait and a forced GC (in the
-measuring script only), then RSS. "stream" consumes the chunks and discards them;
-"concat" is `writeS111File`. RSS in MB:
+**Measured** (`node scripts/s111-size-sim/measure-writer-memory.mjs`; Linux).
+A fresh process per row. Each job builds a FRESH sampler-style answer (65 × 65
+grid, 337 steps, speeds and directions as views on one new shared buffer each,
+11 MB), writes it (3.8 MB file at the default precision) and drops it; one
+cycle = 3 jobs, then the child is killed; after the last cycle a forced GC (in the
+measuring script only), a 3 s wait, then RSS. "stream" reads the chunks and
+discards them; "concat" is `writeS111File`; "control" builds and drops the same
+answers without a writer. RSS in MB, before = 51-52 in every row.
 
-| mode                | cycles | before | peak | after |
-| ------------------- | ------ | ------ | ---- | ----- |
-| control (no writer) | 1      | 70     | 70   | 70    |
-| stream              | 1      | 69     | 77   | 81    |
-| stream              | 5      | 70     | 84   | 78    |
-| stream              | 20     | 70     | 85   | 85    |
-| concat              | 1      | 70     | 89   | 89    |
-| concat              | 5      | 70     | 95   | 95    |
-| concat              | 20     | 70     | 106  | 92    |
+| mode    | cycles | default malloc: peak / after | `MALLOC_MMAP_THRESHOLD_=131072`: peak / after |
+| ------- | ------ | ---------------------------- | --------------------------------------------- |
+| control | 1      | 51 / 59                      | 51 / 59                                       |
+| control | 5      | 51 / 81                      | 51 / 59                                       |
+| control | 20     | 51 / 130                     | 51 / 59                                       |
+| stream  | 1      | 96 / 63                      | 93 / 61                                       |
+| stream  | 5      | 147 / 93                     | 135 / 70                                      |
+| stream  | 20     | 163 / 163                    | 144 / 79                                      |
+| concat  | 1      | 107 / 63                     | 102 / 62                                      |
+| concat  | 5      | 154 / 154                    | 136 / 65                                      |
+| concat  | 20     | 170 / 159                    | 140 / 71                                      |
 
-For comparison, the reviewer's first fork version (one big message each way):
-169-176 MB; the same chunked-IPC version without the raw pipe and without any GC
-help: about 100 MB (stream, 5 cycles); the worker-thread version: 126-139 MB.
+**How to read it.** With default malloc the control row alone grows from 59 to
+130 MB: allocating and freeing the 11 MB answers (which is what the sampler
+does on every request) ratchets glibc's mmap threshold up, after which those
+buffers come from the brk heap and are not returned. That effect exists
+without any writer, so the default-malloc rows cannot isolate the writer: stream and
+concat land within the control's own noise (63-163, 63-159). The right-hand
+column pins the mmap threshold, which removes the ratchet (control flat at 59),
+and so shows what the writer itself leaves: stream +2 / +11 / +20 MB and concat
++3 / +6 / +12 MB after 1 / 5 / 20 cycles.
 
-**What remains, honestly.** After a burst of writes the plugin process keeps
-about +8 to +15 MB with the stream form (+22 to +25 MB with the concatenating
-`writeS111File`, which also holds the whole file): the result chunks are
-garbage that glibc keeps as a high-water mark, and Node offers no way to read
-a child's pipe into a reused buffer without handing the consumer a chunk it
-may not copy. It does not grow with the number of cycles beyond that (78-85 MB
-from 5 to 20 cycles), and it is a plateau, not a leak. It is not zero. `MALLOC_MMAP_THRESHOLD_` is not part of these numbers and no
-tuning of the server's environment is required.
+**What remains, honestly.** The writer leaves up to about +10 MB after a
+handful of requests, creeping to about +20 MB after 20 cycles (60 jobs) with
+the stream form in this setup. This is not the reviewer's +2-4 MB; I did not
+find the difference. It is a small fraction of what the sampler's own buffers
+cause under default malloc (+70 MB in the control). A user who never uses S-100
+sees nothing (nothing is loaded; the no-cost tests above). Not measured:
+the same on a Pi (armv7 is still open), and disk traffic: each job writes about
+input + output bytes (here 11 MB + 3.8 MB; about 16 MB for a 4 M-value job) to
+the temp directory, which is RAM on a tmpfs and storage writes on a Pi's SD card.
 
 Why a child process and not a worker thread: the reviewer measured that
 with a `worker_threads` Worker 40-45 MB stayed in the plugin process after
 the idle exit, even after malloc_trim (126-139 MB against 57 MB with no
 writer at all), which breaks "a user who made one map an hour ago carries
 nothing". With `fork` the WASM heap goes back to the OS when the child
-exits, spawn plus load takes about 76-135 ms, and the copy cost is small. The
-trade-off is that the input arrays are copied (not transferred), so the
-caller keeps its data.
+exits and spawn plus load takes about 76-135 ms. The trade-off is that the
+input arrays are copied (to a file), so the caller keeps its data.
 
 Installed size (npm install, dev machine): `@dirkwa/s-100` 352 KB, `h5wasm`
 15 MB (`dist/esm` 4.1 MB, `dist/node` 4.1 MB, `dist/iife` 5.5 MB; a Node

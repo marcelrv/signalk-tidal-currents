@@ -15,11 +15,11 @@
  * broken h5wasm start-up shows as `unavailable` (501) and not as a failed
  * request.
  *
- * Control messages (job header, run, start, error) go over the IPC channel and
- * are small. The big data goes over a separate raw pipe (stdio fd 4): the
- * job's arrays in, the file bytes out, no serialization on either side; see
- * `s100Writer.ts` for why. Exits when the parent disconnects (never orphaned)
- * and quietly when a channel breaks.
+ * Control messages (job header, done, error) go over the IPC channel and are
+ * small. The big data goes through files in a private temp directory the
+ * parent made: the job's arrays in `in.bin`, the HDF5 bytes out in `out.bin`;
+ * see `s100Writer.ts` for why. Exits when the parent disconnects (never
+ * orphaned) and quietly when the channel breaks.
  *
  * `--stub` replaces the package by a fake writer (tests of the lifecycle
  * without the package): it returns JSON of the series' time counts, hangs when
@@ -27,10 +27,11 @@
  * (9 times) or 10 MB (10 times) of a counting pattern.
  */
 
-import net from 'node:net';
+import { open, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
 
 import { instanceNodes, S104_PRECISION, S111_PRECISION, type S100Instance, type S104Data, type S111Data } from './s100Types.js';
-import { inputSegments, type FromChild, type JobHeader, type ToChild } from './s100WriterProtocol.js';
+import { IN_FILE, OUT_FILE, inputSegments, type FromChild, type JobHeader, type ToChild } from './s100WriterProtocol.js';
 
 /** The slice of the writer's API used here (local types: the package is optional). */
 interface WriterModule {
@@ -41,8 +42,6 @@ interface WriterModule {
 class LoadError extends Error {}
 class InputError extends Error {}
 
-/** The data pipe is the fifth stdio entry. */
-const DATA_FD = 4;
 const stub = process.argv.includes('--stub');
 const failLoad = process.argv.includes('--fail-load');
 
@@ -158,41 +157,25 @@ async function writeS104(data: S104Data, opts: { precision?: number | null }): P
   });
 }
 
-// --- Job assembly and result streaming ---
+// --- Job assembly: read the input file, write the result file ---
 
 interface JobState {
-  id: number;
   header: JobHeader;
   stations: ({ longitude: Float64Array; latitude: Float64Array } | undefined)[];
   /** [instance][quantity] -> one array per time step */
   values: Record<string, Float32Array[]>[];
-  /** Destinations of the incoming bytes, in `inputSegments` order. */
+  /** Destinations of the input file's bytes, in `inputSegments` order. */
   sinks: Uint8Array[];
-  sink: number;
-  filled: number;
-  received: number;
-  inputBytes: number;
-  runRequested: boolean;
 }
-let job: JobState | undefined;
-/** Data-pipe bytes that arrived before the job's control message (the two channels race). */
-let early: Buffer[] = [];
-let sock: net.Socket | undefined;
 
-function onJob(id: number, header: JobHeader, inputBytes: number): void {
+function prepare(header: JobHeader, inputBytes: number): JobState {
   const j: JobState = {
-    id,
     header,
     stations: header.instances.map((i) =>
       i.stations === undefined ? undefined : { longitude: new Float64Array(i.stations), latitude: new Float64Array(i.stations) },
     ),
     values: header.instances.map(() => ({})),
     sinks: [],
-    sink: 0,
-    filled: 0,
-    received: 0,
-    inputBytes,
-    runRequested: false,
   };
   for (const seg of inputSegments(header)) {
     const k = seg.instance;
@@ -207,34 +190,22 @@ function onJob(id: number, header: JobHeader, inputBytes: number): void {
   }
   const total = j.sinks.reduce((n, a) => n + a.length, 0);
   if (total !== inputBytes) throw new InputError(`job: header describes ${total} bytes, parent announced ${inputBytes}`);
-  job = j;
-  const pending = early;
-  early = [];
-  for (const b of pending) feed(b);
+  return j;
 }
 
-/** Copy incoming pipe bytes into the arrays, across segment boundaries. */
-function feed(buf: Buffer): void {
-  const j = job;
-  if (!j) {
-    early.push(buf);
-    return;
-  }
-  let o = 0;
-  while (o < buf.length) {
-    const sink = j.sinks[j.sink];
-    if (!sink) throw new InputError('more input bytes than announced');
-    const n = Math.min(sink.length - j.filled, buf.length - o);
-    sink.set(buf.subarray(o, o + n), j.filled);
-    o += n;
-    j.filled += n;
-    j.received += n;
-    if (j.filled === sink.length) {
-      j.sink++;
-      j.filled = 0;
+async function readInput(path: string, j: JobState): Promise<void> {
+  const fh = await open(path, 'r');
+  try {
+    for (const sink of j.sinks) {
+      for (let o = 0; o < sink.length;) {
+        const { bytesRead } = await fh.read(sink, o, sink.length - o, null);
+        if (bytesRead === 0) throw new InputError('input file is shorter than announced');
+        o += bytesRead;
+      }
     }
+  } finally {
+    await fh.close();
   }
-  if (j.runRequested && j.received === j.inputBytes) void startRun(j);
 }
 
 function assemble(j: JobState): S111Data | S104Data {
@@ -272,30 +243,17 @@ function out(msg: FromChild): Promise<void> {
   });
 }
 
-/** The file goes out as raw bytes on the pipe, straight from the writer's buffer; the kernel pipe is the backpressure. */
-async function sendFile(id: number, bytes: Uint8Array): Promise<void> {
-  await out({ type: 'start', id, size: bytes.length });
-  await new Promise<void>((resolve) => {
-    if (!sock || sock.destroyed) return process.exit(0);
-    sock.write(Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength), () => resolve());
-  });
-}
-
-async function run(j: JobState): Promise<void> {
+async function run(m: ToChild): Promise<void> {
+  const j = prepare(m.header, m.inputBytes);
+  await readInput(join(m.dir, IN_FILE), j);
   const data = assemble(j);
   const bytes =
     j.header.kind === 's111' ? await writeS111(data as S111Data, j.header.opts) : await writeS104(data as S104Data, j.header.opts);
-  await sendFile(j.id, bytes);
-}
-
-function startRun(j: JobState): void {
-  if (job !== j) return;
-  job = undefined;
-  run(j).catch((err: unknown) => fail(j.id, err));
+  await writeFile(join(m.dir, OUT_FILE), bytes, { mode: 0o600 });
+  await out({ type: 'done', id: m.id, size: bytes.length });
 }
 
 function fail(id: number, err: unknown): Promise<void> {
-  job = undefined;
   return out({
     type: 'error',
     id,
@@ -307,25 +265,7 @@ function fail(id: number, err: unknown): Promise<void> {
 if (process.send) {
   process.on('disconnect', () => process.exit(0)); // the parent is gone: never be orphaned
   process.on('error', () => process.exit(0));
-  sock = new net.Socket({ fd: DATA_FD, readable: true, writable: true });
-  sock.on('error', () => process.exit(0));
-  sock.on('data', (b: Buffer) => {
-    try {
-      feed(b);
-    } catch (err) {
-      void fail(job?.id ?? 0, err);
-    }
-  });
   process.on('message', (m: ToChild) => {
-    try {
-      if (m.type === 'job') return onJob(m.id, m.header, m.inputBytes);
-      if (m.type === 'run') {
-        if (!job || job.id !== m.id) throw new InputError('run: no such job');
-        job.runRequested = true;
-        if (job.received === job.inputBytes) startRun(job);
-      }
-    } catch (err) {
-      void fail(m.id, err);
-    }
+    run(m).catch((err: unknown) => fail(m.id, err));
   });
 }

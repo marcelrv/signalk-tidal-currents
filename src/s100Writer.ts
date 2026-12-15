@@ -16,39 +16,45 @@
  * {@link S100UnavailableError} (HTTP 501 in the routes); the rest of the
  * plugin keeps working.
  *
- * **Nothing big is serialized or allocated in this process.** One big IPC
- * message raises glibc's dynamic mmap threshold (up to 32 MB); after that
- * large buffers, the sampler's too, come from the fragmenting brk heap and the
- * freed memory is not returned to the OS. And the V8 serializer's buffers for
- * many small messages are garbage that glibc keeps as a high-water mark. So the
- * IPC channel carries only small control messages (the job header, run, start,
- * error), and the data goes over a separate raw pipe (stdio fd 4): the job's
- * typed arrays are written as they are (`Buffer` views, no copy, no
- * serialization), and the file comes back as the pipe's own reads (at most 64
- * KB each), a few ahead of the consumer; when the consumer is slow the socket
- * is paused and the kernel pipe stops the child. Use the stream form
- * ({@link writeS111Stream}) to serve a file without ever holding it here;
- * {@link writeS111File} concatenates and needs the whole file in one buffer.
+ * **The data travels through temp files, not through memory.** Any IPC or
+ * pipe traffic of megabytes leaves freed memory behind in this process: big
+ * messages raise glibc's mmap threshold, and many small buffers are garbage
+ * that glibc keeps as a high-water mark (measured: +30 to +45 MB after a few
+ * jobs). So the job's arrays are written to a unique file in a private temp
+ * directory straight from the caller's typed arrays (`FileHandle.write`, no
+ * copy), the child reads it, writes the HDF5 bytes to another file, and the
+ * stream form reads that file with `FileHandle.read` into ONE reused 64 KB
+ * buffer. IPC carries only small control messages. Files are removed when the
+ * stream ends, is destroyed or aborted, when the job fails, and (older than
+ * an hour, from a crashed process) when a child starts. The cost: each job
+ * writes about input + output bytes to the temp directory (RAM on a tmpfs,
+ * storage writes on a Pi's SD card).
  *
  * Lifecycle: the child is started by the first call, jobs run one at a time
  * in call order, and the child is killed after {@link DEFAULT_IDLE_MS} without
  * work. It exits by itself when this process goes away. A crash, an
- * unexpected exit or a non-input error rejects the running job; queued jobs
- * and later calls get a fresh child (but all queued jobs fail at once when the
- * writer turns out to be unavailable). While idle neither the child nor its
- * channel holds this process's event loop open.
+ * unexpected exit or an error rejects the running job; queued jobs and later
+ * calls get a fresh child (but all queued jobs fail at once when the writer
+ * turns out to be unavailable). While idle neither the child nor its channel
+ * holds this process's event loop open.
  *
- * Data is COPIED to the child: the caller's arrays are left intact.
+ * The caller's arrays are READ (copied to the file) until the promise from
+ * `writeS111Stream` / `writeS111File` settles: do not modify them before.
  */
 
 import { fork, type ChildProcess } from 'node:child_process';
+import { mkdtemp, open, readdir, rm, stat, unlink } from 'node:fs/promises';
 import { createRequire } from 'node:module';
-import type { Socket } from 'node:net';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { serialize } from 'node:v8';
 
 import { instanceNodes, type S100Instance, type S104Data, type S111Data } from './s100Types.js';
 import {
-  CHUNK_WINDOW,
+  CHUNK_BYTES,
+  DIR_PREFIX,
+  IN_FILE,
+  OUT_FILE,
   inputSegments,
   quantitiesOf,
   type FromChild,
@@ -122,18 +128,26 @@ let childArgs: string[] = [];
 let stallMs = DEFAULT_STALL_MS;
 let trackSizes = false;
 let maxMessage = 0;
-let bytesPiped = 0;
+let bytesWritten = 0;
+let bytesRead = 0;
+let tmpBase: string | undefined;
 
-/** A written file, as a stream of chunks of at most 64 KB. The chunk views are only valid until the next one is requested: copy what you keep. */
+/** A written file, as a stream of chunks of at most 64 KB. */
 export interface S100FileStream extends AsyncIterable<Uint8Array> {
   /** Total file size in bytes (for `Content-Length`). */
   readonly size: number;
-  /** Stop early: cancels the job (the child is killed if it is still running). Idempotent. Breaking out of `for await` does the same. */
+  /**
+   * Stop early and delete the temp files. Idempotent. Breaking out of `for await` does the same.
+   *
+   * **The chunk buffer is REUSED:** every chunk is a view on the same 64 KB buffer, valid only until the next
+   * one is requested. Write it out or copy it first (for an HTTP response: wait for `res.write`'s callback,
+   * or `drain`, before asking for the next chunk).
+   */
   destroy(): void;
 }
 
 export interface S100StreamOptions {
-  /** Cancels the job: queued jobs are dropped, a running one kills the child, an open stream ends with an error. */
+  /** Cancels the job: a queued job is dropped, a running one kills the child, an open stream ends with an AbortError. */
   signal?: AbortSignal;
 }
 
@@ -145,92 +159,119 @@ interface Job {
   open: (s: S100FileStream) => void;
   fail: (err: Error) => void;
   stream?: StreamImpl;
-  /** All file bytes have reached the parent: the child is done with the job. */
+  /** The job's private temp directory (input and output files), until it is deleted. */
+  dir?: string;
+  /** The child is done with the job (its file is complete). */
   ended: boolean;
-  /** The child's data pipe, while this job runs. */
-  sock?: Socket;
-  /** File size announced by the child, and the bytes received so far (some may arrive before the announcement). */
-  size?: number;
-  received: number;
-  early: Buffer[];
 }
 
-/** Consumer side of one job's chunks; reading them resumes the data pipe, which is the backpressure. */
+/** Delete a job's temp directory, after the child that may still write into it has exited. */
+function discard(job: Job, c?: ChildProcess): void {
+  finishJob(job);
+  const dir = job.dir;
+  job.dir = undefined;
+  if (!dir) return;
+  const go = (): void => void rm(dir, { recursive: true, force: true }).catch(() => undefined);
+  if (c && c.exitCode === null && c.signalCode === null) c.once('exit', go);
+  else go();
+}
+
+/** Reads a finished file from its temp file with one reused buffer; pulling is the backpressure. */
 class StreamImpl implements S100FileStream {
-  private chunks: Uint8Array[] = [];
-  private waiter: (() => void) | undefined;
+  private pos = 0;
+  private fh: Awaited<ReturnType<typeof open>> | undefined;
+  private buf: Buffer | undefined;
   private err: Error | undefined;
-  private done = false;
   private finished = false;
   private stallTimer: NodeJS.Timeout | undefined;
   constructor(
     readonly size: number,
     private readonly job: Job,
-    private readonly id: number,
-  ) {}
-
-  get buffered(): number {
-    return this.chunks.length;
-  }
-  push(bytes: Uint8Array): void {
-    if (this.finished) return;
-    this.chunks.push(bytes);
-    this.wakeUp();
+    private readonly path: string,
+  ) {
     this.armStall();
   }
-  end(): void {
-    this.done = true;
-    this.wakeUp();
-  }
-  error(err: Error): void {
-    this.err ??= err;
-    this.wakeUp();
-  }
-  private wakeUp(): void {
-    const w = this.waiter;
-    this.waiter = undefined;
-    w?.();
-  }
+
   private armStall(): void {
     clearTimeout(this.stallTimer);
-    if (this.chunks.length === 0 || this.finished) return;
-    this.stallTimer = setTimeout(() => {
-      this.error(new Error('S-100 stream consumer stalled: the job was cancelled'));
-      this.destroy();
-    }, stallMs);
+    if (this.finished) return;
+    this.stallTimer = setTimeout(() => this.abort(new Error('S-100 stream consumer stalled: the file was discarded')), stallMs);
     this.stallTimer.unref();
+  }
+  /** End with an error (what the next read throws) and delete the files. */
+  abort(err: Error): void {
+    this.err ??= err;
+    this.destroy();
   }
   destroy(): void {
     if (this.finished) return;
     this.finished = true;
     clearTimeout(this.stallTimer);
-    this.chunks = [];
     this.err ??= new Error('S-100 stream destroyed');
-    this.wakeUp();
-    // A job still running in the child is cancelled by killing the child; one the child has finished needs nothing.
-    if (!this.job.ended && current?.job === this.job) cancelCurrent();
+    void this.fh?.close().catch(() => undefined);
+    this.fh = undefined;
+    discard(this.job);
   }
+  private finishOk(): void {
+    this.finished = true;
+    clearTimeout(this.stallTimer);
+    void this.fh?.close().catch(() => undefined);
+    this.fh = undefined;
+    discard(this.job);
+  }
+  private async handle(): Promise<Awaited<ReturnType<typeof open>>> {
+    this.fh ??= await open(this.path, 'r');
+    return this.fh;
+  }
+  private truncated(): Error {
+    return new Error(`S-100 writer: the result file is shorter than announced (${this.pos} of ${this.size} bytes)`);
+  }
+
+  /** Read the whole file into one exact-size array (the convenience wrappers). */
+  async readAll(): Promise<Uint8Array> {
+    clearTimeout(this.stallTimer);
+    const out = new Uint8Array(this.size); // standalone: byteOffset 0, exact length
+    try {
+      const fh = await this.handle();
+      while (this.pos < this.size) {
+        const { bytesRead } = await fh.read(out, this.pos, Math.min(8 << 20, this.size - this.pos), this.pos);
+        if (bytesRead === 0) throw this.truncated();
+        this.pos += bytesRead;
+        bytesRead_(bytesRead);
+      }
+      this.finishOk();
+      return out;
+    } catch (err) {
+      this.err ??= err instanceof Error ? err : new Error(String(err));
+      this.destroy();
+      throw this.err;
+    }
+  }
+
   [Symbol.asyncIterator](): AsyncIterator<Uint8Array> {
     return {
       next: async (): Promise<IteratorResult<Uint8Array>> => {
-        for (;;) {
-          if (this.finished && !this.chunks.length) {
-            if (this.done || this.err?.message === 'S-100 stream destroyed') return { done: true, value: undefined };
-            throw this.err as Error;
-          }
-          const bytes = this.chunks.shift();
-          if (bytes) {
-            this.armStall();
-            if (this.chunks.length < CHUNK_WINDOW && !this.job.ended) this.job.sock?.resume();
-            if (this.chunks.length === 0 && this.done) this.finished = true;
-            return { done: false, value: bytes };
-          }
-          if (this.err) throw this.err;
-          if (this.done) {
-            this.finished = true;
-            return { done: true, value: undefined };
-          }
-          await new Promise<void>((r) => (this.waiter = r));
+        clearTimeout(this.stallTimer);
+        const end = (): IteratorResult<Uint8Array> => {
+          if (this.err && this.err.message !== 'S-100 stream destroyed') throw this.err;
+          return { done: true, value: undefined };
+        };
+        if (this.finished) return end();
+        try {
+          const fh = await this.handle();
+          this.buf ??= Buffer.allocUnsafe(CHUNK_BYTES);
+          if (this.finished) return end(); // destroyed while the file was opening
+          const { bytesRead } = await fh.read(this.buf, 0, Math.min(CHUNK_BYTES, this.size - this.pos), this.pos);
+          if (this.finished) return end();
+          if (bytesRead === 0 && this.pos < this.size) throw this.truncated();
+          this.pos += bytesRead;
+          bytesRead_(bytesRead);
+          if (this.pos >= this.size) this.finishOk();
+          else this.armStall();
+          return { done: false, value: this.buf.subarray(0, bytesRead) };
+        } catch (err) {
+          if (!this.finished) this.abort(err instanceof Error ? err : new Error(String(err)));
+          throw this.err;
         }
       },
       return: (): Promise<IteratorResult<Uint8Array>> => {
@@ -240,9 +281,9 @@ class StreamImpl implements S100FileStream {
     };
   }
 }
-
-/** The data pipe is the fifth stdio entry. */
-const DATA_STDIO = 4;
+const bytesRead_ = (n: number): void => {
+  bytesRead += n;
+};
 
 let child: ChildProcess | undefined;
 let current: { id: number; job: Job } | undefined;
@@ -258,7 +299,7 @@ export async function s100WriterAvailable(): Promise<S100WriterAvailability> {
   return verdict.v.ok ? { ok: true } : { ok: false, reason: verdict.v.reason };
 }
 
-/** Writes an S-111 file as a stream of chunks; resolves when the file is complete in the child, so errors (including 501) arrive before any byte. */
+/** Writes an S-111 file as a stream of chunks; resolves when the file is complete in the child (so errors, including 501, arrive before any byte). Do not modify the arrays until it settles. The chunks reuse one buffer: see {@link S100FileStream.destroy}. */
 export function writeS111Stream(data: S111Data, opts: S111WriteOptions & S100StreamOptions = {}): Promise<S100FileStream> {
   const header: JobHeader = {
     kind: 's111',
@@ -283,25 +324,18 @@ export function writeS104Stream(data: S104Data, opts: S104WriteOptions & S100Str
   return submit(header, data, opts.signal);
 }
 
-/** Convenience: the whole file in one standalone `Uint8Array`. It holds the entire file here; prefer {@link writeS111Stream} to serve one. */
+/** Convenience: the whole file in one standalone `Uint8Array`. Reads the file straight into one array, but holds the entire file here; prefer {@link writeS111Stream} to serve one. */
 export async function writeS111File(data: S111Data, opts: S111WriteOptions = {}): Promise<Uint8Array> {
   return collect(await writeS111Stream(data, opts));
 }
 
-/** Convenience: the whole file in one standalone `Uint8Array`. It holds the entire file here; prefer {@link writeS104Stream} to serve one. */
+/** Convenience: the whole file in one standalone `Uint8Array`. Reads the file straight into one array, but holds the entire file here; prefer {@link writeS104Stream} to serve one. */
 export async function writeS104File(data: S104Data, opts: S104WriteOptions = {}): Promise<Uint8Array> {
   return collect(await writeS104Stream(data, opts));
 }
 
-async function collect(stream: S100FileStream): Promise<Uint8Array> {
-  const out = new Uint8Array(stream.size); // standalone: byteOffset 0, exact length
-  let o = 0;
-  for await (const c of stream) {
-    out.set(c, o);
-    o += c.length;
-  }
-  if (o !== out.length) throw new Error(`S-100 writer: expected ${out.length} bytes, got ${o}`);
-  return out;
+function collect(stream: S100FileStream): Promise<Uint8Array> {
+  return (stream as StreamImpl).readAll(); // one exact-size array, read straight from the file
 }
 
 function headerInstances(instances: S100Instance[]): JobHeader['instances'] {
@@ -333,8 +367,9 @@ async function submit(header: JobHeader, data: S111Data | S104Data, signal?: Abo
   if (signal?.aborted) throw abortError();
   const v = await s100WriterAvailable();
   if (!v.ok) throw new S100UnavailableError(v.reason);
+  if (signal?.aborted) throw abortError(); // it may have been aborted while we awaited
   return new Promise<S100FileStream>((open, fail) => {
-    const job: Job = { header, data, signal, open, fail, ended: false, received: 0, early: [] };
+    const job: Job = { header, data, signal, open, fail, ended: false };
     if (signal) {
       job.onAbort = () => {
         const q = queue.indexOf(job);
@@ -342,11 +377,9 @@ async function submit(header: JobHeader, data: S111Data | S104Data, signal?: Abo
           queue.splice(q, 1);
           fail(abortError());
         } else if (current?.job === job) {
-          const err = abortError();
-          if (job.stream) job.stream.error(err);
-          else fail(err);
+          fail(abortError());
           cancelCurrent();
-        } else job.stream?.destroy();
+        } else job.stream?.abort(abortError());
       };
       signal.addEventListener('abort', job.onAbort, { once: true });
     }
@@ -361,39 +394,47 @@ function finishJob(job: Job): void {
   if (job.signal && job.onAbort) job.signal.removeEventListener('abort', job.onAbort);
 }
 
+const base = (): string => tmpBase ?? tmpdir();
+
+/** Remove temp directories of earlier processes that died (older than an hour). Best effort, in the background. */
+async function removeStale(): Promise<void> {
+  const root = base();
+  const cutoff = Date.now() - 3_600_000;
+  for (const name of await readdir(root).catch(() => [] as string[])) {
+    if (!name.startsWith(DIR_PREFIX)) continue;
+    const dir = join(root, name);
+    const st = await stat(dir).catch(() => undefined);
+    if (st && st.isDirectory() && st.mtimeMs < cutoff) await rm(dir, { recursive: true, force: true }).catch(() => undefined);
+  }
+}
+
 function startChild(): ChildProcess {
   // A URL keeps Windows paths safe. execArgv: [] so --inspect and friends are not inherited; stdout is
   // ignored, stderr is inherited so a crash is visible.
   const c = fork(new URL('./s100WriterChild.js', import.meta.url), childArgs, {
     serialization: 'advanced',
     execArgv: [],
-    stdio: ['ignore', 'ignore', 'inherit', 'ipc', 'pipe'],
+    stdio: ['ignore', 'ignore', 'inherit', 'ipc'],
   });
   started++;
   idleRefs(c, false);
   c.on('message', (msg: FromChild) => onMessage(c, msg));
-  const sock = c.stdio[DATA_STDIO] as Socket;
-  sock.on('data', (b: Buffer) => onData(c, b));
-  sock.on('error', () => undefined); // a dead child shows as `exit`
-  sock.pause(); // read only for a job that is running
   c.on('error', (err) => onChildGone(c, err));
   c.on('exit', (code, signal) =>
     onChildGone(c, new Error(`S-100 writer process exited unexpectedly (${signal ? `signal ${signal}` : `code ${code}`})`)),
   );
+  void removeStale();
   return c;
 }
 
 /** Hold the event loop open only while a job runs. */
 function idleRefs(c: ChildProcess, busy: boolean): void {
-  const sock = c.stdio[DATA_STDIO] as Socket | null;
   if (busy) {
     c.ref();
     c.channel?.ref();
-    sock?.ref();
   } else {
     c.unref();
     c.channel?.unref();
-    sock?.unref();
   }
 }
 
@@ -408,35 +449,53 @@ function sendMsg(c: ChildProcess, msg: ToChild): Promise<void> {
   });
 }
 
-function writeData(sock: Socket, arr: Float32Array | Float64Array): Promise<void> {
-  return new Promise((resolve, reject) => {
-    // A view on the caller's own memory: no copy, no serialization, no allocation of the data's size.
-    const view = Buffer.from(arr.buffer, arr.byteOffset, arr.byteLength);
-    bytesPiped += view.length;
-    sock.write(view, (err) => (err ? reject(err) : resolve()));
-  });
-}
-
-/** The job: a small header over IPC, then the arrays as raw bytes on the data pipe, then `run`. */
-async function sendJob(c: ChildProcess, id: number, job: Job): Promise<void> {
-  const live = (): boolean => child === c && current?.id === id;
-  const sock = c.stdio[DATA_STDIO] as Socket;
+/** The job's arrays, straight from the caller's memory into the input file, in `inputSegments` order. */
+async function writeInput(path: string, job: Job, live: () => boolean): Promise<number> {
   const { data, header } = job;
-  let inputBytes = 0;
-  for (const seg of inputSegments(header)) inputBytes += seg.length * seg.bytesPerElement;
-  await sendMsg(c, { type: 'job', id, header, inputBytes });
-  for (let k = 0; k < data.instances.length && live(); k++) {
-    const st = data.instances[k].stations;
-    if (st) {
-      await writeData(sock, st.longitude);
-      if (live()) await writeData(sock, st.latitude);
+  const fh = await open(path, 'w', 0o600);
+  let total = 0;
+  try {
+    const put = async (arr: Float32Array | Float64Array): Promise<void> => {
+      const u8 = new Uint8Array(arr.buffer, arr.byteOffset, arr.byteLength); // a view: no copy
+      for (let off = 0; off < u8.length && live();) {
+        const { bytesWritten } = await fh.write(u8, off, u8.length - off, null);
+        off += bytesWritten;
+        total += bytesWritten;
+        bytesWritten_(bytesWritten);
+      }
+    };
+    for (let k = 0; k < data.instances.length && live(); k++) {
+      const st = data.instances[k].stations;
+      if (st) {
+        await put(st.longitude);
+        await put(st.latitude);
+      }
+      for (const q of quantitiesOf(header.kind)) {
+        const steps = (data.values[k] as unknown as Record<Quantity, Float32Array[]>)[q];
+        for (let step = 0; step < steps.length && live(); step++) await put(steps[step]);
+      }
     }
-    for (const q of quantitiesOf(header.kind)) {
-      const steps = (data.values[k] as unknown as Record<Quantity, Float32Array[]>)[q];
-      for (let step = 0; step < steps.length && live(); step++) await writeData(sock, steps[step]);
-    }
+  } finally {
+    await fh.close();
   }
-  if (live()) await sendMsg(c, { type: 'run', id });
+  return total;
+}
+const bytesWritten_ = (n: number): void => {
+  bytesWritten += n;
+};
+
+/** Create the job's directory, write the input file, tell the child. */
+async function runJob(c: ChildProcess, id: number, job: Job): Promise<void> {
+  const live = (): boolean => child === c && current?.id === id;
+  const dir = await mkdtemp(join(base(), DIR_PREFIX));
+  job.dir = dir;
+  if (!live()) return discard(job, c); // cancelled while the directory was being made
+  let expected = 0;
+  for (const seg of inputSegments(job.header)) expected += seg.length * seg.bytesPerElement;
+  const written = await writeInput(join(dir, IN_FILE), job, live);
+  if (!live()) return;
+  if (written !== expected) throw new Error(`S-100 writer: wrote ${written} input bytes, expected ${expected}`);
+  await sendMsg(c, { type: 'job', id, header: job.header, dir, inputBytes: expected });
 }
 
 function pump(): void {
@@ -454,30 +513,34 @@ function pump(): void {
   const id = nextId++;
   current = { id, job };
   idleRefs(c, true);
-  sendJob(c, id, job).catch((err: unknown) => {
-    // The channel is unusable or the data could not be cloned: the child may hold half a job, so replace it.
+  runJob(c, id, job).catch((err: unknown) => {
+    // A file or channel failed: the child may hold half a job, so replace it.
     if (child === c && current?.id === id) failCurrent(err instanceof Error ? err : new Error(String(err)));
+    else discard(job, c);
   });
 }
 
-/** Reject the running job (or end its open stream with an error), drop the child, move on. */
+/** Reject the running job, drop the child and the job's files, move on. */
 function failCurrent(err: Error): void {
   const cur = current;
   if (!cur) return;
+  const c = child;
   current = undefined;
   killChild();
   finishJob(cur.job);
-  if (cur.job.stream) cur.job.stream.error(err);
-  else cur.job.fail(err);
+  discard(cur.job, c);
+  cur.job.fail(err);
   if (queue.length > 0) pump();
 }
 
 function cancelCurrent(): void {
   const cur = current;
   if (!cur) return;
+  const c = child;
   current = undefined;
   killChild();
   finishJob(cur.job);
+  discard(cur.job, c);
   if (queue.length > 0) pump();
 }
 
@@ -485,64 +548,34 @@ function onMessage(c: ChildProcess, msg: FromChild): void {
   const cur = current;
   if (c !== child || !cur || msg.id !== cur.id) return;
   const { job } = cur;
-  switch (msg.type) {
-    case 'start': {
-      job.size = msg.size;
-      job.stream = new StreamImpl(msg.size, job, cur.id);
-      job.open(job.stream);
-      job.sock = c.stdio[DATA_STDIO] as Socket;
-      job.sock.resume();
-      for (const b of job.early.splice(0)) takeData(c, job, b);
-      return;
-    }
-    case 'error': {
-      const err = msg.code === 'unavailable' ? new S100UnavailableError(msg.message) : new Error(msg.message);
-      if (msg.code === 'unavailable') verdict = { v: { ok: false, reason: msg.message }, at: now() };
-      current = undefined;
-      finishJob(job);
-      if (job.stream) job.stream.error(err);
-      else job.fail(err);
-      idleRefs(c, false);
-      // The child may hold half a job, bytes still in the pipe or a damaged WASM state: the next job gets a fresh one.
-      killChild();
-      if (msg.code === 'unavailable') {
-        // Every queued job would meet the same wall: fail them all now instead of starting a child for each.
-        for (const q of queue.splice(0)) {
-          finishJob(q);
-          q.fail(err);
-        }
-      }
-      if (queue.length > 0) pump();
-      else if (child) armIdle();
-      return;
-    }
-  }
-}
-
-/** Bytes from the child's data pipe (the file). */
-function onData(c: ChildProcess, b: Buffer): void {
-  const cur = current;
-  if (c !== child || !cur) return;
-  if (!cur.job.stream)
-    cur.job.early.push(b); // beats the child's `start` message
-  else takeData(c, cur.job, b);
-}
-
-function takeData(c: ChildProcess, job: Job, b: Buffer): void {
-  const stream = job.stream as StreamImpl;
-  job.received += b.length;
-  stream.push(b);
-  if (stream.buffered >= CHUNK_WINDOW) (c.stdio[DATA_STDIO] as Socket).pause(); // the consumer's reads resume it
-  if (job.received >= (job.size as number)) {
-    // The whole file is here (or in the stream's buffer): the child is done, the queue moves on.
+  if (msg.type === 'done') {
     current = undefined;
-    job.ended = true;
-    finishJob(job);
-    stream.end();
+    job.ended = true; // the abort listener stays until the stream is finished or destroyed
+    void unlink(join(job.dir as string, IN_FILE)).catch(() => undefined); // the input is no longer needed
     idleRefs(c, false);
+    job.stream = new StreamImpl(msg.size, job, join(job.dir as string, OUT_FILE));
+    job.open(job.stream);
     if (queue.length > 0) pump();
     else armIdle();
+    return;
   }
+  const err = msg.code === 'unavailable' ? new S100UnavailableError(msg.message) : new Error(msg.message);
+  if (msg.code === 'unavailable') verdict = { v: { ok: false, reason: msg.message }, at: now() };
+  current = undefined;
+  finishJob(job);
+  discard(job, c);
+  job.fail(err);
+  idleRefs(c, false);
+  // The child may hold a damaged WASM state: the next job gets a fresh one.
+  killChild();
+  if (msg.code === 'unavailable') {
+    // Every queued job would meet the same wall: fail them all now instead of starting a child for each.
+    for (const q of queue.splice(0)) {
+      finishJob(q);
+      q.fail(err);
+    }
+  }
+  if (queue.length > 0) pump();
 }
 
 function onChildGone(c: ChildProcess, err: Error): void {
@@ -553,8 +586,8 @@ function onChildGone(c: ChildProcess, err: Error): void {
   current = undefined;
   if (cur) {
     finishJob(cur.job);
-    if (cur.job.stream) cur.job.stream.error(err);
-    else cur.job.fail(err);
+    discard(cur.job, c);
+    cur.job.fail(err);
   }
   c.kill();
   pump(); // queued jobs go to a fresh child
@@ -591,12 +624,15 @@ export const s100WriterTestHooks = {
     failLoad?: boolean;
     /** Record the largest serialized parent-to-child message (`stats().maxMessageBytes`). */
     trackMessageSizes?: boolean;
+    /** Directory for the temp dirs instead of `os.tmpdir()` (tests assert it is empty). */
+    tmpBase?: string;
   }): void {
     if (o.probe) probe = o.probe;
     if (o.idleMs !== undefined) idleMs = o.idleMs;
     if (o.stallMs !== undefined) stallMs = o.stallMs;
     if (o.nodeVersion !== undefined) nodeVersion = o.nodeVersion;
     if (o.now) now = o.now;
+    if (o.tmpBase !== undefined) tmpBase = o.tmpBase;
     if (o.trackMessageSizes !== undefined) trackSizes = o.trackMessageSizes;
     childArgs = [...(o.stub ? ['--stub'] : []), ...(o.failLoad ? ['--fail-load'] : [])];
     verdict = undefined;
@@ -613,7 +649,9 @@ export const s100WriterTestHooks = {
     started = 0;
     trackSizes = false;
     maxMessage = 0;
-    bytesPiped = 0;
+    bytesWritten = 0;
+    bytesRead = 0;
+    tmpBase = undefined;
     clearTimeout(idleTimer);
     const c = child;
     child = undefined;
@@ -631,11 +669,10 @@ export const s100WriterTestHooks = {
     childAlive: child !== undefined,
     queued: queue.length,
     running: current !== undefined,
-    /** Chunks received for the running (or last) stream and not yet read. */
-    buffered: current?.job.stream?.buffered ?? 0,
     maxMessageBytes: maxMessage,
-    /** Raw bytes written to the data pipe. */
-    bytesPiped,
+    /** Bytes written to input files, and read back from result files. */
+    bytesWritten,
+    bytesRead,
   }),
   childPid: (): number | undefined => child?.pid,
   /** Kill the live child the hard way, as a crash would. */

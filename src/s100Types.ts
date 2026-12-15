@@ -67,11 +67,12 @@ export type S100Instance = InstanceBase & ({ grid: S100Grid; stations?: undefine
  * (the samplers allocate nodes x times once: while glibc's mmap threshold is
  * still low a big buffer goes back to the OS when freed, many small ones do
  * not). Consumers must respect `byteOffset` / `length` and must not keep a
- * single step beyond the answer (it pins the whole buffer). The writer sends
- * each step view to its child as raw bytes on a pipe (no serialization, no
- * copy of the backing buffer); do not push a big buffer through an IPC
- * message: that raises the mmap threshold and the freed memory then stays in
- * the plugin's heap (see docs/s100-bench.md, "Writer").
+ * single step beyond the answer (it pins the whole buffer). The writer writes
+ * each step view to a temp file straight from this memory (no serialization,
+ * no copy of the backing buffer); do not push a big buffer through an IPC
+ * message or a pipe: that raises glibc's mmap threshold or leaves a high-water
+ * mark, and the freed memory then stays in the plugin's heap (see
+ * docs/s100-bench.md, "Writer").
  */
 export interface S111InstanceValues {
   /** Knots, >= 0. */

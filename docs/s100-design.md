@@ -107,17 +107,18 @@ endpoints must see no change in CPU, memory or startup. Rules:
 1. **Nothing heavy loads at start.** `src/s100Api.ts` (routes, parameter
    checks, `/coverage`) is plain TypeScript. The writer, h5wasm and the
    writer child process are loaded on the first `/s111` or `/s104` request only.
-2. **The child is lazy and leaves, and nothing big crosses into the plugin.**
-   A child process (not a worker thread: a thread's heap stayed in the plugin
-   process, 40-45 MB) is started on the first request and killed after 60 s
-   idle, so its WASM heap and code go back to the OS. The plugin side
-   serializes and allocates nothing big: control messages over IPC stay small,
-   the job's arrays are written to a raw pipe as they are, and the file comes
-   back in reads of at most 64 KB that are served as a stream. One large IPC
-   buffer would raise glibc's mmap threshold and leave the freed memory in the
-   plugin's heap; the plugin never changes V8 flags or forces a GC to hide it.
-   What is left after a request, measured: about +10 MB in the plugin process
-   for the stream form (see "Writer" in `s100-bench.md`), not zero.
+2. **The child is lazy and leaves, and no data passes through the plugin's
+   memory.** A child process (not a worker thread: a thread's heap stayed in
+   the plugin process, 40-45 MB) is started on the first request and killed
+   after 60 s idle, so its WASM heap and code go back to the OS. IPC, pipes
+   and streams of megabytes leave freed memory behind in the sender (glibc
+   keeps the high-water mark), so the job's arrays go to a temp file straight
+   from the sampler's buffers, the child writes the result to another, and the
+   response is read from that file through one reused 64 KB buffer. The plugin
+   never changes V8 flags or forces a GC. The price is disk traffic: about
+   input + output bytes per job in the temp directory (RAM on a tmpfs,
+   storage writes on a Pi's SD card). What is left in the plugin process after
+   a request, measured: see "Writer" in `s100-bench.md`.
 3. **The resolver hot path does not change.** `resolveAt` / `claimAt`
    keep their signatures and cost. The only change in `resolve.ts` is a
    `datasetId` string on each `Layer`, set when the layer list is built
@@ -225,14 +226,15 @@ Order: OpenAPI and the in-process contract first, then `/coverage`, then
      suggested `res` stride or window in the JSON body.
    - **Pipeline.** Main thread: sample per time step through the resolver,
      yielding between steps; each step becomes a `Float32Array` pair that
-     is COPIED to the child: a small header over IPC, then the arrays as raw
-     bytes on a pipe (views on the sampler's own memory, no serialization; the
-     caller's arrays stay intact). Child: assembles the step arrays, runs
-     `writeS111` with `precision: { speed: 0.01, direction: 1 }` and writes the
-     file back to the pipe; the parent reads it in chunks of at most 64 KB and
-     pauses the pipe when the consumer is behind (backpressure).
-     `writeS111Stream` hands the chunks to the HTTP response without holding
-     the file. The resolver's data never crosses into
+     is COPIED to the child through a temp file: written straight from the
+     step views into `in.bin` of a private temp directory, announced by a
+     small IPC message (the caller's arrays stay intact). Child: reads it,
+     assembles the step arrays, runs `writeS111` with
+     `precision: { speed: 0.01, direction: 1 }` and writes the file to
+     `out.bin`; the parent streams it from there in chunks of at most 64 KB
+     through one reused buffer, so the HTTP response is the only holder of the
+     bytes. Files are deleted when the stream ends, is destroyed or aborted,
+     or the job fails. The resolver's data never crosses into
      the child. Peak memory per request: raw values here, raw values + file in
      the child.
    - **Concurrency.** One generation at a time, queue of 4, then `503` +
@@ -321,7 +323,7 @@ numbers refer to "Plugin implementation plan" above.
 | 3   | `/coverage` and the contract     | JSON `/coverage`, `getCoverage` on the in-process handle, OpenAPI for all S-100 routes, and the instance type shared by 4 and 5 (steps 1, 3).                            | Fixture tests: priority order, extents, native resolution, coding format. HTTP and in-process give identical JSON.                    | 1, 2                   |
 | 4a  | Sampling engine, GRIB            | Instances on the source's own nodes, ownership per (node, time), no land nodes, yields between steps, budget and `413`. Output: typed arrays, no HDF5 (step 4).          | Values equal `/vector` at sea nodes; no land values; 72 h GRIB in a 7-day window hands over; antimeridian split; budget.              | 1, 2                   |
 | 4b  | Sampling engine, UTCEF, stations | Each station predicted once per time step; `layout=stations`; UTCEF grids from router-data#29 (step 4).                                                                  | Station values equal `/vector`; counters show no per-value `resolveAt`; Pi timing for the budget.                                     | 4a                     |
-| 5   | Writer integration               | `@dirkwa/s-100` optional, loaded on first use; lazy child process (raw data pipe, streamed result), idle kill after 60 s; `precision`; `501` without writer or on Node < 22.18 (step 4). | Synthetic instances through the child, read back with Dirk's reader; `501` cases; child exits when idle; RSS without requests flat. | the instance type in 3 |
+| 5   | Writer integration               | `@dirkwa/s-100` optional, loaded on first use; lazy child process (temp-file data path, streamed result), idle kill after 60 s; `precision`; `501` without writer or on Node < 22.18 (step 4). | Synthetic instances through the child, read back with Dirk's reader; `501` cases; child exits when idle; RSS without requests flat. | the instance type in 3 |
 | 6   | `/s111` endpoint                 | Joins 4 and 5: `getS111`, ETag and `304`, one generation at a time, queue of 4, shared results for the same ETag, `503` when full (step 4).                              | End to end: ETag changes after download, delete or priority change; shared runs; `503`; HTTP and in-process give the same bytes.      | 3, 4a, 5               |
 | 7   | Change events                    | `onChange` and SSE from `onDataChanged`; no work without a listener (step 6).                                                                                            | Events after download, delete, priority change; nothing computed without a listener.                                                  | 1, 3                   |
 | 8a  | Water-level GRIB loader          | Own loader for discipline 10 / category 3; `loadGribDir` skips those files without a warning (step 7).                                                                   | Synthetic GRIB tests; current tests unchanged.                                                                                        | none                   |

@@ -9,11 +9,14 @@
 
 import type { S100Grid, S111Data } from './s100Types.js';
 
-/** Result chunks are at most this big (what libuv hands out per read), and this many may sit unread in the parent. */
+/** Result chunks are at most this big (one reused buffer in the parent). */
 export const CHUNK_BYTES = 65_536;
-export const CHUNK_WINDOW = 4;
+/** A job's private temp directory is `<tmp>/signalk-tidal-s100-XXXXXX`, holding these two files. */
+export const DIR_PREFIX = 'signalk-tidal-s100-';
+export const IN_FILE = 'in.bin';
+export const OUT_FILE = 'out.bin';
 
-/** Everything about a job except the big arrays, which follow as raw bytes on the data pipe (see `inputSegments`). */
+/** Everything about a job except the big arrays, which are in the job's input file (see `inputSegments`). */
 export type JobHeader = {
   issued: number;
   instances: { datasetId: string; dataDynamicity: number; times: number[]; grid?: S100Grid; stations?: number }[];
@@ -29,19 +32,16 @@ export type JobHeader = {
 export type Quantity = 'speeds' | 'directions' | 'heights';
 
 /**
- * The data pipe (stdio fd 4) carries the job's arrays as raw little-endian
- * bytes, no framing, in the order of {@link inputSegments}; and, back, the file
- * bytes. The IPC channel carries only these small control messages.
+ * The input file (`IN_FILE` in the job's directory) holds the job's arrays as
+ * raw little-endian bytes, no framing, in the order of {@link inputSegments};
+ * the child writes the HDF5 bytes to `OUT_FILE`. The IPC channel carries only
+ * these small control messages.
  */
-export type ToChild =
-  /** `inputBytes`: how many bytes will follow on the data pipe. */
-  | { type: 'job'; id: number; header: JobHeader; inputBytes: number }
-  /** All input bytes have been written to the pipe. */
-  | { type: 'run'; id: number };
+export type ToChild = { type: 'job'; id: number; header: JobHeader; dir: string; inputBytes: number };
 
-/** Child to parent. After `start`, `size` file bytes follow on the data pipe. `error.code`: `unavailable` = the package or its WASM cannot load; `input` = the data is wrong; `error` = anything else. The parent replaces the child after any error. */
+/** Child to parent. `done`: `OUT_FILE` holds `size` bytes. `error.code`: `unavailable` = the package or its WASM cannot load; `input` = the data is wrong; `error` = anything else. The parent replaces the child after any error. */
 export type FromChild =
-  { type: 'start'; id: number; size: number } | { type: 'error'; id: number; code: 'unavailable' | 'input' | 'error'; message: string };
+  { type: 'done'; id: number; size: number } | { type: 'error'; id: number; code: 'unavailable' | 'input' | 'error'; message: string };
 
 export interface InputSegment {
   instance: number;
@@ -55,7 +55,7 @@ export interface InputSegment {
 
 export const quantitiesOf = (kind: JobHeader['kind']): Quantity[] => (kind === 's111' ? ['speeds', 'directions'] : ['heights']);
 
-/** The order in which a job's arrays go over the data pipe: per instance the station coordinates, then each quantity, step by step. */
+/** The order in which a job's arrays are written to the input file: per instance the station coordinates, then each quantity, step by step. */
 export function* inputSegments(header: JobHeader): Generator<InputSegment> {
   for (let instance = 0; instance < header.instances.length; instance++) {
     const inst = header.instances[instance];

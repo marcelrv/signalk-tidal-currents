@@ -3,11 +3,14 @@
 
 import { strict as assert } from 'node:assert';
 import { execFileSync, spawnSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, readdirSync, rmSync, truncateSync, utimesSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { after, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as sleep } from 'node:timers/promises';
 
-import { CHUNK_BYTES, CHUNK_WINDOW } from '../dist/s100WriterProtocol.js';
+import { CHUNK_BYTES, DIR_PREFIX, OUT_FILE } from '../dist/s100WriterProtocol.js';
 import { S100Dynamicity, type S104Data, type S111Data } from '../dist/s100Types.js';
 import {
   s100WriterAvailable,
@@ -271,9 +274,15 @@ function tiny(n: number): S111Data {
   };
 }
 const stubTimes = (bytes: Uint8Array): number[] => (JSON.parse(new TextDecoder().decode(bytes)) as { times: number[] }).times;
+const tmp = mkdtempSync(join(tmpdir(), 's100-test-'));
+after(() => rmSync(tmp, { recursive: true, force: true }));
 const useStub = async (extra: Parameters<typeof hooks.configure>[0] = {}): Promise<void> => {
   await hooks.reset();
-  hooks.configure({ probe: () => ({ ok: true }), stub: true, ...extra });
+  hooks.configure({ probe: () => ({ ok: true }), stub: true, tmpBase: tmp, ...extra });
+};
+/** No job directory is left behind (removal is asynchronous, so wait for it). */
+const tmpEmpty = async (what: string): Promise<void> => {
+  await waitFor(() => readdirSync(tmp).length === 0, `the temp directory to be empty after ${what}`);
 };
 const waitFor = async (cond: () => boolean, what: string): Promise<void> => {
   const deadline = Date.now() + 10_000;
@@ -375,15 +384,17 @@ test('the child dying by itself mid-job (process.exit) rejects that job and the 
   await hooks.reset();
 });
 
-test('a send failure rejects only that job, replaces the child and releases the queue', async () => {
+test('a send failure rejects only that job, replaces the child, removes its files and releases the queue', async () => {
   await useStub({ idleMs: 100 });
   const bad = tiny(2);
   bad.instances[0].times[0] = (() => 1) as unknown as number; // a function cannot be structured-cloned
   await assert.rejects(writeS111File(bad));
   assert.equal(hooks.stats().running, false);
+  await tmpEmpty('a send failure');
   assert.deepEqual(stubTimes(await writeS111File(tiny(4))), [4]);
   // idle was re-armed: the child still goes away afterwards
   await waitFor(() => !hooks.stats().childAlive, 'idle kill after a send failure');
+  await tmpEmpty('success');
   await hooks.reset();
 });
 
@@ -405,10 +416,11 @@ test('stream: chunks of at most 64 KB, the right size and bytes, and a standalon
   assert.equal(file.byteOffset, 0);
   assert.equal(file.buffer.byteLength, file.length);
   assert.equal(file.length, 300_000);
+  await tmpEmpty('a fully read stream and a file');
   await hooks.reset();
 });
 
-test('a job crosses as a small IPC header plus raw bytes on the data pipe', async () => {
+test('a job crosses as a small IPC header; the arrays go through the input file', async () => {
   await useStub();
   hooks.configure({ stub: true, trackMessageSizes: true });
   const nodes = 40_000;
@@ -430,71 +442,138 @@ test('a job crosses as a small IPC header plus raw bytes on the data pipe', asyn
   data.values[0].speeds = [0, 1, 2].map((i) => shared.subarray(i * nodes, (i + 1) * nodes));
   assert.deepEqual(stubTimes(await writeS111File(data)), [3]);
   const max = hooks.stats().maxMessageBytes;
-  // 2 station arrays (8 B) + 2 quantities x 3 steps (4 B) per node went over the raw pipe, not through IPC
-  assert.equal(hooks.stats().bytesPiped, nodes * (2 * 8 + 2 * 3 * 4));
+  // 2 station arrays (8 B) + 2 quantities x 3 steps (4 B) per node were written to the input file, not sent over IPC
+  assert.equal(hooks.stats().bytesWritten, nodes * (2 * 8 + 2 * 3 * 4));
   assert.ok(max > 0 && max < 128 * 1024, `largest message ${max} bytes`);
   await hooks.reset();
 });
 
-test('backpressure: the child sends only a small window ahead of an idle consumer', async () => {
+test('pull-based: an idle consumer reads nothing; one reused buffer serves every chunk', async () => {
   await useStub({ stallMs: 30_000 });
   const stream = await writeS111Stream(tiny(10)); // 10 MB
   assert.equal(stream.size, 10_000_000);
-  await waitFor(() => hooks.stats().buffered >= CHUNK_WINDOW, 'the window to fill');
   await sleep(200);
-  assert.equal(hooks.stats().buffered, CHUNK_WINDOW, 'no more than the window is buffered here');
+  assert.equal(hooks.stats().bytesRead, 0, 'nothing is read before the consumer asks');
   let total = 0;
-  for await (const c of stream) total += c.length;
+  let buffer: ArrayBufferLike | undefined;
+  for await (const c of stream) {
+    buffer ??= c.buffer;
+    assert.equal(c.buffer, buffer, 'the chunk buffer is reused');
+    total += c.length;
+  }
   assert.equal(total, 10_000_000);
+  assert.equal(hooks.stats().bytesRead, 10_000_000);
+  await tmpEmpty('a fully read stream');
   await hooks.reset();
 });
 
-test('a consumer that breaks off cancels the job; the next job gets a fresh child', async () => {
+test('a consumer that breaks off deletes the files and leaves the child alone', async () => {
   await useStub();
   const stream = await writeS111Stream(tiny(10));
   for await (const c of stream) {
     assert.ok(c.length > 0);
     break;
   }
+  await tmpEmpty('a break-off');
   assert.deepEqual(stubTimes(await writeS111File(tiny(2))), [2]);
-  assert.equal(hooks.stats().childrenStarted, 2);
+  assert.equal(hooks.stats().childrenStarted, 1);
   await hooks.reset();
 });
 
-test('a consumer that stops reading is cut off after the stall time and the queue moves on', async () => {
+test('a consumer that stops reading is cut off after the stall time, the files go, the queue is not held', async () => {
   await useStub({ stallMs: 100 });
   const stream = await writeS111Stream(tiny(10));
   const queued = writeS111File(tiny(3));
   await sleep(400);
   await assert.rejects(stream[Symbol.asyncIterator]().next(), /stalled/);
   assert.deepEqual(stubTimes(await queued), [3]);
+  await tmpEmpty('a stall');
   await hooks.reset();
 });
 
-test('an AbortSignal drops a queued job and cancels a running one', async () => {
+test('a result file shorter than announced fails the read instead of waiting', async () => {
   await useStub();
-  const first = await writeS111Stream(tiny(10));
+  const stream = await writeS111Stream(tiny(9));
+  const dir = readdirSync(tmp)[0];
+  truncateSync(join(tmp, dir, OUT_FILE), 100_000);
+  await assert.rejects(async () => {
+    for await (const c of stream) assert.ok(c.length > 0);
+  }, /shorter than announced/);
+  await tmpEmpty('a truncated result');
+  await hooks.reset();
+});
+
+test('an AbortSignal: dropped when queued, cancels a running job, ends an open stream, and a signal aborted at once is not lost', async () => {
+  await useStub();
+  // a job that never finishes holds the queue
+  const blocker = writeS111Stream(tiny(7));
+  blocker.catch(() => undefined);
+  await waitFor(() => hooks.stats().running, 'the blocker to run');
   const ac = new AbortController();
-  const queued = writeS111File(tiny(2));
   const abortable = writeS111Stream(tiny(2), { signal: ac.signal });
+  const queued = writeS111File(tiny(3));
   await waitFor(() => hooks.stats().queued === 2, 'two queued jobs');
   ac.abort();
   await assert.rejects(abortable, { name: 'AbortError' });
   assert.equal(hooks.stats().queued, 1);
-  first.destroy(); // cancels the running one; the queued job proceeds on a fresh child
-  assert.deepEqual(stubTimes(await queued), [2]);
+  // aborting the running job kills the child; the queued job proceeds on a fresh one
+  const running = new AbortController();
+  const runningJob = writeS111Stream(tiny(7), { signal: running.signal });
+  runningJob.catch(() => undefined);
+  hooks.crashChild(); // the blocker dies; `runningJob` is queued behind `queued`
+  await assert.rejects(blocker, /exited unexpectedly/);
+  assert.deepEqual(stubTimes(await queued), [3]);
+  await waitFor(() => hooks.stats().running, 'the second blocker to run');
+  running.abort();
+  await assert.rejects(runningJob, { name: 'AbortError' });
   // aborting a stream that is being read ends it with an AbortError
   const live = new AbortController();
   const s = await writeS111Stream(tiny(10), { signal: live.signal });
   const it = s[Symbol.asyncIterator]();
   await it.next();
   live.abort();
-  await assert.rejects(
-    async () => {
-      for (;;) if ((await it.next()).done) return;
-    },
-    { name: 'AbortError' },
-  );
+  await assert.rejects(it.next(), { name: 'AbortError' });
+  await tmpEmpty('aborts');
+  await hooks.reset();
+});
+
+test('a signal aborted in the same tick as the call (while availability is awaited) rejects and starts no child', async () => {
+  await useStub();
+  const ac = new AbortController();
+  const p = writeS111Stream(tiny(2), { signal: ac.signal });
+  ac.abort();
+  await assert.rejects(p, { name: 'AbortError' });
+  assert.equal(hooks.stats().childrenStarted, 0);
+  assert.equal(hooks.stats().queued, 0);
+  await tmpEmpty('an early abort');
+  await hooks.reset();
+});
+
+test('temp files: gone after a crash and after an error; stale directories of dead processes are removed at child start', async () => {
+  await useStub();
+  const doomed = writeS111Stream(tiny(7));
+  doomed.catch(() => undefined);
+  await waitFor(() => hooks.stats().running, 'the job to run');
+  await waitFor(() => readdirSync(tmp).length === 1, 'the running job to have its directory');
+  hooks.crashChild();
+  await assert.rejects(doomed);
+  await tmpEmpty('a crash');
+  await hooks.reset();
+  await useStub({ failLoad: true });
+  await assert.rejects(writeS111File(tiny(2)), S100UnavailableError);
+  await tmpEmpty('an error');
+  // stale: an old directory goes, a recent one stays
+  await useStub();
+  const old = join(tmp, `${DIR_PREFIX}old`);
+  const fresh = join(tmp, `${DIR_PREFIX}fresh`);
+  mkdirSync(old);
+  mkdirSync(fresh);
+  const twoHoursAgo = new Date(Date.now() - 2 * 3_600_000);
+  utimesSync(old, twoHoursAgo, twoHoursAgo);
+  await writeS111File(tiny(2));
+  await waitFor(() => !readdirSync(tmp).includes(`${DIR_PREFIX}old`), 'the stale directory to go');
+  assert.ok(readdirSync(tmp).includes(`${DIR_PREFIX}fresh`));
+  rmSync(fresh, { recursive: true });
   await hooks.reset();
 });
 
@@ -516,11 +595,11 @@ test('unavailable: every queued job fails at once, without a child per job', asy
 test('the child leaves quietly when the parent dies mid-job (no stack trace)', async () => {
   const script = `
     import { writeS111Stream, s100WriterTestHooks as h } from ${JSON.stringify(new URL('../dist/s100Writer.js', import.meta.url).href)};
-    h.configure({ probe: () => ({ ok: true }), stub: true });
-    const times = Array.from({ length: 10 }, (_, i) => i);
+    h.configure({ probe: () => ({ ok: true }), stub: true, tmpBase: ${JSON.stringify(tmp)} });
+    const times = Array.from({ length: 7 }, (_, i) => i); // the stub never finishes this one
     const a = () => times.map(() => Float32Array.of(1, 2));
-    const s = await writeS111Stream({ issued: 0, layout: 'grid', instances: [{ datasetId: 'x', dataDynamicity: 2, times, grid: { origin: [0, 0], spacing: [1, 1], columns: 2, rows: 1 } }], values: [{ speeds: a(), directions: a() }] });
-    await s[Symbol.asyncIterator]().next();
+    writeS111Stream({ issued: 0, layout: 'grid', instances: [{ datasetId: 'x', dataDynamicity: 2, times, grid: { origin: [0, 0], spacing: [1, 1], columns: 2, rows: 1 } }], values: [{ speeds: a(), directions: a() }] }).catch(() => {});
+    await new Promise((r) => setTimeout(r, 500));
     console.log(h.childPid());
     process.exit(0);
   `;
@@ -529,6 +608,7 @@ test('the child leaves quietly when the parent dies mid-job (no stack trace)', a
   const pid = Number(r.stdout.trim());
   assert.ok(pid > 0);
   await waitFor(() => !alive(pid), 'the orphan to exit');
+  for (const d of readdirSync(tmp)) rmSync(join(tmp, d), { recursive: true, force: true }); // the dead parent could not clean up
 });
 
 test('unavailable: failing probe gives S100UnavailableError and starts no child', async () => {
