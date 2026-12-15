@@ -115,3 +115,45 @@ test('loadGribDir skips a water-level-only file silently; files with no usable f
   assert.equal(only.series.length, 0);
   assert.deepEqual(only.warnings, []);
 });
+
+test('water level: surface type 160 at depth 0 is the surface; any other level is unusable and warns in both loaders', () => {
+  const surface160 = loadWaterLevelDir(gribDirOf({ 'a.grb2': [{ ...level(0, 1.25), surfaceType: 160, surfaceValue: 0 }] }))!;
+  assert.ok(Math.abs(waterLevelAt(surface160, 53, 5, T0)! - 1.25) < 2e-3);
+
+  for (const bad of [
+    { surfaceType: 160, surfaceValue: 10 },
+    { surfaceType: 103, surfaceValue: 2 },
+  ]) {
+    const dir = gribDirOf({ 'bad.grb2': [{ ...level(0, 1), ...bad }] });
+    const wl = loadWaterLevelDir(dir);
+    assert.equal(wl, null);
+    const cur = loadGribDir(dir)!;
+    assert.ok(
+      cur.warnings.some((w) => w.startsWith('bad.grb2') && w.includes('no ocean-current fields')),
+      cur.warnings.join('\n'),
+    );
+  }
+  // The water-level loader says why it found nothing (data object is null, so check via a second good file).
+  const mixed = loadWaterLevelDir(
+    gribDirOf({ 'bad.grb2': [{ ...level(0, 1), surfaceType: 160, surfaceValue: 10 }], 'ok.grb2': [level(0, 2)] }),
+  )!;
+  assert.deepEqual(mixed.files, ['ok.grb2']);
+  assert.ok(
+    mixed.warnings.some((w) => w.startsWith('bad.grb2') && w.includes('no usable water-level fields')),
+    mixed.warnings.join('\n'),
+  );
+});
+
+test('water level: the same (time, grid, cycle) twice in one file keeps the later message', () => {
+  const data = loadWaterLevelDir(gribDirOf({ 'dup.grb2': [level(0, 1), level(0, 4)] }))!;
+  assert.equal(data.series[0].slots.length, 1);
+  assert.ok(Math.abs(waterLevelAt(data, 53, 5, T0)! - 4) < 2e-3);
+});
+
+test('water-level sampling: where one bracketing slot is missing the other answers (a ?? b), no blend', () => {
+  const holey = new Array<number>(25).fill(1);
+  for (let j = 0; j < 5; j++) holey[j * 5] = NaN; // column 0 missing at T0
+  const data = loadWaterLevelDir(gribDirOf({ 'wl.grb2': [level(0, holey), level(1, 3)] }))!;
+  assert.ok(Math.abs(waterLevelAt(data, 53.0, 4.9, T0 + HOUR / 4)! - 3) < 2e-3, 'only the later slot has a value');
+  assert.ok(Math.abs(waterLevelAt(data, 53.0, 5.2, T0 + HOUR / 2)! - 2) < 2e-3, 'both: linear in time');
+});

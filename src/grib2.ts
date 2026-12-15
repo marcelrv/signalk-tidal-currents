@@ -59,6 +59,15 @@ export function isWaterLevelField(f: Grib2Field): boolean {
   return f.discipline === 10 && f.paramCategory === 3 && f.paramNumber === 1;
 }
 
+/**
+ * A water-level field the S-104 loader can use: the surface itself (surface
+ * type unspecified, 1, or 160 at depth 0). Other levels are not a water level.
+ */
+export function isUsableWaterLevelField(f: Grib2Field): boolean {
+  if (!isWaterLevelField(f)) return false;
+  return f.surfaceType === null || f.surfaceType === 1 || (f.surfaceType === 160 && (f.surfaceValue ?? 0) === 0);
+}
+
 export interface Grib2ParseResult {
   fields: Grib2Field[];
   /** Human-readable reasons for any skipped messages/fields. */

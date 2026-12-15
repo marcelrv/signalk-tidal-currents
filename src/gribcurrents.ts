@@ -21,7 +21,7 @@
 import * as fs from 'fs';
 import * as path from 'path';
 
-import { Grib2Field, Grib2Grid, GridCell, isWaterLevelField, locateGridCell, parseGrib2, sampleGrid } from './grib2.js';
+import { Grib2Field, Grib2Grid, GridCell, isUsableWaterLevelField, locateGridCell, parseGrib2, sampleGrid } from './grib2.js';
 import { CurrentSample, KNOTS_TO_MS } from './predict.js';
 import { listDataFilesRecursive } from './utcef.js';
 
@@ -44,8 +44,7 @@ export const GRIB_TIME_SLACK_MS = 30 * 60_000;
 export const GRIB_SINGLE_SLOT_SLACK_MS = 2 * 3_600_000;
 
 /** The clamp slack that applies to a series' slot list. */
-export const gribTimeSlackMs = (slots: readonly TimeSlot[]): number =>
-  slots.length === 1 ? GRIB_SINGLE_SLOT_SLACK_MS : GRIB_TIME_SLACK_MS;
+export const gribTimeSlackMs = (slots: readonly unknown[]): number => (slots.length === 1 ? GRIB_SINGLE_SLOT_SLACK_MS : GRIB_TIME_SLACK_MS);
 
 /** One forecast time with matched u and v grids. */
 export interface TimeSlot {
@@ -319,8 +318,8 @@ export function loadGribDir(dir: string, cache?: GribFileCache): GribCurrentsDat
         for (const s of skipped) fileWarnings.push(`${name}: ${s}`);
         fileSlots = buildSlots(fields, name, fileWarnings);
         fileSlots.sort((a, b) => a.time - b.time);
-        // A file of ONLY water-level fields (S-104 input, read by gribwaterlevel.ts) is not an error here.
-        if (fileSlots.length === 0 && fields.length > 0 && !fields.every(isWaterLevelField)) {
+        // A file whose fields include a usable water level (S-104 input, read by gribwaterlevel.ts) is not an error here.
+        if (fileSlots.length === 0 && fields.length > 0 && !fields.some(isUsableWaterLevelField)) {
           fileWarnings.push(`${name}: no ocean-current fields (discipline 10, category 1) found`);
         }
       } catch (e) {
@@ -378,7 +377,7 @@ function sampleSlot(slot: TimeSlot, lat: number, lon: number): { u: number; v: n
 }
 
 /** Index of the slot at/just before `timeMs` in a sorted list, or -1 when out of range (beyond the clamp slack). */
-export function bracketIndex(slots: TimeSlot[], timeMs: number): number {
+export function bracketIndex(slots: readonly { time: number }[], timeMs: number): number {
   if (slots.length === 0) return -1;
   const slack = gribTimeSlackMs(slots);
   if (timeMs < slots[0].time - slack) return -1;

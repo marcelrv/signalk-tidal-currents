@@ -20,8 +20,8 @@
 import * as fs from 'fs';
 import * as path from 'path';
 
-import { Grib2Field, Grib2Grid, isWaterLevelField, parseGrib2, sampleGrid } from './grib2.js';
-import { GRIB_EXT_RE, GRIB_SINGLE_SLOT_SLACK_MS, GRIB_TIME_SLACK_MS, sameGrid } from './gribcurrents.js';
+import { Grib2Field, Grib2Grid, isUsableWaterLevelField, isWaterLevelField, parseGrib2, sampleGrid } from './grib2.js';
+import { GRIB_EXT_RE, bracketIndex, sameGrid } from './gribcurrents.js';
 import { listDataFilesRecursive } from './utcef.js';
 
 /** One valid time of water level on one grid. */
@@ -54,12 +54,11 @@ export interface WaterLevelData {
   warnings: string[];
 }
 
-/** Water-level slots of one decoded file (fields of other kinds are ignored; surface or unspecified level only). */
+/** Water-level slots of one decoded file (fields of other kinds are ignored; the surface only, see isUsableWaterLevelField). */
 function buildLevelSlots(fields: Grib2Field[], file: string): LevelSlot[] {
   const byKey: LevelSlot[] = [];
   for (const f of fields) {
-    if (!isWaterLevelField(f)) continue;
-    if (f.surfaceType !== null && f.surfaceType !== 1) continue;
+    if (!isUsableWaterLevelField(f)) continue;
     // Within one file, the same (time, grid, cycle) twice: the later message wins.
     const i = byKey.findIndex((s) => s.time === f.validTime && s.refTime === f.refTime && sameGrid(s.grid, f.grid));
     const slot: LevelSlot = { time: f.validTime, grid: f.grid, values: f.values, file, refTime: f.refTime };
@@ -95,8 +94,9 @@ export function buildLevelSeries(all: LevelSlot[]): LevelSeries[] {
 
 /**
  * Parse every GRIB2 file in a directory (recursively) for water-level fields.
- * Files without any are skipped silently (they are current files);
- * undecodable files add a warning. Null when the directory is absent or holds
+ * Files without any water-level field are skipped silently (they are current
+ * files); a file with water-level fields but none usable, and an undecodable
+ * file, add a warning. Null when the directory is absent or holds
  * no GRIB file or no water-level field.
  */
 export function loadWaterLevelDir(dir: string): WaterLevelData | null {
@@ -108,9 +108,13 @@ export function loadWaterLevelDir(dir: string): WaterLevelData | null {
   for (const name of entries) {
     try {
       const { fields, skipped } = parseGrib2(fs.readFileSync(path.join(dir, name)));
-      const fileSlots = buildLevelSlots(fields, name);
-      if (fileSlots.length === 0) continue;
+      if (!fields.some(isWaterLevelField)) continue; // a current file (or an undecodable-but-silent one): not ours
       for (const s of skipped) warnings.push(`${name}: ${s}`);
+      const fileSlots = buildLevelSlots(fields, name);
+      if (fileSlots.length === 0) {
+        warnings.push(`${name}: no usable water-level fields (surface level, discipline 10, category 3, parameter 1) found`);
+        continue;
+      }
       slots.push(...fileSlots);
       files.push(name);
     } catch (e) {
@@ -121,24 +125,9 @@ export function loadWaterLevelDir(dir: string): WaterLevelData | null {
   return { dir, files, series: buildLevelSeries(slots), warnings };
 }
 
-/** Index of the slot at/just before `timeMs`, or -1 when out of range (beyond the clamp slack; a single-slot series gets the longer slack). */
-function levelBracketIndex(slots: LevelSlot[], timeMs: number): number {
-  if (slots.length === 0) return -1;
-  const slack = slots.length === 1 ? GRIB_SINGLE_SLOT_SLACK_MS : GRIB_TIME_SLACK_MS;
-  if (timeMs < slots[0].time - slack || timeMs > slots[slots.length - 1].time + slack) return -1;
-  let lo = 0;
-  let hi = slots.length - 1;
-  while (lo < hi) {
-    const mid = (lo + hi + 1) >> 1;
-    if (slots[mid].time <= timeMs) lo = mid;
-    else hi = mid - 1;
-  }
-  return lo;
-}
-
 /** Is `timeMs` inside the series' slots (plus the clamp slack)? */
 export function levelSeriesInRange(series: LevelSeries, timeMs: number): boolean {
-  return levelBracketIndex(series.slots, timeMs) >= 0;
+  return bracketIndex(series.slots, timeMs) >= 0;
 }
 
 /**
@@ -149,7 +138,7 @@ export function levelSeriesInRange(series: LevelSeries, timeMs: number): boolean
  * that value is used (as the current sampler does).
  */
 export function waterLevelSeriesSample(series: LevelSeries, lat: number, lon: number, timeMs: number): number | null {
-  const lo = levelBracketIndex(series.slots, timeMs);
+  const lo = bracketIndex(series.slots, timeMs);
   if (lo < 0) return null;
   const s0 = series.slots[lo];
   const s1 = series.slots[Math.min(lo + 1, series.slots.length - 1)];
