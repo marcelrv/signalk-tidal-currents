@@ -475,9 +475,10 @@ function pluginConstructor(app: any) {
           updateStatus();
           return true;
         } catch (e) {
-          // A pair that is confirmed missing is a settled state; a load that failed with the files present (a
-          // temporary read error) keeps the old stamp, so the next data change retries.
-          if (stamp === 'none') loadedStamp = stamp;
+          // A pair that is confirmed missing is a settled state. A load that failed with the files present (a
+          // temporary read error, or a broken pair) clears the stamp, so the next data change always retries - even
+          // when the pair it then selects is the one that was loaded before the failure.
+          loadedStamp = stamp === 'none' ? stamp : '';
           state.data = null;
           state.error = e instanceof Error ? e.message : String(e);
           updateStatus();

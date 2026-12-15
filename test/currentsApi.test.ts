@@ -397,3 +397,43 @@ test('plugin: a harmonic load that failed with the files present is retried on t
     plugin.stop();
   }
 });
+
+test('plugin: A loads, a broken pair B is selected and fails, B is deleted: A reloads', async () => {
+  const dataDir = fs.mkdtempSync(path.join(ROOT, 'plugin-'));
+  fs.mkdirSync(path.join(dataDir, 'a'));
+  for (const f of ['HARMONIC', 'HARMONIC.IDX'])
+    fs.copyFileSync(path.join(FIXTURES, f), path.join(dataDir, 'a', f.replace('HARMONIC', 'zz')));
+  const emitted: Array<{ name: string; value: unknown }> = [];
+  const app = {
+    emitPropertyValue: (name: string, value: unknown) => emitted.push({ name, value }),
+    setPluginStatus: () => {},
+    setPluginError: () => {},
+    handleMessage: () => {},
+  };
+  const plugin = pluginConstructor(app);
+  const handlers = new Map<string, (req: any, res: any) => void>();
+  const reg = (m: string) => (p: string, h: (req: any, res: any) => void) => void handlers.set(`${m} ${p}`, h);
+  const group = { get: reg('GET'), post: reg('POST'), put: reg('PUT'), delete: reg('DELETE') };
+  plugin.registerWithRouter({ ...group, access: () => group } as any);
+  plugin.start({ dataDir, publishDelta: false, catalogUrl: 'http://127.0.0.1:9/catalog.json' });
+  const dataChange = () =>
+    new Promise<void>((resolve) => {
+      const res: any = { status: () => res, json: () => resolve() };
+      handlers.get('DELETE /datasets/:id')!({ params: { id: 'orphan:grib:none.grb2' }, query: {}, body: undefined }, res);
+    });
+  try {
+    const api = emitted[0].value as CurrentsApiV1;
+    assert.ok((await api.findStations(53.2, 5.2)).length > 0, 'premise: A loaded');
+    // B is a pair named HARMONIC, which outranks A, but it is not a valid harmonics file.
+    fs.mkdirSync(path.join(dataDir, 'b'));
+    fs.writeFileSync(path.join(dataDir, 'b', 'HARMONIC'), 'garbage');
+    fs.writeFileSync(path.join(dataDir, 'b', 'HARMONIC.IDX'), 'garbage');
+    await dataChange();
+    assert.equal((await rejection(api.findStations(53.2, 5.2))).status, 503, 'premise: broken B failed to load');
+    fs.rmSync(path.join(dataDir, 'b'), { recursive: true });
+    await dataChange();
+    assert.ok((await api.findStations(53.2, 5.2)).length > 0, 'A is selected again and reloaded');
+  } finally {
+    plugin.stop();
+  }
+});
