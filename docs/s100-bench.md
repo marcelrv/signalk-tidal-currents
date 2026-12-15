@@ -113,9 +113,10 @@ at the baseline (the 3-8% in the table above was machine load).
 
 Boot-tick snapshot (added later, one run, dev server): RSS 48.2 before, 57.07
 after load, 62.26 after start, 62.26 after boot tick; heap 4.19, 6.56, 8.45,
-8.45. The tick adds nothing measurable on an empty data dir (no installs, and
-the catalog fetch fails offline); with real installs it would be larger, which
-is why it is now printed.
+8.45. Auto-download defaults to Off, so the boot tick returns at once; the
+snapshot shows that the boot timer itself adds no cost by default. A user who
+turns auto-download on will see the sweep's cost after the tick, which this
+run does not cover.
 
 ## After subproject 4a (GRIB sampling engine), dev server
 
