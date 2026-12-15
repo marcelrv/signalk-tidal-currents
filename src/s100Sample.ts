@@ -20,7 +20,7 @@
  *   eastern-hemisphere side, as 180; with a plain box starting at -180 as -180).
  * - Times are the instance's own valid times (series slots) inside
  *   [start, end], plus the bracketing slots (the last slot at or before
- *   `start`, the first at or after `end`) when the window lies within the
+ *   `start`, the first at or after `end`) when the window overlaps the
  *   series, so a window between two slots still gets times that cover it.
  *   There is no `step` parameter and no time interpolation here (that is for
  *   the endpoint to add later); values are read straight from the slot, never interpolated
@@ -77,6 +77,8 @@ export class S100RequestError extends Error {
 
 /** What would fit: a stride (smallest power of two) and/or a shorter window ending at `end` (epoch ms, start unchanged). */
 export interface S100Suggestion {
+  /** Stations only: smallest power-of-two multiple of the requested step that fits the budget. */
+  stepMs?: number;
   /** Smallest power of two (> the requested stride) whose total fits the budget; absent when even the coarsest stride does not. */
   stride?: number;
   /** Latest end (epoch ms) of the window that fits the budget at the requested stride; absent when not even the first time step fits. */
@@ -270,17 +272,23 @@ function suggest(layers: readonly CtxLayer[], box: BboxWrap, stride: number, sta
       break;
     }
   }
-  // Longest window at the requested stride: accumulate (time, nodes) over all instances in time order.
-  const ev: Array<[number, number]> = [];
-  for (const pl of plans) for (const i of pl.slotIdx) ev.push([pl.series.slots[i].time, nodesOf(pl)]);
-  ev.sort((a, b) => a[0] - b[0]);
-  let acc = 0;
-  for (let i = 0; i < ev.length; i++) {
-    acc += ev[i][1];
-    if (acc > budget) break;
-    // All events at one time belong together.
-    if (i === ev.length - 1 || ev[i + 1][0] !== ev[i][0]) suggestion.end = ev[i][0];
+  // Latest end that fits at the requested stride: candidates are the slot times after `start`; the value count
+  // (bracketing slots included, via plansFor) never decreases with the end, so binary search.
+  const cand = [...new Set(plans.flatMap((pl) => pl.series.slots.map((sl) => sl.time)))]
+    .filter((t) => t > start && t <= end)
+    .sort((a, b) => a - b);
+  let lo = 0;
+  let hi = cand.length - 1;
+  let best = -1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    const v = valuesOf(plansFor(layers, box, stride, start, cand[mid]));
+    if (v > 0 && v <= budget) {
+      best = mid;
+      lo = mid + 1;
+    } else hi = mid - 1;
   }
+  if (best >= 0) suggestion.end = cand[best];
   return suggestion;
 }
 
@@ -290,7 +298,7 @@ const OWN_NO = 0;
 const OWN_YES = 1;
 const OWN_TD = 2;
 
-function abortError(): Error {
+export function abortError(): Error {
   const e = new Error('The operation was aborted');
   e.name = 'AbortError';
   return e;

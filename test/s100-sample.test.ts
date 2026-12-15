@@ -601,3 +601,40 @@ test('UTCEF ranked above GRIB (preferGrib false): the nodes it claims are FILL',
   assert.equal(resolveVector(state, 52.9, 4.9, T0)?.source, 'utcef');
   assertMatchesVector(state, out);
 });
+
+test('budget: the end suggestion counts the bracketing slots, and applying it succeeds', async () => {
+  // (a) slots 0/3/6 h, window 1..6 h: any end after start needs two slots (18 values) -> no suggestion at budget 10.
+  const sparse = stateOf({ 'a.grb2': series(52.9, 4.9, 0.1, 3, [0, 3, 6], ramp(3, 0.4, 0.1), ramp(3, 0.1, 0.1)) }, [
+    { id: 'A', files: ['a.grb2'] },
+  ]);
+  const bx = box('4.9,52.9,5.1,53.1');
+  const reqA = { box: bx, start: T0 + HOUR, end: T0 + 6 * HOUR };
+  await assert.rejects(
+    sampleS111Grid(sparse, reqA, { budget: 10 }),
+    (e: S100BudgetError) => e.values === 27 && e.suggestion.end === undefined,
+  );
+  await assert.rejects(sampleS111Grid(sparse, reqA, { budget: 20 }), (e: S100BudgetError) => e.suggestion.end === T0 + 3 * HOUR);
+  const okA = await sampleS111Grid(sparse, { ...reqA, end: T0 + 3 * HOUR }, { budget: 20 });
+  assert.deepEqual(okA.instances[0].times, [T0, T0 + 3 * HOUR]);
+  // (b) a fine hourly 3x3 plus a coarse 5x5 at 0/3/6 h: ending at 2 h needs 27 + 50 values.
+  const both = stateOf(
+    {
+      'f.grb2': series(52.9, 4.9, 0.1, 3, hoursTo(7), ramp(3, 0.4, 0.1), ramp(3, 0.1, 0.1)),
+      'c.grb2': series(52.5, 4.5, 0.2, 5, [0, 3, 6], ramp(5, 0.9, 0.1), ramp(5, 0.3, 0.1)),
+    },
+    [
+      { id: 'F', files: ['f.grb2'] },
+      { id: 'C', files: ['c.grb2'] },
+    ],
+  );
+  const reqB = { box: box('4.4,52.4,5.4,53.4'), start: T0, end: T0 + 6 * HOUR };
+  await assert.rejects(
+    sampleS111Grid(both, reqB, { budget: 60 }),
+    (e: S100BudgetError) => e.values === 138 && e.suggestion.end === undefined,
+  );
+  let err: S100BudgetError | undefined;
+  await sampleS111Grid(both, reqB, { budget: 80 }).catch((e) => (err = e));
+  assert.equal(err?.suggestion.end, T0 + 2 * HOUR);
+  const okB = await sampleS111Grid(both, { ...reqB, end: err!.suggestion.end! }, { budget: 80 });
+  assert.ok(okB.instances.length > 0);
+});
