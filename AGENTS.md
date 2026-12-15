@@ -145,6 +145,23 @@ harmonic currents — see `specs/utcef-specification.md` in `router-data`).
   Budget = stations × steps (`S100BudgetError` suggests a power-of-two `stepMs`
   multiple and/or an earlier `end`). UTCEF `metadata.grid` datasets (router-data#29)
   are not handled yet.
+- `src/s100Writer.ts` + `src/s100WriterWorker.ts` — S-111/S-104 file writer.
+  `writeS111File(S111Data)` / `writeS104File(S104Data)` → `Promise<Uint8Array>`;
+  `s100WriterAvailable()` → `{ok}|{ok:false,reason}`. `@dirkwa/s-100` is an
+  **optionalDependency** (Node >= 22.18; the plugin keeps `>=18`), imported
+  ONLY inside the worker by a variable specifier (`import(spec)`, no static
+  import, no types needed at build; the plugin is ESM so no `new Function`
+  trick). The main side imports nothing heavy; nothing imports it until the
+  routes do (test: dist/index.js loads neither). One lazily created Worker
+  (`new URL('./s100WriterWorker.js', import.meta.url)` — a URL, Windows-safe),
+  serial job queue, terminated after 60 s idle; a crash rejects the running
+  job and queued jobs run on a fresh worker. Value buffers (and station
+  coordinates) are **transferred**: the caller's arrays are detached after
+  dispatch — never reuse them. Unavailable (old Node, package missing or
+  unloadable) → `S100UnavailableError` (→ HTTP 501), verdict cached. Depth is
+  written as `heightOrDepth` 0 m below datum 3 (MSL), not `layerAverage`: the
+  sources are surface-level values, not a layer mean. Tests use
+  `s100WriterTestHooks` (probe, idle time, injected load failure, kill).
 - `src/gribwaterlevel.ts` — scalar water level GRIB2 (discipline 10, category
   3, parameter 1; surface only: type unspecified, 1, or 160 at depth 0 —
   `isUsableWaterLevelField` in `grib2.ts`, shared with `loadGribDir`). Same
