@@ -110,6 +110,27 @@ harmonic currents — see `specs/utcef-specification.md` in `router-data`).
   `createResolveCtxForBox` is ONE `createResolveCtx` call, passing a crossing
   box as `east + 360` (the resolver's 10° extent buckets wrap mod 360) — don't
   merge per-part contexts by object identity.
+- `src/s100Types.ts` — the plugin-side S-111/S-104 answer shape shared by the
+  sampler and the writer worker (`S111Data`: instances with `grid` or
+  `stations`, own `times`, one `Float32Array` per time; NaN = FILL). Plain data
+  only: no import from `@dirkwa/s-100` (an optional dependency), so nothing
+  that runs for a non-S-100 user pulls it in.
+- `src/s100Sample.ts` — `sampleS111Grid(state, {box, start, end, source?,
+  stride?}, {budget?, yieldMs?, signal?, now?, counters?})` → `S111Data`, GRIB
+  only (UTCEF/stations = 4b). Not imported by `index.ts`/`api.ts`, no module
+  cache. One instance per (layer, grid geometry) reaching the box, on the
+  source's OWN nodes (no resampling; `stride` = every n-th node from grid index
+  0; a 0–360 grid crossing ±180 or a crossing box → one instance per side).
+  Times = the instance's slots inside the window, values straight from the slot
+  (u/v m/s → knots, direction TOWARD), never interpolated. Ownership per (node,
+  time) = `claimAt` (its optional `TimeDependence` out-flag) answers with this
+  layer/series, else NaN; claims run once per range key (which GRIB series are
+  in range) for all sea nodes, only flagged coastline nodes are re-claimed per
+  step. Land (`gribSeriesDefinedAt` false / NaN in the slot) is never filled
+  from a station. `source=<id>` ignores higher-priority sources. Budget
+  (nodes × steps) fails with `S100BudgetError` before sampling, with a stride /
+  window suggestion; yields via `setImmediate` between steps, aborts with
+  `AbortError`.
 - `src/gribwaterlevel.ts` — scalar water level GRIB2 (discipline 10, category
   3, parameter 1; surface only: type unspecified, 1, or 160 at depth 0 —
   `isUsableWaterLevelField` in `grib2.ts`, shared with `loadGribDir`). Same

@@ -532,10 +532,15 @@ export function datasetIdOfClaim(ctx: ResolveCtx, claim: Claim, lat: number, lon
   return undefined;
 }
 
-/** Which source answers at (lat, lon, t), without sampling it. */
-export function claimAt(ctx: ResolveCtx, lat: number, lon: number, timeMs: number): Claim | null {
+/**
+ * Which source answers at (lat, lon, t), without sampling it. `td` (optional
+ * out-flag, for the S-100 sampler) is raised when a GRIB probe before the
+ * winner went through the partially-defined-cell branch, i.e. the answer can
+ * differ at another time while the same series stay in range.
+ */
+export function claimAt(ctx: ResolveCtx, lat: number, lon: number, timeMs: number, td?: TimeDependence): Claim | null {
   ctx.counters.claims++;
-  return claimLoop(ctx, ctx.layers, lat, lon, timeMs);
+  return claimLoop(ctx, ctx.layers, lat, lon, timeMs, td);
 }
 
 /**

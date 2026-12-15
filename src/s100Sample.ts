@@ -1,0 +1,430 @@
+// SPDX-FileCopyrightText: 2026 Marcel Verpaalen
+// SPDX-License-Identifier: Apache-2.0
+
+/**
+ * S-111 sampling engine, GRIB part (subproject 4a of docs/s100-design.md):
+ * turns the resolver's GRIB sources into {@link S111Data} (grid instances of
+ * typed arrays; no HDF5, no writer import).
+ *
+ * Nothing here is imported by `index.ts` / `api.ts`, keeps no module-level
+ * cache and leaves `resolveAt` / `claimAt` untouched (`claimAt` only gained an
+ * optional out-flag). Working data lives for one call.
+ *
+ * Model:
+ * - One instance per (GRIB layer, grid geometry) that reaches the box, in
+ *   priority order, on the source grid's OWN nodes cut to the box (no
+ *   resampling). `stride` keeps every stride-th node counted from the grid's
+ *   index 0 (lattices nest, like `/grid`). A grid stored 0-360 that crosses
+ *   +-180 and a crossing box give one instance per side, longitudes in
+ *   [-180, 180] (a node exactly on the antimeridian is written once, on the
+ *   eastern-hemisphere side, as 180; with a plain box starting at -180 as -180).
+ * - Times are the instance's own valid times (series slots) inside
+ *   [start, end]; values are read straight from the slot, never interpolated
+ *   (at a slot time `/vector` returns exactly that slot where both of its
+ *   bracketing slots have a value). Speed is knots (slots hold m/s), direction
+ *   degrees true TOWARD in [0, 360), 0 for a still current - as `/vector`.
+ * - Ownership per (node, time): `merged` writes a node only where `claimAt`
+ *   says this instance's layer/series answers; otherwise NaN (FILL). Claims
+ *   are made ONCE per range key (which GRIB series are in range at t) for all
+ *   nodes; per step only the nodes whose claim touched a partially defined
+ *   coastline cell (`TimeDependence`) are claimed again.
+ * - No arrows on land: a node is written only where the instance's own slot
+ *   has a value (NaN in either component -> NaN). The resolver's fall-through
+ *   to a station is never used to fill a node. Deviation from `/vector` in one
+ *   corner: where a coastline node is NaN in this slot but defined in the next,
+ *   `/vector` would answer from the next slot; here it stays FILL.
+ */
+
+import * as path from 'node:path';
+
+import type { ApiState } from './api.js';
+import { BboxWrap, createResolveCtxForBox } from './bbox.js';
+import { GridSeries, TimeDependence, bracketIndex, gribSeriesDefinedAt } from './gribcurrents.js';
+import { KNOTS_TO_MS } from './predict.js';
+import { CtxLayer, claimAt, datasetIdOfClaim, stationReachKm } from './resolve.js';
+import { S100Dynamicity, S100Instance, S111Data, S111InstanceValues } from './s100Types.js';
+
+/** Default value budget: nodes x steps summed over all instances (about 40 MB of raw float32 pairs). */
+export const S100_DEFAULT_BUDGET = 5_000_000;
+/** Default time (ms) a chunk of sampling may run before the event loop gets a turn. */
+export const S100_DEFAULT_YIELD_MS = 20;
+
+const RAD2DEG = 180 / Math.PI;
+const EPS = 1e-9;
+/** Nodes between clock checks inside a step. */
+const CHUNK_NODES = 2048;
+
+/** Bad input: no GRIB data in the box or window, unknown or non-GRIB source id, invalid stride/window. */
+export class S100RequestError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'S100RequestError';
+  }
+}
+
+/** What would fit: a stride (smallest power of two) and/or a shorter window ending at `end` (epoch ms, start unchanged). */
+export interface S100Suggestion {
+  /** Smallest power of two (> the requested stride) whose total fits the budget; absent when even the coarsest stride does not. */
+  stride?: number;
+  /** Latest end (epoch ms) of the window that fits the budget at the requested stride; absent when not even the first time step fits. */
+  end?: number;
+}
+
+/** The request would sample more values (nodes x steps) than the budget; thrown BEFORE any sampling. */
+export class S100BudgetError extends Error {
+  constructor(
+    readonly values: number,
+    readonly budget: number,
+    readonly suggestion: S100Suggestion,
+  ) {
+    super(
+      `request needs ${values} values, budget is ${budget}` +
+        (suggestion.stride ? `; try stride=${suggestion.stride}` : '') +
+        (suggestion.end !== undefined ? `; or end=${new Date(suggestion.end).toISOString()}` : ''),
+    );
+    this.name = 'S100BudgetError';
+  }
+}
+
+export interface S100SampleRequest {
+  box: BboxWrap;
+  /** Window, epoch ms, inclusive. */
+  start: number;
+  end: number;
+  /**
+   * `'merged'` (default): priority ownership as the resolver decides it. A
+   * dataset id: only that GRIB dataset, and it answers wherever its own slot
+   * has a value - higher-priority sources are NOT consulted (the caller asked
+   * for that dataset's own field), so values can differ from `/vector` there.
+   */
+  source?: 'merged' | string;
+  /** Keep every stride-th node of the source grid from its index 0 (positive integer, default 1). */
+  stride?: number;
+}
+
+export interface S100SampleCounters {
+  /** `claimAt` calls made. */
+  claims: number;
+  /** Layer probes made by those claims. */
+  layerProbes: number;
+  /** Values written (non-FILL nodes). */
+  samples: number;
+  /** Nodes summed over instances (before dropping empty ones). */
+  nodes: number;
+  /** nodes x steps summed over instances. */
+  values: number;
+  /** Distinct (instance, range key) claim passes. */
+  claimPasses: number;
+}
+
+export interface S100SampleOptions {
+  /** Max nodes x steps (default {@link S100_DEFAULT_BUDGET}). */
+  budget?: number;
+  /** Max ms of work between event-loop turns inside a step (default {@link S100_DEFAULT_YIELD_MS}); between steps it always yields. */
+  yieldMs?: number;
+  /** Abort -> the promise rejects with an `AbortError`. */
+  signal?: AbortSignal;
+  /** Clock in ms (default `performance.now`), for tests. */
+  now?: () => number;
+  /** Out-parameter: filled with the work counters (for tests and diagnostics). */
+  counters?: S100SampleCounters;
+}
+
+// ── Planning ──
+
+interface Plan {
+  layer: CtxLayer;
+  series: GridSeries;
+  /** Stored column index per output column, west to east. */
+  ks: Int32Array;
+  /** Longitude of each output column, [-180, 180]. */
+  lons: Float64Array;
+  /** Stored row index of the first output row, and the step between rows. */
+  j0: number;
+  jStep: number;
+  rows: number;
+  /** Indexes into `series.slots` inside the window. */
+  slotIdx: number[];
+}
+
+const nodesOf = (p: Plan): number => p.ks.length * p.rows;
+
+/** Output columns of one grid for a box: [stored index, longitude] sorted by longitude, split into regularly spaced runs. */
+function columnRuns(g: GridSeries['grid'], box: BboxWrap, stride: number): Array<{ k: number; lon: number }[]> {
+  const found: { k: number; lon: number }[] = [];
+  for (let k = 0; k < g.ni; k += stride) {
+    const l360 = (((g.lon0 + k * g.di) % 360) + 360) % 360;
+    const rep = l360 > 180 ? l360 - 360 : l360;
+    for (const part of box.parts) {
+      let lon = rep;
+      // A node on the antimeridian is 180 unless the plain box starts at -180 and stops short of 180.
+      if (lon === 180 && !box.crosses && part.west === -180 && part.east < 180) lon = -180;
+      if (lon >= part.west - EPS && lon <= part.east + EPS) {
+        found.push({ k, lon });
+        break;
+      }
+    }
+  }
+  found.sort((a, b) => a.lon - b.lon);
+  const runs: Array<{ k: number; lon: number }[]> = [];
+  const gap = g.di * stride;
+  for (const c of found) {
+    const run = runs[runs.length - 1];
+    if (run && Math.abs(c.lon - run[run.length - 1].lon - gap) < 1e-6) run.push(c);
+    else runs.push([c]);
+  }
+  // Runs in box order, west to east from the box's west edge (a crossing box: the eastern-hemisphere side first).
+  const rel = (run: Array<{ lon: number }>): number => (((run[0].lon - box.west) % 360) + 360) % 360;
+  return runs.sort((a, b) => rel(a) - rel(b));
+}
+
+function plansFor(layers: readonly CtxLayer[], box: BboxWrap, stride: number, start: number, end: number): Plan[] {
+  const plans: Plan[] = [];
+  const seen = new Set<GridSeries>();
+  for (const layer of layers) {
+    if (layer.type !== 'grib2') continue;
+    for (const series of layer.series!) {
+      // The same series object in a later layer can only claim what the earlier layer's copy did not claim: shadowed.
+      if (seen.has(series)) continue;
+      seen.add(series);
+      const slotIdx: number[] = [];
+      series.slots.forEach((s, i) => {
+        if (s.time >= start && s.time <= end) slotIdx.push(i);
+      });
+      if (slotIdx.length === 0) continue;
+      const g = series.grid;
+      const rowIdx: number[] = [];
+      for (let j = 0; j < g.nj; j += stride) {
+        const lat = g.lat0 + j * g.dj;
+        if (lat >= box.south - EPS && lat <= box.north + EPS) rowIdx.push(j);
+      }
+      if (rowIdx.length === 0) continue;
+      for (const run of columnRuns(g, box, stride)) {
+        plans.push({
+          layer,
+          series,
+          ks: Int32Array.from(run, (c) => c.k),
+          lons: Float64Array.from(run, (c) => c.lon),
+          j0: rowIdx[0],
+          jStep: stride,
+          rows: rowIdx.length,
+          slotIdx,
+        });
+      }
+    }
+  }
+  return plans;
+}
+
+const valuesOf = (plans: readonly Plan[]): number => plans.reduce((a, p) => a + nodesOf(p) * p.slotIdx.length, 0);
+
+function suggest(layers: readonly CtxLayer[], box: BboxWrap, stride: number, start: number, end: number, budget: number, plans: Plan[]) {
+  const suggestion: S100Suggestion = {};
+  for (let p = 1; p <= 1 << 20; p *= 2) {
+    if (p <= stride) continue;
+    if (valuesOf(plansFor(layers, box, p, start, end)) <= budget) {
+      suggestion.stride = p;
+      break;
+    }
+  }
+  // Longest window at the requested stride: accumulate (time, nodes) over all instances in time order.
+  const ev: Array<[number, number]> = [];
+  for (const pl of plans) for (const i of pl.slotIdx) ev.push([pl.series.slots[i].time, nodesOf(pl)]);
+  ev.sort((a, b) => a[0] - b[0]);
+  let acc = 0;
+  for (let i = 0; i < ev.length; i++) {
+    acc += ev[i][1];
+    if (acc > budget) break;
+    // All events at one time belong together.
+    if (i === ev.length - 1 || ev[i + 1][0] !== ev[i][0]) suggestion.end = ev[i][0];
+  }
+  return suggestion;
+}
+
+// ── Sampling ──
+
+const OWN_NO = 0;
+const OWN_YES = 1;
+const OWN_TD = 2;
+
+function abortError(): Error {
+  const e = new Error('The operation was aborted');
+  e.name = 'AbortError';
+  return e;
+}
+
+/**
+ * Sample the GRIB sources of a box into S-111 grid instances (see the file
+ * header for the rules). Rejects with {@link S100RequestError} for bad input,
+ * {@link S100BudgetError} when nodes x steps exceeds the budget (before any
+ * sampling) and `AbortError` when `opts.signal` aborts.
+ */
+export async function sampleS111Grid(state: ApiState, req: S100SampleRequest, opts: S100SampleOptions = {}): Promise<S111Data> {
+  const budget = opts.budget ?? S100_DEFAULT_BUDGET;
+  const yieldMs = opts.yieldMs ?? S100_DEFAULT_YIELD_MS;
+  const now = opts.now ?? (() => performance.now());
+  const stride = req.stride ?? 1;
+  const source = req.source ?? 'merged';
+  const { box, start, end } = req;
+  if (!Number.isInteger(stride) || stride < 1) throw new S100RequestError('stride must be a positive integer');
+  if (!Number.isFinite(start) || !Number.isFinite(end) || start > end)
+    throw new S100RequestError('start and end must be times with start <= end');
+  if (!Number.isFinite(budget) || budget < 1) throw new S100RequestError('budget must be positive');
+  if (opts.signal?.aborted) throw abortError();
+
+  const ctx = createResolveCtxForBox(state, stationReachKm(state), box);
+  let layers: CtxLayer[] = ctx.layers;
+  const explicit = source !== 'merged';
+  if (explicit) {
+    const named = ctx.snapshot.find((l) => l.datasetId === source);
+    if (!named) throw new S100RequestError(`unknown source '${source}'`);
+    if (named.type !== 'grib2') throw new S100RequestError(`source '${source}' is not a GRIB dataset (only GRIB is sampled here)`);
+    layers = ctx.layers.filter((l) => l.type === 'grib2' && l.datasetId === source);
+    if (layers.length === 0) throw new S100RequestError(`source '${source}' has no data in the requested box`);
+  } else if (!ctx.layers.some((l) => l.type === 'grib2')) {
+    throw new S100RequestError('no GRIB data in the requested box');
+  }
+
+  const plans = plansFor(layers, box, stride, start, end);
+  if (plans.length === 0) throw new S100RequestError('no GRIB nodes and times inside the requested box and window');
+  const total = valuesOf(plans);
+  if (total > budget) throw new S100BudgetError(total, budget, suggest(layers, box, stride, start, end, budget, plans));
+
+  const counters: S100SampleCounters = opts.counters ?? { claims: 0, layerProbes: 0, samples: 0, nodes: 0, values: 0, claimPasses: 0 };
+  Object.assign(counters, { claims: 0, layerProbes: 0, samples: 0, nodes: 0, values: 0, claimPasses: 0 });
+  counters.nodes = plans.reduce((a, p) => a + nodesOf(p), 0);
+  counters.values = total;
+
+  // Every distinct GRIB series that takes part in the claims (the range key is over these).
+  const allSeries: GridSeries[] = [];
+  for (const l of ctx.layers) if (l.type === 'grib2') for (const s of l.series!) if (!allSeries.includes(s)) allSeries.push(s);
+  const rangeKeyAt = (t: number): string => {
+    let k = '';
+    for (const s of allSeries) k += bracketIndex(s.slots, t) >= 0 ? '1' : '0';
+    return k;
+  };
+
+  let lastYield = now();
+  const turn = async (force: boolean): Promise<void> => {
+    if (opts.signal?.aborted) throw abortError();
+    if (!force && now() - lastYield < yieldMs) return;
+    await new Promise<void>((r) => setImmediate(r));
+    lastYield = now();
+    if (opts.signal?.aborted) throw abortError();
+  };
+
+  const instances: S100Instance[] = [];
+  const values: S111InstanceValues[] = [];
+
+  for (const plan of plans) {
+    const { series, layer } = plan;
+    const g = series.grid;
+    const cols = plan.ks.length;
+    const nodes = cols * plan.rows;
+    const lat = (r: number): number => g.lat0 + (plan.j0 + r * plan.jStep) * g.dj;
+
+    // Sea nodes of this source (defined in some slot): the rest is land and never written or claimed.
+    const sea = new Uint8Array(nodes);
+    for (let r = 0; r < plan.rows; r++) {
+      const la = lat(r);
+      for (let c = 0; c < cols; c++) if (gribSeriesDefinedAt(series, la, plan.lons[c])) sea[r * cols + c] = 1;
+      if ((r & 15) === 15) await turn(false);
+    }
+
+    let datasetId = layer.datasetId;
+    const ownByKey = new Map<string, Uint8Array>();
+    const td: TimeDependence = { timeDependent: false };
+    const matches = (claim: ReturnType<typeof claimAt>, la: number, lo: number, t: number): boolean => {
+      if (!claim || claim.layer !== layer || claim.source !== 'grib' || claim.series !== series) return false;
+      datasetId ??= datasetIdOfClaim(ctx, claim, la, lo, t);
+      return true;
+    };
+    const ownFor = (t: number): Uint8Array => {
+      const key = rangeKeyAt(t);
+      let own = ownByKey.get(key);
+      if (!own) {
+        counters.claimPasses++;
+        own = new Uint8Array(nodes);
+        for (let r = 0; r < plan.rows; r++) {
+          const la = lat(r);
+          for (let c = 0; c < cols; c++) {
+            const n = r * cols + c;
+            if (!sea[n]) continue;
+            if (explicit) {
+              own[n] = OWN_YES;
+              continue;
+            }
+            td.timeDependent = false;
+            const claim = claimAt(ctx, la, plan.lons[c], t, td);
+            own[n] = td.timeDependent ? OWN_TD : matches(claim, la, plan.lons[c], t) ? OWN_YES : OWN_NO;
+          }
+        }
+        ownByKey.set(key, own);
+      }
+      return own;
+    };
+
+    const times: number[] = [];
+    const speeds: Float32Array[] = [];
+    const directions: Float32Array[] = [];
+    let any = false;
+    for (const si of plan.slotIdx) {
+      await turn(true);
+      const slot = series.slots[si];
+      const t = slot.time;
+      const own = ownFor(t);
+      const sp = new Float32Array(nodes).fill(NaN);
+      const di = new Float32Array(nodes).fill(NaN);
+      let chunk = 0;
+      for (let r = 0; r < plan.rows; r++) {
+        const la = lat(r);
+        const rowBase = (plan.j0 + r * plan.jStep) * g.ni;
+        for (let c = 0; c < cols; c++) {
+          const n = r * cols + c;
+          let o = own[n];
+          if (o === OWN_NO) continue;
+          if (o === OWN_TD) {
+            td.timeDependent = false;
+            o = matches(claimAt(ctx, la, plan.lons[c], t, td), la, plan.lons[c], t) ? OWN_YES : OWN_NO;
+            if (o === OWN_NO) continue;
+          }
+          const idx = rowBase + plan.ks[c];
+          const u = slot.u[idx];
+          const v = slot.v[idx];
+          if (Number.isNaN(u) || Number.isNaN(v)) continue;
+          const ms = Math.hypot(u, v);
+          sp[n] = ms / KNOTS_TO_MS;
+          di[n] = ms > 1e-6 ? (((Math.atan2(u, v) * RAD2DEG) % 360) + 360) % 360 : 0;
+          counters.samples++;
+          any = true;
+        }
+        chunk += cols;
+        if (chunk >= CHUNK_NODES) {
+          chunk = 0;
+          await turn(false);
+        }
+      }
+      times.push(t);
+      speeds.push(sp);
+      directions.push(di);
+    }
+    if (!any) continue; // shadowed by higher-priority sources (or all land) over the whole window
+    instances.push({
+      datasetId: datasetId ?? `grib:${path.basename(series.files[0] ?? 'unknown')}`,
+      dataDynamicity: S100Dynamicity.HydrodynamicForecast,
+      times,
+      grid: {
+        origin: [plan.lons[0], lat(0)],
+        spacing: [g.di * stride, g.dj * stride],
+        columns: cols,
+        rows: plan.rows,
+      },
+    });
+    values.push({ speeds, directions });
+  }
+
+  if (instances.length === 0) throw new S100RequestError('no GRIB values inside the requested box and window');
+  counters.claims = ctx.counters.claims;
+  counters.layerProbes = ctx.counters.layerProbes;
+  return { issued: Date.now(), layout: 'grid', instances, values };
+}
