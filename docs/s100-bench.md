@@ -148,7 +148,7 @@ router-data next to the repo). Sizes in MB (1 MB = 10^6 bytes). Write ms is
 main-thread wall time of the first call of that process, i.e. it **includes
 the cold child start** (about 130 ms, see below). **Caveat:**
 `utcefSampleAt` already rounds speed to 0.01 kn and direction to 0.1 degree,
-so the "precision null" column is *not* full-mantissa data; the truly
+so the "precision null" column is _not_ full-mantissa data; the truly
 unrounded rows are in the next table.
 
 | Area                        | layout   | nodes | steps | simulated (gzip+shuffle) | writer, default precision | writer, `precision: null` | first call ms | predict ms |
@@ -203,35 +203,71 @@ full-mantissa data.
   cold start, write time for the budget). Expect the 5-10x slowdown assumed
   in the design for time; WASM memory on armv7 is the risk.
 
-### Memory, and why a child process
+### Memory in the plugin process
 
-Run: `node --expose-gc scripts/s111-size-sim/measure-writer-synthetic.mjs`
-(Linux, `/proc`). The parent here is the benchmark process with the two
-synthetic answers (about 25 MB) kept resident, built before the baseline;
-"after" is after the 1.5 s idle kill and a forced GC. Two runs, RSS in MB:
+Requirement: the S-100 feature must have no significant memory impact on the
+plugin. What matters is the RSS of the PLUGIN process after a request, not of
+the child (which is killed when idle and takes its WASM heap with it).
 
-| moment                                                | parent  | child |
-| ----------------------------------------------------- | ------- | ----- |
-| before any call                                       | 78-79   | n/a   |
-| child up (after a 2-node file)                        | 79-80   | 96    |
-| peak during the four large jobs (VmHWM)               | 143-144 | 241-251 |
-| after the child is gone, idle kill + GC               | 103-104 | n/a   |
+**What was wrong first.** With one big IPC message in each direction (the job as one
+11 MB message, the file back as one 4-5 MB message) a reviewer measured the
+parent at 169-176 MB after 2-20 write cycles, against 60 MB with no writer; all of it
+freed memory kept by glibc (`malloc_trim` brought it back to 61). A big IPC
+buffer raises glibc's dynamic mmap threshold, after which large buffers come
+from the brk heap and fragment it.
 
-The parent returns to within about 25 MB of its baseline, but not to it:
-this is memory the parent itself used to serialize and receive the data (a
-single big message is tens of MB transiently) that V8/glibc keep; a
-reviewer's earlier measurement with malloc_trim brought the residue to 0-4
-MB (`MALLOC_TRIM_THRESHOLD_` / `MALLOC_ARENA_MAX` did not change it here).
-The child's 241-251 MB peak is the WASM heap and the copies of the data; it
-goes back to the OS when the child exits.
+**What is done now** (`s100Writer.ts`): no big allocation in the parent in
+either direction. The job is sent as a small header, station coordinates in
+pieces of 4096 and the values one time step per message (pieces of at most 64
+KB; a step view serializes only its own bytes); the file comes back as 64 KB
+chunks with a window of 4 unacked, and `writeS111Stream` hands them to the
+consumer without concatenating (the largest message the parent sends is
+checked in a test: below 128 KB). That alone was **not** enough: even small
+messages leave memory behind, because each message's ArrayBuffer is freed only
+when V8 collects it and V8 collects external memory late; glibc keeps the
+high-water mark of all that garbage (an isolated test: 12 MB of 64 KB chunks
+received left +30 MB; with a minor GC every 16 messages, +1-2 MB). So a
+minor GC runs every 16 messages while a job is in flight (reached with
+`v8.setFlagsFromString('--expose-gc')`; skipped where that fails).
+
+**Measured** (`node scripts/s111-size-sim/measure-writer-memory.mjs`, no
+`--expose-gc`; Linux). A fresh process per row. Answer: 65 × 65 grid, 337
+steps (3.8 MB file at the default precision); baseline RSS taken with the
+answer resident; one cycle = 3 writes then the child is killed; 3 s wait and
+GC, then RSS. "stream" consumes the chunks and discards them; "concat" is
+`writeS111File`. RSS in MB, before 70 in every row (control: no writer, 70-71 after).
+
+| mode   | cycles | peak | after (default malloc)  | peak | after (`MALLOC_MMAP_THRESHOLD_=131072`) |
+| ------ | ------ | ---- | ----------------------- | ---- | --------------------------------------- |
+| stream | 1      | 75   | 75                      | 75   | 74                                      |
+| stream | 5      | 80   | 80                      | 78   | 78                                      |
+| stream | 20     | 88   | 87                      | 90   | 88                                      |
+| concat | 1      | 86   | 75                      | 86   | 75                                      |
+| concat | 5      | 130  | 79                      | 105  | 75                                      |
+| concat | 20     | 143  | 143 (73 in another run) | 142  | 79                                      |
+
+For comparison the first fork version (one big message each way, no GC
+nudges): 169-176 MB after 2-20 cycles (reviewer), and the worker-thread
+version 126-139 MB.
+
+**What remains, honestly:** the stream form leaves +5 MB after one cycle and
+about +10 and +17 MB after 5 and 20 cycles (about 0.6 MB per child
+start/cycle; not explained: handles, V8 heap growth and allocator
+fragmentation are all candidates). A cycle here is a fresh child per 3
+writes; the plugin starts one child per idle period, so 20 cycles means 20
+separate bursts of use. The concat wrapper holds the whole file plus its
+chunks and is noisy: one 20-cycle run stayed at 143 MB, another at 73; do not use it to
+serve files. `MALLOC_MMAP_THRESHOLD_` made no consistent difference once
+the messages are small, so no malloc tuning is recommended (and none is
+required of the Signal K server's environment).
 
 Why a child process and not a worker thread: the reviewer measured that
 with a `worker_threads` Worker 40-45 MB stayed in the plugin process after
 the idle exit, even after malloc_trim (126-139 MB against 57 MB with no
 writer at all), which breaks "a user who made one map an hour ago carries
-nothing". With `fork` the parent goes back to (near) baseline, spawn plus
-load takes about 76-135 ms, and the IPC copy costs under 30 ms for 11 MB.
-The trade-off is that the input arrays are copied (not transferred), so the
+nothing". With `fork` the WASM heap goes back to the OS when the child
+exits, spawn plus load takes about 76-135 ms, and the copy cost is small. The
+trade-off is that the input arrays are copied (not transferred), so the
 caller keeps its data.
 
 Installed size (npm install, dev machine): `@dirkwa/s-100` 352 KB, `h5wasm`

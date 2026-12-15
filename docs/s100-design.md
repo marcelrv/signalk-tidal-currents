@@ -18,7 +18,7 @@ Related issues:
 Status (2026-12-15): architecture posted on #19; `@dirkwa/s-100` 1.4.0
 released with the S-111/S-104 writer. A review of this plan against the
 code and that release changed the plan below (in-process interface, one
-coding format per file, native grids, worker, antimeridian, no cost for
+coding format per file, native grids, child process, antimeridian, no cost for
 users who do not use S-100). Nothing of the S-100 output is implemented
 yet.
 
@@ -36,7 +36,7 @@ yet.
 | HTTP/SSE as the only link to the charts provider                               | replaced                              | Both plugins run in one server process. Over HTTP the caller needs the server's port, TLS setup and a token when security is on. The in-process `currentsApi` handle avoids that and the loopback copy.  |
 | Resample every source onto one bbox lattice                                    | rejected                              | Double interpolation for GRIB, shifted coastline masks, and a fine nest inside a coarse grid blows up the node count. Each gridded source keeps its own native nodes.                                    |
 | Grid and station instances in one S-111 file                                   | impossible                            | `dataCodingFormat` is a container attribute; `@dirkwa/s-100` throws `series of one file must all be on grids or all at stations`.                                                                        |
-| Yield with `setImmediate` inside the writer                                    | impossible                            | The writer's `values(time)` callback is synchronous and h5wasm deflate runs on the calling thread. Sampling yields on the main thread; encoding runs in a worker.                                        |
+| Yield with `setImmediate` inside the writer                                    | impossible                            | The writer's `values(time)` callback is synchronous and h5wasm deflate runs on the calling thread. Sampling yields on the main thread; encoding runs in a child process.                                        |
 
 ## Measurements
 
@@ -106,10 +106,16 @@ endpoints must see no change in CPU, memory or startup. Rules:
 
 1. **Nothing heavy loads at start.** `src/s100Api.ts` (routes, parameter
    checks, `/coverage`) is plain TypeScript. The writer, h5wasm and the
-   worker are loaded on the first `/s111` or `/s104` request only.
-2. **The worker is lazy and leaves.** Created on the first request,
-   terminated after 60 s idle, so its WASM heap and code are returned to
-   the OS. A user who made one map an hour ago carries nothing now.
+   writer child process are loaded on the first `/s111` or `/s104` request only.
+2. **The child is lazy and leaves, and nothing big crosses into the plugin.**
+   A child process (not a worker thread: a thread's heap stayed in the plugin
+   process, 40-45 MB) is started on the first request and killed after 60 s
+   idle, so its WASM heap and code go back to the OS. The plugin side keeps
+   every IPC message and every buffer small (job as small messages, one time
+   step each; file back in 64 KB chunks with acks, served as a stream): one
+   large IPC buffer raises glibc's mmap threshold and leaves the freed
+   memory in the plugin's heap. What is left after a request, measured:
+   see "Writer" in `s100-bench.md`.
 3. **The resolver hot path does not change.** `resolveAt` / `claimAt`
    keep their signatures and cost. The only change in `resolve.ts` is a
    `datasetId` string on each `Layer`, set when the layer list is built
@@ -215,11 +221,15 @@ Order: OpenAPI and the in-process contract first, then `/coverage`, then
      suggested `res` stride or window in the JSON body.
    - **Pipeline.** Main thread: sample per time step through the resolver,
      yielding between steps; each step becomes a `Float32Array` pair that
-     is transferred (zero copy) to the worker. Worker: holds the step
-     arrays, runs `writeS111` with `precision: { speed: 0.01, direction: 1 }`
-     and returns the file bytes (transferred).
-     The resolver's data never crosses into the worker, so it is never
-     duplicated. Peak memory per request ≈ raw values + file.
+     is COPIED to the child over IPC as small messages (a header, station
+     coordinates in pieces of 4096, then one step per message, 64 KB at most;
+     the caller's arrays stay intact). Child: assembles the step arrays, runs
+     `writeS111` with `precision: { speed: 0.01, direction: 1 }` and returns
+     the file as 64 KB chunks, the next one only after the consumer took the
+     previous (a window of 4); `writeS111Stream` hands them to the HTTP
+     response without holding the file. The resolver's data never crosses into
+     the child. Peak memory per request: raw values here, raw values + file in
+     the child.
    - **Concurrency.** One generation at a time, queue of 4, then `503` +
      `Retry-After`. Requests with the same ETag while one is in flight
      share its result.
@@ -267,7 +277,7 @@ Order: OpenAPI and the in-process contract first, then `/coverage`, then
      others.
    - Model water level relative to model mean is refused until the
      reference-level grids of router-data#28 convert it.
-   - Same pipeline, worker, budget and ETag rules as `/s111`,
+   - Same pipeline, child process, budget and ETag rules as `/s111`,
      `precision` 0.01 m.
 
 ### Tests
@@ -306,7 +316,7 @@ numbers refer to "Plugin implementation plan" above.
 | 3   | `/coverage` and the contract     | JSON `/coverage`, `getCoverage` on the in-process handle, OpenAPI for all S-100 routes, and the instance type shared by 4 and 5 (steps 1, 3).                            | Fixture tests: priority order, extents, native resolution, coding format. HTTP and in-process give identical JSON.                    | 1, 2                   |
 | 4a  | Sampling engine, GRIB            | Instances on the source's own nodes, ownership per (node, time), no land nodes, yields between steps, budget and `413`. Output: typed arrays, no HDF5 (step 4).          | Values equal `/vector` at sea nodes; no land values; 72 h GRIB in a 7-day window hands over; antimeridian split; budget.              | 1, 2                   |
 | 4b  | Sampling engine, UTCEF, stations | Each station predicted once per time step; `layout=stations`; UTCEF grids from router-data#29 (step 4).                                                                  | Station values equal `/vector`; counters show no per-value `resolveAt`; Pi timing for the budget.                                     | 4a                     |
-| 5   | Writer integration               | `@dirkwa/s-100` optional, loaded on first use; lazy worker with transferred arrays, idle exit after 60 s; `precision`; `501` without writer or on Node < 22.18 (step 4). | Synthetic instances through the worker, read back with Dirk's reader; `501` cases; worker exits when idle; RSS without requests flat. | the instance type in 3 |
+| 5   | Writer integration               | `@dirkwa/s-100` optional, loaded on first use; lazy child process (small IPC messages, streamed result), idle kill after 60 s; `precision`; `501` without writer or on Node < 22.18 (step 4). | Synthetic instances through the child, read back with Dirk's reader; `501` cases; child exits when idle; RSS without requests flat. | the instance type in 3 |
 | 6   | `/s111` endpoint                 | Joins 4 and 5: `getS111`, ETag and `304`, one generation at a time, queue of 4, shared results for the same ETag, `503` when full (step 4).                              | End to end: ETag changes after download, delete or priority change; shared runs; `503`; HTTP and in-process give the same bytes.      | 3, 4a, 5               |
 | 7   | Change events                    | `onChange` and SSE from `onDataChanged`; no work without a listener (step 6).                                                                                            | Events after download, delete, priority change; nothing computed without a listener.                                                  | 1, 3                   |
 | 8a  | Water-level GRIB loader          | Own loader for discipline 10 / category 3; `loadGribDir` skips those files without a warning (step 7).                                                                   | Synthetic GRIB tests; current tests unchanged.                                                                                        | none                   |
@@ -346,7 +356,7 @@ Order and parallel work:
   the writer be imported without the portrayal code (wasmoon,
   xslt-processor).
 - Re-measure file sizes with the real writer (deflate, no shuffle) and the
-  chosen `precision`; measure the budget and the worker start on a Pi;
+  chosen `precision`; measure the budget and the child start on a Pi;
   check h5wasm on armv7.
 - NorKyst water-level variable (`zeta` expected) not verified; met.no was
   unreachable from the dev server (router-data#27).
