@@ -292,6 +292,47 @@ Order: OpenAPI and the in-process contract first, then `/coverage`, then
 - Round trip through Dirk's reader (and GDAL/s100py in CI if cheap).
 - Benchmark gate (see "No cost for users who do not use S-100").
 
+## Work breakdown
+
+One PR per subproject. Each one is useful and testable without the S-100
+writer, and each passes the benchmark gate of subproject 0. Plan step
+numbers refer to "Plugin implementation plan" above.
+
+| #   | Subproject                       | Contents                                                                                                                                                                 | Tested by                                                                                                                             | Depends on             |
+| --- | -------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------- | ---------------------- |
+| 0   | Benchmark baseline               | `test/bench.ts` covers `/vector`, `/timeline`, `/grid`; plugin RSS after start. Numbers recorded on the dev server and a Pi.                                             | Gives the before numbers; every later PR reruns it and stays within noise.                                                            | none                   |
+| 1   | Dataset identity in the resolver | `Layer.datasetId`; fallback-layer answers mapped to a dataset by the answering file (step 2).                                                                            | Unit tests: install, orphan and fallback layers give the right id. Benchmark unchanged.                                               | 0                      |
+| 2   | Antimeridian boxes               | `parseBboxWrap`, split into two boxes, layer pruning on both halves (step 5).                                                                                            | Unit tests: boxes either side of ±180°, pruning, longitudes stay in -180..180.                                                        | none                   |
+| 3   | `/coverage` and the contract     | JSON `/coverage`, `getCoverage` on the in-process handle, OpenAPI for all S-100 routes, and the instance type shared by 4 and 5 (steps 1, 3).                            | Fixture tests: priority order, extents, native resolution, coding format. HTTP and in-process give identical JSON.                    | 1, 2                   |
+| 4a  | Sampling engine, GRIB            | Instances on the source's own nodes, ownership per (node, time), no land nodes, yields between steps, budget and `413`. Output: typed arrays, no HDF5 (step 4).          | Values equal `/vector` at sea nodes; no land values; 72 h GRIB in a 7-day window hands over; antimeridian split; budget.              | 1, 2                   |
+| 4b  | Sampling engine, UTCEF, stations | Each station predicted once per time step; `layout=stations`; UTCEF grids from router-data#29 (step 4).                                                                  | Station values equal `/vector`; counters show no per-value `resolveAt`; Pi timing for the budget.                                     | 4a                     |
+| 5   | Writer integration               | `@dirkwa/s-100` optional, loaded on first use; lazy worker with transferred arrays, idle exit after 60 s; `precision`; `501` without writer or on Node < 22.18 (step 4). | Synthetic instances through the worker, read back with Dirk's reader; `501` cases; worker exits when idle; RSS without requests flat. | the instance type in 3 |
+| 6   | `/s111` endpoint                 | Joins 4 and 5: `getS111`, ETag and `304`, one generation at a time, queue of 4, shared results for the same ETag, `503` when full (step 4).                              | End to end: ETag changes after download, delete or priority change; shared runs; `503`; HTTP and in-process give the same bytes.      | 3, 4a, 5               |
+| 7   | Change events                    | `onChange` and SSE from `onDataChanged`; no work without a listener (step 6).                                                                                            | Events after download, delete, priority change; nothing computed without a listener.                                                  | 1, 3                   |
+| 8a  | Water-level GRIB loader          | Own loader for discipline 10 / category 3; `loadGribDir` skips those files without a warning (step 7).                                                                   | Synthetic GRIB tests; current tests unchanged.                                                                                        | none                   |
+| 8b  | Datum from the data              | Vertical datum read from the downloaded files or a sidecar; unknown datum refused (step 7).                                                                              | Fixtures with and without a datum.                                                                                                    | 8a, router-data#27/#28 |
+| 8c  | `/s104` endpoint                 | Reuses 4 to 6; grid only, one datum per file (step 7).                                                                                                                   | Mixed datums refused; values equal the water-level source.                                                                            | 6, 8b                  |
+
+Order and parallel work:
+
+```
+0 ─┬─ 1 ─┬─ 3 ─┬─ 6 ── 7
+   │     └─ 4a ┤
+   2 ──────────┘
+   5   in parallel, once the instance type in 3 is agreed
+   4b  after 4a; may land after 6 (GRIB-only /s111 first)
+   8a  now → 8b (router-data) → 8c after 6
+```
+
+- The instance type (grid or stations, times, `dataDynamicity`, value
+  arrays) goes in with 3, so 4 and 5 can be built and tested apart.
+- Dirk can code against `/coverage` and the contract after 3, and gets a
+  GRIB-only `/s111` after 6; 4b adds UTCEF without changing the contract.
+- Spikes before fixing numbers: real file sizes and h5wasm on armv7 in 5,
+  Pi timing for the budget in 4b.
+- GitHub issues per subproject, linked from #19, once Dirk has agreed the
+  contract.
+
 ## Open points
 
 - Dirk's answers on #19: one or several areas per request, size budget,
