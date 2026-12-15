@@ -226,6 +226,27 @@ function columnRuns(g: GridSeries['grid'], box: BboxWrap, stride: number): Array
   return runs.sort((a, b) => rel(a) - rel(b));
 }
 
+/** Stored row indexes of one grid inside the box's latitudes, every stride-th from row 0. */
+function rowIndexes(g: GridSeries['grid'], box: BboxWrap, stride: number): number[] {
+  const rowIdx: number[] = [];
+  for (let j = 0; j < g.nj; j += stride) {
+    const lat = g.lat0 + j * g.dj;
+    if (lat >= box.south - EPS && lat <= box.north + EPS) rowIdx.push(j);
+  }
+  return rowIdx;
+}
+
+/**
+ * Nodes of one source grid inside a box at a stride: exactly the nodes the sampler plans for it (same row and
+ * column selection, so a box crossing +-180 or a 0..360 grid holding the wrap meridian twice count as the plan
+ * does). Metadata only, no time axis; used by `/coverage` for `nodesInBox`.
+ */
+export function gridNodesInBox(g: GridSeries['grid'], box: BboxWrap, stride = 1): number {
+  const rows = rowIndexes(g, box, stride).length;
+  if (rows === 0) return 0;
+  return rows * columnRuns(g, box, stride).reduce((a, run) => a + run.length, 0);
+}
+
 function plansFor(layers: readonly CtxLayer[], box: BboxWrap, stride: number, start: number, end: number): Plan[] {
   const plans: Plan[] = [];
   const seen = new Set<GridSeries>();
@@ -248,11 +269,7 @@ function plansFor(layers: readonly CtxLayer[], box: BboxWrap, stride: number, st
       const slotIdx = windowSlots(series, start, end);
       if (slotIdx.length === 0) continue;
       const g = series.grid;
-      const rowIdx: number[] = [];
-      for (let j = 0; j < g.nj; j += stride) {
-        const lat = g.lat0 + j * g.dj;
-        if (lat >= box.south - EPS && lat <= box.north + EPS) rowIdx.push(j);
-      }
+      const rowIdx = rowIndexes(g, box, stride);
       if (rowIdx.length === 0) continue;
       for (const run of columnRuns(g, box, stride)) {
         plans.push({

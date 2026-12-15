@@ -115,7 +115,7 @@ function stationLon(lon: number, box: BboxWrap): number {
 }
 
 /** Ranks (array positions) inside the box, ascending, deduplicated across the parts of a crossing box. */
-function ranksIn(
+export function ranksIn(
   index: { inBboxRanks(w: number, s: number, e: number, n: number, ordered?: boolean): Uint32Array },
   box: BboxWrap,
 ): number[] {

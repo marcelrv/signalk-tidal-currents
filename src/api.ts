@@ -81,6 +81,21 @@ export interface ApiState {
    * REST_FALLBACK_MAX_KM (see stationReachKm). Unset = REST_FALLBACK_MAX_KM.
    */
   maxStationKm?: number;
+  /**
+   * Version info of the manifest installs, by install id (cycle, download time, sha256). Read per request
+   * by `/coverage` for its ETags; a getter (no snapshot, no cache) because installs change with every
+   * download or delete. Unset in tests and for orphans (no entry): the ETag then uses file stats only.
+   */
+  datasetVersions?: () => ReadonlyMap<string, DatasetVersion>;
+}
+
+/** Version fields of a manifest install, as far as the manifest knows them. */
+export interface DatasetVersion {
+  /** Forecast cycle (ISO 8601), expiry-type GRIB installs. */
+  cycle?: string;
+  /** ISO 8601 time of the download. */
+  downloadedAt?: string;
+  sha256?: string;
 }
 
 export { REST_FALLBACK_MAX_KM, UTCEF_DATASET_FALLBACK_MAX_KM, resolvedStationName, stationReachKm } from './resolve.js';
@@ -428,6 +443,30 @@ export function handleStationTimeline(state: ApiState, req: Req, res: Res): void
   }
 
   res.status(404).json({ error: `unknown station: ${req.params.id}` });
+}
+
+/**
+ * `GET /coverage` (S-100): a stub that loads `s100Coverage.js` on its first
+ * request, so nothing S-100 is imported, parsed or kept in memory for a user
+ * who never calls it. The in-process `getCoverage` runs this same function.
+ * The handler itself answers every 4xx/5xx, so a rejection here is a bug (500).
+ */
+export async function handleCoverage(state: ApiState, req: Req, res: Res): Promise<void> {
+  try {
+    const { handleCoverageRequest } = await import('./s100Coverage.js');
+    handleCoverageRequest(state, req, res);
+  } catch (e) {
+    res.status(500).json({ error: e instanceof Error ? e.message : String(e) });
+  }
+}
+
+/**
+ * The S-100 routes. Registered only on the `/plugins/signalk-tidal-currents`
+ * router (behind `router.access('readonly')`), never on the
+ * `/signalk/v2/api/currents` mount, which has no access gate.
+ */
+export function registerS100Routes(router: RouterLike, state: ApiState): void {
+  router.get('/coverage', (req, res) => void handleCoverage(state, req, res));
 }
 
 export function registerRoutes(router: RouterLike, state: ApiState): void {

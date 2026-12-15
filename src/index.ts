@@ -24,7 +24,7 @@
 import * as fs from 'fs';
 import * as path from 'path';
 
-import { registerRoutes, resolveVector, resolvedStationName, ApiState, RouterLike } from './api.js';
+import { registerRoutes, registerS100Routes, resolveVector, resolvedStationName, ApiState, RouterLike } from './api.js';
 import { CURRENTS_API_PROPERTY, createCurrentsApi } from './currentsApi.js';
 import { AUTO_DOWNLOAD_CHOICES, AutoDownloadController, createAutoDownloadScheduler } from './autoDownload.js';
 import { createCatalogClient } from './catalog.js';
@@ -329,6 +329,18 @@ function pluginConstructor(app: any) {
       mgr.manifestPath = manifestPath;
 
       mgr.dataDir = dataDir;
+      // Version info for the /coverage ETags: read from the manifest at request time (no cache, nothing read at start).
+      state.datasetVersions = () =>
+        new Map(
+          readManifest(manifestPath).installs.map((i) => [
+            i.id,
+            {
+              ...(i.cycle !== undefined ? { cycle: i.cycle } : {}),
+              ...(i.downloaded_at !== undefined ? { downloadedAt: i.downloaded_at } : {}),
+              ...(i.sha256 !== undefined ? { sha256: i.sha256 } : {}),
+            },
+          ]),
+        );
 
       // Memoized per-dataset rank for resolveVector (PRD §5.3 Phase 3). It
       // runs per timeline SAMPLE, so the manifest/dirs can't be re-read per
@@ -642,6 +654,7 @@ function pluginConstructor(app: any) {
       state.grib = null;
       state.utcef = null;
       state.error = 'stopped';
+      state.datasetVersions = undefined;
       app.setPluginStatus('Stopped');
     },
 
@@ -656,6 +669,8 @@ function pluginConstructor(app: any) {
     registerWithRouter(router: RouterLike & ManagerRouterLike & { access?: (level: 'readonly') => RouterLike & ManagerReadRouterLike }) {
       const reads: RouterLike & ManagerReadRouterLike = typeof router.access === 'function' ? router.access('readonly') : router;
       registerRoutes(reads, state);
+      // S-100 (/coverage): this router only, never the /signalk/v2/api/currents mount (it has no access gate).
+      registerS100Routes(reads, state);
       registerManagerRoutes(router, mgr, reads, {
         /** True unless the server runs the dummy (security disabled) strategy, so a request lacking a principal fails closed — never admin — with security on. */
         securityEnabled: () => {
@@ -671,6 +686,387 @@ function pluginConstructor(app: any) {
   return plugin;
 }
 
+/** The four points still open with Dirk (tidal-currents#19); carried on every S-100 operation. */
+const S100_OPEN_QUESTIONS = [
+  'In-process handle (PropertyValues `currentsApi`) or HTTP: which does the chart provider use? Both run one handler and give identical answers.',
+  'Do separate grid and station files (one dataCodingFormat per file) suit the reader, or must a merged view be one file?',
+  'Instances with different time steps (GRIB 1 h, UTCEF 30 min), and an instance that is all FILL at times where another has data: does the reader combine them?',
+  'Root bounds of a file whose box crosses +-180: west > east (as /coverage reports it) or east + 360? Today the writer states -180..180.',
+];
+
+const S100_BBOX_PARAM = {
+  name: 'bbox',
+  in: 'query',
+  required: true,
+  schema: { type: 'string' },
+  description:
+    '"west,south,east,north" in degrees, longitudes -180..180. west > east is a box crossing +-180 (e.g. "170,-10,-170,10"). ' +
+    'west == east is refused; the whole world is "-180,-90,180,90". Give it once: a repeated bbox is a 400.',
+};
+
+const S100_ERROR_RESPONSE = (description: string) => ({
+  description,
+  content: { 'application/json': { schema: { $ref: '#/components/schemas/Error' } } },
+});
+
+const S100_FILE_PARAMS = [
+  S100_BBOX_PARAM,
+  {
+    name: 'start',
+    in: 'query',
+    schema: { type: 'string', format: 'date-time' },
+    description: 'First time. Default: the current UTC hour.',
+  },
+  {
+    name: 'end',
+    in: 'query',
+    schema: { type: 'string', format: 'date-time' },
+    description: 'Last time, inclusive. Default follows from start.',
+  },
+  {
+    name: 'step',
+    in: 'query',
+    schema: { type: 'integer', minimum: 1000 },
+    description:
+      'layout=stations only: step between times in milliseconds (a whole number of seconds, default 1800000). ' +
+      'Grid files use the source own valid times and have no step.',
+  },
+  {
+    name: 'source',
+    in: 'query',
+    schema: { type: 'string', default: 'merged' },
+    description:
+      '"merged" (default): priority ownership as /vector decides it, nodes owned by another source are FILL. ' +
+      'Or a dataset id from /coverage: that dataset alone, wherever it has values (higher-priority sources are not consulted).',
+  },
+  {
+    name: 'res',
+    in: 'query',
+    schema: { type: 'integer', minimum: 1, default: 1 },
+    description: 'Opt-in thinning by a whole node stride (every res-th node of the source grid from its index 0). Never resamples.',
+  },
+];
+
+const S100_FILE_RESPONSES = (product: string) => ({
+  '200': {
+    description: `An ${product} HDF5 file (IHO S-100 Part 10c).`,
+    headers: {
+      ETag: {
+        description:
+          'Strong ETag of the answer: the contributing datasets (ids, versions, file sizes and mtimes), the source priority, ' +
+          'the station reach and the normalised query. Changes right after a download, delete or priority change.',
+        schema: { type: 'string' },
+      },
+    },
+    content: { 'application/x-hdf5': { schema: { type: 'string', format: 'binary' } } },
+  },
+  '304': { description: 'If-None-Match matched the ETag; no body.' },
+  '400': S100_ERROR_RESPONSE('Bad bbox, time, step, source, layout or res.'),
+  '413': {
+    description: 'More values (nodes x steps) than the budget, or more than the step cap in one instance. Nothing was sampled.',
+    content: { 'application/json': { schema: { $ref: '#/components/schemas/BudgetError' } } },
+  },
+  '501': S100_ERROR_RESPONSE('The S-100 writer (optional dependency @dirkwa/s-100) is missing or unusable, or Node is older than 22.18.'),
+  '503': {
+    description: 'No data loaded, the plugin is stopped, or the generation queue is full (Retry-After says when to retry).',
+    headers: { 'Retry-After': { description: 'Seconds.', schema: { type: 'integer' } } },
+    content: { 'application/json': { schema: { $ref: '#/components/schemas/Error' } } },
+  },
+});
+
+/**
+ * The S-100 part of the API as a standalone OpenAPI document (`npm run openapi:dump` writes it to
+ * docs/s100-openapi.json for tidal-currents#19) and, merged, of the plugin's `getOpenApi`.
+ * Importing this runs nothing: it is a plain object. `/s111` and `/s104` are DRAFTS, not mounted yet.
+ */
+const s100OpenApi = {
+  openapi: '3.0.0',
+  info: {
+    title: 'Tidal Currents S-100 API (draft)',
+    version: '0.1.0',
+    description:
+      'S-111 surface currents and S-104 water level from the Tidal Currents plugin. `/coverage` is implemented; ' +
+      '`/s111` and `/s104` are drafts (x-status: draft) and are NOT mounted yet. Vertical datum mapping is provisional (router-data#29).',
+  },
+  'x-open-questions': S100_OPEN_QUESTIONS,
+  paths: {
+    '/coverage': {
+      get: {
+        summary: 'What S-100 data can be served for a box',
+        'x-status': 'implemented',
+        'x-open-questions': S100_OPEN_QUESTIONS,
+        description:
+          'Metadata only: nothing is sampled. One `sources[]` entry per dataset that reaches the box, in the user priority order ' +
+          '(`rank` is the position), with extent, native resolution, time range and steps, depth, `nodesInBox`, version and ETag. ' +
+          '`files[]` says how the sources split into files: S-111 by layout (grid, stations) and depth, S-104 by vertical datum; ' +
+          'a source that cannot be served (`s104Eligible: false`) is in no file. Data coding format: 2 = regular grid, 1 = fixed stations. ' +
+          'Reflects changes at once (download, delete, priority). The ETag is in the body (`etag`); there is no HTTP ETag or 304 on this route. ' +
+          'Also available in process: `getCoverage(bbox, { quantity })` on the `currentsApi` handle, with the same JSON. ' +
+          'Registered on `/plugins/signalk-tidal-currents` only, not on `/signalk/v2/api/currents`. ' +
+          'With data loaded, a box without sources answers 200 with empty `files` and `sources`.\n\n' +
+          'Water level (S-104) is schema only for now: no source supplies it yet. Vertical datum vocabulary (router-data#45), ' +
+          'with the S-100 code each maps to (PROVISIONAL, router-data#29): `msl` = 3, `lat` = 23, `mllw` = 12; `model_native`, `chs_cd`, ' +
+          '`igld85`, `lwd` have no code yet (null, not eligible). `datum_method`: `raw`, `model_mdt`, `model_mean`, `provider_field`, ' +
+          '`official_grid`, `tide_model_grid`. A source is S-104 eligible only when its datum has a code, is not `model_native` and the method ' +
+          'is not `raw` (model level is refused until router-data#28). A missing datum is never defaulted.',
+        parameters: [
+          S100_BBOX_PARAM,
+          {
+            name: 'quantity',
+            in: 'query',
+            schema: { type: 'string', enum: ['current', 'waterLevel'] },
+            description: 'Only this quantity. Absent: both.',
+          },
+        ],
+        responses: {
+          '200': {
+            description: 'Coverage of the box.',
+            content: { 'application/json': { schema: { $ref: '#/components/schemas/CoverageResponse' } } },
+          },
+          '400': S100_ERROR_RESPONSE('Bad or repeated bbox, or a quantity other than current / waterLevel.'),
+          '503': S100_ERROR_RESPONSE('The plugin is stopped, or no data is loaded at all (no GRIB, UTCEF or harmonic data).'),
+        },
+      },
+    },
+    '/s111': {
+      get: {
+        summary: 'S-111 surface currents file (DRAFT, not mounted)',
+        'x-status': 'draft',
+        'x-open-questions': S100_OPEN_QUESTIONS,
+        description:
+          'DRAFT: not mounted yet (subproject 6). One HDF5 file for a box and a window: layout=grid (default) holds the gridded sources ' +
+          '(GRIB), one instance per source on its own nodes, cut to the box, no resampling; layout=stations holds the station sources ' +
+          '(UTCEF, legacy stations with a flood/ebb axis), one instance per dataset. `/coverage` says which of the two a caller needs. ' +
+          'A value is written only where the instance source answers (as /vector decides), else FILL. Speed knots, direction degrees true toward. ' +
+          'One depth per file.',
+        parameters: [
+          ...S100_FILE_PARAMS,
+          {
+            name: 'layout',
+            in: 'query',
+            schema: { type: 'string', enum: ['grid', 'stations'], default: 'grid' },
+            description: 'grid: dataCodingFormat 2; stations: dataCodingFormat 1.',
+          },
+        ],
+        responses: S100_FILE_RESPONSES('S-111'),
+      },
+    },
+    '/s104': {
+      get: {
+        summary: 'S-104 water level file (DRAFT, not mounted)',
+        'x-status': 'draft',
+        'x-open-questions': S100_OPEN_QUESTIONS,
+        description:
+          'DRAFT: not mounted yet (subproject 8c, after router-data#27 and #28). Grid only; one vertical datum per file (merged: the ' +
+          'highest-priority datum group, `/coverage` lists the others). Heights in metres above the datum. Mixed datums are refused.',
+        parameters: [
+          ...S100_FILE_PARAMS.filter((p) => p.name !== 'step'),
+          {
+            name: 'layout',
+            in: 'query',
+            schema: { type: 'string', enum: ['grid'], default: 'grid' },
+            description: 'Grid only.',
+          },
+        ],
+        responses: S100_FILE_RESPONSES('S-104'),
+      },
+    },
+  },
+  components: {
+    schemas: {
+      Error: {
+        type: 'object',
+        required: ['error'],
+        properties: { error: { type: 'string' } },
+      },
+      BudgetError: {
+        type: 'object',
+        description: 'DRAFT body of a 413 (S100BudgetError): what would fit.',
+        required: ['error', 'values', 'budget', 'suggestion'],
+        properties: {
+          error: { type: 'string' },
+          values: { type: 'integer', description: 'Values (nodes x steps) the request needs.' },
+          budget: { type: 'integer', description: 'Values one answer may hold (/coverage budget.values).' },
+          steps: { type: 'integer', description: 'Largest step count of one instance, set when it is over the step cap.' },
+          suggestion: {
+            type: 'object',
+            description: 'S100Suggestion. Absent keys: nothing smaller of that kind fits.',
+            properties: {
+              stride: { type: 'integer', description: 'res: the smallest power-of-two stride that fits.' },
+              end: { type: 'integer', description: 'Latest end that fits, epoch ms (start unchanged).' },
+              stepMs: { type: 'integer', description: 'layout=stations: smallest power-of-two multiple of the step that fits, ms.' },
+            },
+          },
+        },
+      },
+      CoverageBbox: {
+        type: 'object',
+        required: ['west', 'south', 'east', 'north', 'crosses'],
+        properties: {
+          west: { type: 'number' },
+          south: { type: 'number' },
+          east: { type: 'number' },
+          north: { type: 'number' },
+          crosses: { type: 'boolean', description: 'west > east: the box runs east across +-180.' },
+        },
+      },
+      CoverageExtent: {
+        type: 'object',
+        description: 'Longitudes -180..180; a dataset crossing +-180 has west > east.',
+        required: ['west', 'south', 'east', 'north'],
+        properties: { west: { type: 'number' }, south: { type: 'number' }, east: { type: 'number' }, north: { type: 'number' } },
+      },
+      CoverageDepth: {
+        type: 'object',
+        nullable: true,
+        description: 'Metres below datum 3 (MSL) of a subsurface current. null: surface values.',
+        required: ['kind', 'depth', 'verticalDatum'],
+        properties: {
+          kind: { type: 'string', enum: ['heightOrDepth'] },
+          depth: { type: 'number' },
+          verticalDatum: { type: 'integer', enum: [3] },
+        },
+      },
+      CoverageTime: {
+        type: 'object',
+        description:
+          'GRIB: start, end and count from the valid times; steps = the distinct intervals between consecutive times ' +
+          '(e.g. ["PT1H","PT3H"]). Harmonic: start = end = null (any time), steps and defaultStep PT30M.',
+        required: ['start', 'end', 'steps'],
+        properties: {
+          start: { type: 'string', format: 'date-time', nullable: true },
+          end: { type: 'string', format: 'date-time', nullable: true },
+          steps: { type: 'array', items: { type: 'string', description: 'ISO 8601 duration' } },
+          count: { type: 'integer', description: 'Distinct valid times (GRIB).' },
+          defaultStep: { type: 'string', description: 'ISO 8601 duration; harmonic sources.' },
+        },
+      },
+      CoverageSource: {
+        type: 'object',
+        required: [
+          'id',
+          'rank',
+          'kind',
+          'quantity',
+          'dataDynamicity',
+          'layout',
+          'dataCodingFormat',
+          'extent',
+          'resolution',
+          'time',
+          'nodesInBox',
+          'lastUpdated',
+          'etag',
+        ],
+        properties: {
+          id: { type: 'string', description: 'Install id, orphan:grib:<file>, orphan:utcef:<file> or legacy:harmonic.' },
+          rank: { type: 'integer', description: '0-based position in sources[] (priority order).' },
+          kind: { type: 'string', enum: ['gribForecast', 'harmonicPrediction'] },
+          quantity: { type: 'string', enum: ['current', 'waterLevel'] },
+          dataDynamicity: { type: 'integer', enum: [5, 2], description: '5 = forecast, 2 = astronomical prediction.' },
+          layout: { type: 'string', enum: ['grid', 'stations'] },
+          dataCodingFormat: { type: 'integer', enum: [2, 1], description: '2 = regular grid, 1 = fixed stations.' },
+          extent: { $ref: '#/components/schemas/CoverageExtent' },
+          resolution: {
+            type: 'object',
+            nullable: true,
+            description: 'GRIB cell size in degrees (finest series); null for stations (UTCEF metadata.grid comes with router-data#29).',
+            required: ['dLon', 'dLat'],
+            properties: { dLon: { type: 'number' }, dLat: { type: 'number' } },
+          },
+          depth: { $ref: '#/components/schemas/CoverageDepth' },
+          time: { $ref: '#/components/schemas/CoverageTime' },
+          nodesInBox: {
+            type: 'integer',
+            description: 'Grids: nodes inside the box at stride 1, counted as the sampler plans them. Stations: stations inside the box.',
+          },
+          version: {
+            type: 'object',
+            description: 'From the install manifest; absent for files dropped in by hand.',
+            properties: {
+              cycle: { type: 'string' },
+              downloadedAt: { type: 'string' },
+              sha256: { type: 'string' },
+            },
+          },
+          lastUpdated: { type: 'string', format: 'date-time', nullable: true },
+          etag: {
+            type: 'string',
+            description: 'Quoted strong ETag of this dataset version (dataset id, manifest version, file sizes and mtimes).',
+          },
+          datum: {
+            type: 'string',
+            nullable: true,
+            description: 'Water level: catalog datum string, e.g. msl, lat, mllw, model_native (null = unknown).',
+          },
+          datumMethod: {
+            type: 'string',
+            nullable: true,
+            description: 'Water level: raw, model_mdt, model_mean, provider_field, official_grid, tide_model_grid.',
+          },
+          s100VerticalDatum: {
+            type: 'integer',
+            nullable: true,
+            description: 'Water level: S-100 code (3 MSL, 23 LAT, 12 MLLW); PROVISIONAL (router-data#29).',
+          },
+          s104Eligible: { type: 'boolean', description: 'Water level: can /s104 serve it.' },
+          notEligibleReason: { type: 'string' },
+        },
+      },
+      CoverageFile: {
+        description: 'A file /s111 or /s104 would answer with. S-111 files are split by layout and depth, S-104 files by vertical datum.',
+        oneOf: [
+          {
+            type: 'object',
+            required: ['product', 'layout', 'dataCodingFormat', 'depth', 'sources'],
+            properties: {
+              product: { type: 'string', enum: ['S-111'] },
+              layout: { type: 'string', enum: ['grid', 'stations'] },
+              dataCodingFormat: { type: 'integer', enum: [2, 1] },
+              depth: { $ref: '#/components/schemas/CoverageDepth' },
+              sources: { type: 'array', items: { type: 'string' }, description: 'Source ids, priority order.' },
+            },
+          },
+          {
+            type: 'object',
+            required: ['product', 'layout', 'dataCodingFormat', 'verticalDatum', 'sources'],
+            properties: {
+              product: { type: 'string', enum: ['S-104'] },
+              layout: { type: 'string', enum: ['grid'] },
+              dataCodingFormat: { type: 'integer', enum: [2] },
+              verticalDatum: { type: 'integer', description: 'S-100 vertical datum code.' },
+              sources: { type: 'array', items: { type: 'string' }, description: 'Source ids, priority order.' },
+            },
+          },
+        ],
+      },
+      CoverageResponse: {
+        type: 'object',
+        required: ['bbox', 'etag', 'budget', 'files', 'sources'],
+        properties: {
+          bbox: { $ref: '#/components/schemas/CoverageBbox' },
+          etag: {
+            type: 'string',
+            description:
+              'Quoted strong ETag of this answer: the ordered (id, etag) list, the source-type order, the station reach, the box and the quantity.',
+          },
+          budget: {
+            type: 'object',
+            description: 'Limits of one /s111 or /s104 answer.',
+            required: ['values', 'maxSteps'],
+            properties: {
+              values: { type: 'integer', description: 'Nodes x steps, summed over the instances of one file.' },
+              maxSteps: { type: 'integer', description: 'Time steps in one instance.' },
+            },
+          },
+          files: { type: 'array', items: { $ref: '#/components/schemas/CoverageFile' } },
+          sources: { type: 'array', items: { $ref: '#/components/schemas/CoverageSource' } },
+        },
+      },
+    },
+  },
+};
+
 const openApiSpec = {
   openapi: '3.0.0',
   info: {
@@ -680,8 +1076,10 @@ const openApiSpec = {
       'Tidal current predictions from OpenCPN/XTide harmonic files (station-based), GRIB2 ' +
       'current fields (gridded, positional), and UTCEF datasets (station-based 2D harmonic ' +
       'currents). Legacy station samples: signed speed along the flood/ebb axis (+ = flood). ' +
-      'UTCEF and GRIB samples: speed is a magnitude.',
+      'UTCEF and GRIB samples: speed is a magnitude. /coverage, /s111 and /s104 are the S-100 part ' +
+      '(plugin router only; /s111 and /s104 are drafts, not mounted yet).',
   },
+  components: s100OpenApi.components,
   paths: {
     '/': { get: { summary: 'Dataset summary (harmonics + GRIB + UTCEF sources)', responses: { '200': { description: 'OK' } } } },
     '/stations': {
@@ -827,10 +1225,41 @@ const openApiSpec = {
         responses: { '200': { description: 'OK' }, '400': { description: 'Invalid order permutation or dataset id list' } },
       },
     },
+    '/datasets/{id}/auto-update': {
+      put: {
+        summary: 'Include (enabled: true) or exclude (enabled: false) a manifest install from the automatic update sweep',
+        parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }],
+        responses: { '200': { description: 'OK' }, '400': { description: 'Invalid body' }, '404': { description: 'Unknown dataset id' } },
+      },
+    },
+    '/settings/auto-download': {
+      get: { summary: 'Auto-download interval and last sweep', responses: { '200': { description: 'OK' } } },
+      put: {
+        summary: 'Set the auto-download interval in hours (0 = off)',
+        responses: { '200': { description: 'OK' }, '400': { description: 'Invalid interval' } },
+      },
+    },
+    '/cleanup-candidates': {
+      get: { summary: 'Files that could be removed to free disk space (admin)', responses: { '200': { description: 'OK' } } },
+    },
+    '/downloads/events': {
+      get: {
+        summary: 'Server-sent events: every download job that reaches a terminal state',
+        responses: { '200': { description: 'text/event-stream' } },
+      },
+    },
+    '/downloads/{id}/events': {
+      get: {
+        summary: 'Server-sent events: progress of one download job',
+        parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }],
+        responses: { '200': { description: 'text/event-stream' }, '404': { description: 'Unknown job id' } },
+      },
+    },
+    ...s100OpenApi.paths,
   },
 };
 
 // Both named and default exports — Signal K's importOrRequire() uses
 // module.default for ESM plugins.
-export { pluginConstructor, AUTO_DOWNLOAD_NOT_STARTED };
+export { pluginConstructor, AUTO_DOWNLOAD_NOT_STARTED, s100OpenApi };
 export default pluginConstructor;
