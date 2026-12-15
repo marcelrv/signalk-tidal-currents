@@ -47,8 +47,15 @@ let nodes;
 let order = st.map((_, i) => i);
 let instance;
 if (layout === 'grid') {
-  const lons = [...new Set(st.map((x) => +x.longitude.toFixed(4)))].sort((a, b) => a - b);
-  const lats = [...new Set(st.map((x) => +x.latitude.toFixed(4)))].sort((a, b) => a - b);
+  // Spacing from the unrounded coordinates (4-decimal rounding turns 1/60 deg into 0.0167 and adds columns);
+  // values within 1e-6 deg are one position.
+  const axis = (vals) => {
+    const u = [];
+    for (const v of [...vals].sort((p, q) => p - q)) if (!u.length || v - u.at(-1) > 1e-6) u.push(v);
+    return u;
+  };
+  const lons = axis(st.map((x) => x.longitude));
+  const lats = axis(st.map((x) => x.latitude));
   const diffs = (a) => a.slice(1).map((v, i) => v - a[i]);
   const dx = Math.min(...diffs(lons));
   const dy = Math.min(...diffs(lats));

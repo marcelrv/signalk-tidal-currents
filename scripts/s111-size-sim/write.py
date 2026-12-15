@@ -45,16 +45,23 @@ with h5py.File(out, 'w') as f:
     fi.attrs['timeRecordInterval'] = m['stepMin'] * 60
 
     if layout == 'grid':
-        la = np.unique(pos[:, 0].round(4))
-        lo = np.unique(pos[:, 1].round(4))
-        iy = np.searchsorted(la, pos[:, 0].round(4))
-        ix = np.searchsorted(lo, pos[:, 1].round(4))
+        def axis(v):
+            # full axis from origin, spacing and extent (not the unique values), so missing rows/columns stay as FILL
+            u = np.unique(v)
+            keep = np.concatenate(([True], np.diff(u) > 1e-6))
+            u = u[keep]
+            d = np.diff(u).min() if len(u) > 1 else 1.0
+            return u[0], d, int(round((u[-1] - u[0]) / d)) + 1
+        la0, dla, nla = axis(pos[:, 0])
+        lo0, dlo, nlo = axis(pos[:, 1])
+        iy = np.rint((pos[:, 0] - la0) / dla).astype(int)
+        ix = np.rint((pos[:, 1] - lo0) / dlo).astype(int)
         sc.attrs['dataCodingFormat'] = 2
-        fi.attrs['numPointsLatitudinal'] = len(la)
-        fi.attrs['numPointsLongitudinal'] = len(lo)
-        ck = dict(kw, chunks=(min(len(la), 128), min(len(lo), 128))) if kw else {}
+        fi.attrs['numPointsLatitudinal'] = nla
+        fi.attrs['numPointsLongitudinal'] = nlo
+        ck = dict(kw, chunks=(min(nla, 128), min(nlo, 128))) if kw else {}
         for k in range(nt):
-            v = np.empty((len(la), len(lo)), vt)
+            v = np.empty((nla, nlo), vt)
             v['surfaceCurrentSpeed'] = FILL
             v['surfaceCurrentDirection'] = FILL
             v['surfaceCurrentSpeed'][iy, ix] = sp[:, k]

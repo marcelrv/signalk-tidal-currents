@@ -30,7 +30,7 @@ harmonic currents — see `specs/utcef-specification.md` in `router-data`).
   reusable workflow's default is Linux x64/arm64 ONLY, so macOS and Windows
   run only because the caller names them) × Node 22/24 on every push/PR, plus
   package/exports/schema/lifecycle validation. The App Store shows this
-  per-platform matrix on the plugin's *Indicators* tab. The reusable
+  per-platform matrix on the plugin's _Indicators_ tab. The reusable
   workflow has no armv7 job (`enable-armv7` is accepted and ignored); the
   signalk-server integration test runs via manual workflow_dispatch.
 - Network-dependent tests must **skip, not fail, when offline** (see
@@ -42,8 +42,8 @@ harmonic currents — see `specs/utcef-specification.md` in `router-data`).
 - `src/harmonics.ts` — parser. `loadHarmonicsDir(dir)` →
   `{ constituents, records, stations }`. **Format quirks it must keep
   handling**: ragged records (more/fewer constituent lines than the table —
-  record starts are detected structurally as *name line + meridian line +
-  datum line*), `x 0 0` placeholder rows, backtick used as minus sign in
+  record starts are detected structurally as _name line + meridian line +
+  datum line_), `x 0 0` placeholder rows, backtick used as minus sign in
   IDX longitudes, ISO-8859-1 encoding (French accents), `COUNTRY`/`REGION`/
   `XREF`/`TZ` header noise in the IDX.
 - `src/predict.ts` — harmonic prediction.
@@ -88,9 +88,9 @@ harmonic currents — see `specs/utcef-specification.md` in `router-data`).
   (`gribSeriesInRange` is the other, coarse, time dependence).
   **Cycle seams (accepted behaviour):** the dedup is per valid time, not per
   cycle, so a series can bracket slots from different cycles. Where a newer
-  forecast cycle starts *later* than an older one covers, the step between the
+  forecast cycle starts _later_ than an older one covers, the step between the
   last old-cycle-only slot and the first newer-cycle slot interpolates ACROSS
-  the two cycles. The same happens *inside* the newer cycle's range when it
+  the two cycles. The same happens _inside_ the newer cycle's range when it
   lacks an intermediate valid time that an older cycle has (the older cycle
   supplies that slot), and because depth ranks before `refTime`, a shallower
   slot from an older cycle outranks a deeper slot from a newer one. This is
@@ -118,7 +118,7 @@ harmonic currents — see `specs/utcef-specification.md` in `router-data`).
   only: no import from `@dirkwa/s-100` (an optional dependency), so nothing
   that runs for a non-S-100 user pulls it in.
 - `src/s100Sample.ts` — `sampleS111Grid(state, {box, start, end, source?,
-  stride?}, {budget?, yieldMs?, signal?, now?, counters?})` → `S111Data`, GRIB
+stride?}, {budget?, yieldMs?, signal?, now?, counters?})` → `S111Data`, GRIB
   only (UTCEF/stations = 4b). Not imported by `index.ts`/`api.ts`, no module
   cache. One instance per (layer, grid geometry) reaching the box, on the
   source's OWN nodes (no resampling; `stride` = every n-th node from grid index
@@ -134,7 +134,7 @@ harmonic currents — see `specs/utcef-specification.md` in `router-data`).
   window suggestion; yields via `setImmediate` between steps, aborts with
   `AbortError`.
 - `src/s100SampleStations.ts` — `sampleS111Stations(state, {box, start, end,
-  stepMs?, source?}, opts)` → `S111Data` with `layout: 'stations'` (4b): one
+stepMs?, source?}, opts)` → `S111Data` with `layout: 'stations'` (4b): one
   instance per UTCEF dataset plus one for the legacy stations that have a
   flood/ebb axis (reference stations without one never win, so they drop out),
   each station at its own position (lon in [-180,180]: an antimeridian station is 180, or -180 for a plain box starting at -180 that stops short of 180), regular
@@ -154,7 +154,9 @@ harmonic currents — see `specs/utcef-specification.md` in `router-data`).
   `Promise<S100FileStream>` (`size`, `AsyncIterable<Uint8Array>` of <= 64 KB
   chunks, `destroy()`). **Every chunk is a view on ONE reused buffer, valid only
   until the next one is requested** (write or copy it first; for an HTTP
-  response wait for `res.write`'s callback). It resolves once the file is
+  response wait for `res.write`'s callback; never `Readable.from`/`pipeline`;
+  `pipeS100Stream(stream, writable)` does it right). At most `MAX_TIMES`
+  (20,000) times per instance. It resolves once the file is
   complete in the child, so a 501/500 surfaces before any byte; the caller's
   arrays are read until then (don't mutate them). `writeS111File` /
   `writeS104File` read the file straight into one exact-size, standalone
@@ -207,7 +209,7 @@ harmonic currents — see `specs/utcef-specification.md` in `router-data`).
   polynomials), and the Schureman/Foreman nodal `f`/`u` cosine series. The
   legacy HARMONIC path does **not** use this — it reads ω/V₀/f from the
   file's own year tables. Correctness is anchored in tests by the identity
-  *dV₀/dt == catalog speed* for every constituent.
+  _dV₀/dt == catalog speed_ for every constituent.
 - `src/utcef.ts` — UTCEF source. Parses `*.utcef` / `*.utcef.gz` (gzip via
   built-in `zlib`); implements `harmonic_constituents_currents` (full 2D
   u/v vectors → always direction-capable, unlike legacy reference
@@ -224,9 +226,9 @@ harmonic currents — see `specs/utcef-specification.md` in `router-data`).
   `utcefCoverageIndexFor(data).stationAt()` (shared `geoindex.ts` cell index
   for stations; small polygons in per-cell lists, polygons whose bbox spans
   > 64 cells in coarse 10° buckets with a bbox pre-test — mind the ±360
-  frames); `Infinity` keeps the linear scan. Parity tests pin the index path
-  to the linear algorithm. `createUtcefSource(dir)` mirrors the GRIB source's
-  1×/min reload and per-file parse cache.
+  > frames); `Infinity` keeps the linear scan. Parity tests pin the index path
+  > to the linear algorithm. `createUtcefSource(dir)` mirrors the GRIB source's
+  > 1×/min reload and per-file parse cache.
 - `src/geoindex.ts` — the one shared cell index (`createCellIndex`) used by
   the UTCEF and legacy indexes: antimeridian-wrapped keys, padded box with a
   linear fallback when the box covers more cells than there are items,
@@ -254,7 +256,7 @@ harmonic currents — see `specs/utcef-specification.md` in `router-data`).
   **Dataset identity:** `Layer.datasetId` = the stack entry id (install id or
   `orphan:…`), set once in `orderedLayers()`, never read on the probe path;
   type-rank fallback layers have none. `datasetIdOfClaim(ctx, claim, lat, lon,
-  t)` maps a claim to a dataset: the winning stack layer's id, else the first
+t)` maps a claim to a dataset: the winning stack layer's id, else the first
   stack entry of that type that owns the answering file (GRIB:
   `gribAnsweringSlot` = the slot the sampler answers from, UTCEF:
   `station.file`; legacy harmonic → the stack's harmonic entry or
@@ -306,7 +308,7 @@ harmonic currents — see `specs/utcef-specification.md` in `router-data`).
   PropertyValues as the well-known property **`currentsApi`** (contract
   version 1, documented in README "In-process API for other plugins";
   signalk-routeiq consumes it). `{ version: 1, providerId, findStations(lat,
-  lon, limit?), getTimeline(id, startIso, endIso, stepMinutes?) }`; both
+lon, limit?), getTimeline(id, startIso, endIso, stepMinutes?) }`; both
   methods call the route handlers `handleStations` / `handleStationTimeline`
   (exported from `api.ts`, also behind `GET /stations` and
   `GET /stations/:id/timeline`) against a capturing response, so the results
@@ -348,7 +350,7 @@ harmonic currents — see `specs/utcef-specification.md` in `router-data`).
   level whose occupancy fits. Cells are aligned to the **global origin**, not
   the bbox, so which stations survive depends only on where they are.
   **`/grid?bbox=…` has three rules** (`gridPoints`):
-  1. *Single resolver.* `/grid` only chooses candidate positions (lattice
+  1. _Single resolver._ `/grid` only chooses candidate positions (lattice
      nodes, in-view stations); every one is decided by `resolveAt`/`claimAt`.
      It never probes GRIB/UTCEF/legacy itself, so each point equals `/vector`
      at its coordinates — with two exceptions: by default `/grid` excludes
@@ -356,7 +358,7 @@ harmonic currents — see `specs/utcef-specification.md` in `router-data`).
      pick different sources at the same position (`stations=1` opts them in);
      and with `stations=1` a legacy station's `speedKn` is a magnitude in
      `/grid` while `/vector` keeps its sign.
-  2. *Series model.* A lattice belongs to a grid geometry; a GRIB answer from
+  2. _Series model._ A lattice belongs to a grid geometry; a GRIB answer from
      another grid is dropped (that grid's own lattice shows it), a station
      answer is emitted as that station's vector (`stationId`) — but only at
      sea: where that grid has a value at the node in ANY slot
@@ -369,7 +371,7 @@ harmonic currents — see `specs/utcef-specification.md` in `router-data`).
      station fill. Land nodes are dropped: the resolver falls through to the
      nearest station there, and painting that vector on the lattice puts
      arrows over land (the station shows at its own position).
-  3. *Geometry-only stride.* Per grid, a power-of-two base stride from the
+  3. _Geometry-only stride._ Per grid, a power-of-two base stride from the
      bbox size and the grid's cell size alone (`baseStride`), nodes = the
      grid's own (i, j) multiples of the stride from index 0 (lattices nest).
      Station winners are counted first — in-view stations are gathered as
@@ -402,7 +404,7 @@ harmonic currents — see `specs/utcef-specification.md` in `router-data`).
   sub); `U/u` are legacy aliases of `C/c`.
 - Current subordinate offsets line:
   `^<floodOffMin> <floodMpy> <floodAdd> <ebbOffMin> <ebbMpy> <ebbAdd>
-  <staId> <floodDir> <ebbDir> <refFileNum> <reference name>`
+<staId> <floodDir> <ebbDir> <refFileNum> <reference name>`
   (multiplier `0` means `1.0`; dir > 360 means unusable).
 - HARMONIC: constituent speed table → equilibrium args per year → node
   factors per year (`*END*`-terminated) → station records
@@ -426,7 +428,7 @@ harmonic currents — see `specs/utcef-specification.md` in `router-data`).
 - Real-data integration test (`test/opencpn-data.test.ts`) uses the
   `HARMONICS_NO_US(.IDX)` pair from the OpenCPN repository. It is
   **downloaded on demand** into the gitignored `test/data-opencpn/` cache
-  and the test **skips when offline**. The files are *not* vendored into
+  and the test **skips when offline**. The files are _not_ vendored into
   this repo: they carry no explicit license (derived from XTide harmonic
   data whose non-US portions were withdrawn over licensing; OpenCPN ships
   them under its GPL umbrella), so redistribution inside this Apache-2.0
@@ -498,6 +500,7 @@ a release:
    `npm view signalk-tidal-currents version` shows the new version. If the
    run fails on the version check, fix `package.json`, delete the release
    and tag, and redo step 4.
+
 - Version numbering: small features and fixes go out as a patch bump
   (e.g. 0.6.2 → 0.6.3); ask before a minor/major bump.
 

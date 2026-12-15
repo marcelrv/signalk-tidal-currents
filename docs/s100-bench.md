@@ -263,9 +263,16 @@ and so shows what the writer itself leaves: stream +2 / +11 / +20 MB and concat
 
 **What remains, honestly.** The writer leaves up to about +10 MB after a
 handful of requests, creeping to about +20 MB after 20 cycles (60 jobs) with
-the stream form in this setup. This is not the reviewer's +2-4 MB; I did not
-find the difference. It is a small fraction of what the sampler's own buffers
-cause under default malloc (+70 MB in the control). A user who never uses S-100
+the stream form in this setup. The reviewer's explanation for the gap to
+his +2-4 MB: it is mostly GC cadence, not the writer. With a GC between
+cycles (20 cycles, default malloc) the control stays at 63 MB, stream 74 and
+concat 107; with `MALLOC_MMAP_THRESHOLD_=131072` the control is 59 and
+stream 67. It is a small fraction of what the sampler's own buffers
+cause under default malloc (+70 MB in the control). On memory-tight installs
+(Pi, Cerbo) setting `MALLOC_MMAP_THRESHOLD_=131072` in the server environment
+keeps a burst flat (optional, not required). The planned in-plugin fix is a
+reused answer-buffer pool in the endpoint (subproject 6): bursts measured at
+67 MB against 94-131 MB without it. A user who never uses S-100
 sees nothing (nothing is loaded; the no-cost tests above). Not measured:
 the same on a Pi (armv7 is still open), and disk traffic: each job writes about
 input + output bytes (here 11 MB + 3.8 MB; about 16 MB for a 4 M-value job) to

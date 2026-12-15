@@ -47,6 +47,7 @@ import { mkdtemp, open, readdir, rm, stat, unlink } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import type { Writable } from 'node:stream';
 import { serialize } from 'node:v8';
 
 import { instanceNodes, type S100Instance, type S104Data, type S111Data } from './s100Types.js';
@@ -71,6 +72,9 @@ export const DEFAULT_STALL_MS = 60_000;
 export const VERDICT_RETRY_MS = 5 * 60_000;
 
 /** The writer cannot be used here: Node too old or `@dirkwa/s-100` not installed/loadable. Becomes HTTP 501. */
+/** Most times one instance may carry (the header travels over IPC, so it must stay small). */
+export const MAX_TIMES = 20_000;
+
 export class S100UnavailableError extends Error {
   constructor(message: string) {
     super(message);
@@ -140,8 +144,12 @@ export interface S100FileStream extends AsyncIterable<Uint8Array> {
    * Stop early and delete the temp files. Idempotent. Breaking out of `for await` does the same.
    *
    * **The chunk buffer is REUSED:** every chunk is a view on the same 64 KB buffer, valid only until the next
-   * one is requested. Write it out or copy it first (for an HTTP response: wait for `res.write`'s callback,
-   * or `drain`, before asking for the next chunk).
+   * one is requested. Write it out (wait for the write's callback) or copy it before pulling the next chunk.
+   * Never hand the stream to `Readable.from` or `pipeline`: they read ahead and would see overwritten bytes.
+   * Use {@link pipeS100Stream}, which does this correctly.
+   *
+   * A stream holds only a temp file (disk, no memory) and is dropped after the stall timeout (60 s) if unread,
+   * so the number of open streams is bounded by the job rate times that timeout.
    */
   destroy(): void;
 }
@@ -153,7 +161,8 @@ export interface S100StreamOptions {
 
 interface Job {
   header: JobHeader;
-  data: S111Data | S104Data;
+  /** The caller's arrays; dropped as soon as the input file is written. */
+  data?: S111Data | S104Data;
   signal?: AbortSignal;
   onAbort?: () => void;
   open: (s: S100FileStream) => void;
@@ -208,20 +217,34 @@ class StreamImpl implements S100FileStream {
     this.finished = true;
     clearTimeout(this.stallTimer);
     this.err ??= new Error('S-100 stream destroyed');
-    void this.fh?.close().catch(() => undefined);
+    this.release();
+  }
+  /** Close the file first (Windows cannot delete an open file), then delete the directory. */
+  private release(): void {
+    const fh = this.fh;
     this.fh = undefined;
-    discard(this.job);
+    if (fh)
+      void fh
+        .close()
+        .catch(() => undefined)
+        .then(() => discard(this.job));
+    else discard(this.job);
   }
   private finishOk(): void {
     this.finished = true;
     clearTimeout(this.stallTimer);
-    void this.fh?.close().catch(() => undefined);
-    this.fh = undefined;
-    discard(this.job);
+    this.release();
   }
   private async handle(): Promise<Awaited<ReturnType<typeof open>>> {
-    this.fh ??= await open(this.path, 'r');
-    return this.fh;
+    if (this.fh) return this.fh;
+    const fh = await open(this.path, 'r');
+    if (this.finished) {
+      // destroyed while opening: nobody will close it later, so do it here (callers check `finished`)
+      await fh.close().catch(() => undefined);
+      return fh;
+    }
+    this.fh = fh;
+    return fh;
   }
   private truncated(): Error {
     return new Error(`S-100 writer: the result file is shorter than announced (${this.pos} of ${this.size} bytes)`);
@@ -233,6 +256,7 @@ class StreamImpl implements S100FileStream {
     const out = new Uint8Array(this.size); // standalone: byteOffset 0, exact length
     try {
       const fh = await this.handle();
+      if (this.finished) throw this.err ?? new Error('S-100 stream destroyed');
       while (this.pos < this.size) {
         const { bytesRead } = await fh.read(out, this.pos, Math.min(8 << 20, this.size - this.pos), this.pos);
         if (bytesRead === 0) throw this.truncated();
@@ -349,6 +373,8 @@ function headerInstances(instances: S100Instance[]): JobHeader['instances'] {
 
 /** The shape the child will check again; refusing here costs no child start. */
 function validate(data: S111Data | S104Data, quantities: Quantity[]): void {
+  for (const [k, inst] of data.instances.entries())
+    if (inst.times.length > MAX_TIMES) throw new Error(`instance ${k}: ${inst.times.length} times, at most ${MAX_TIMES} are accepted`);
   if (data.values.length !== data.instances.length) throw new Error('values and instances differ in length');
   data.instances.forEach((inst, k) => {
     const n = instanceNodes(inst);
@@ -452,6 +478,7 @@ function sendMsg(c: ChildProcess, msg: ToChild): Promise<void> {
 /** The job's arrays, straight from the caller's memory into the input file, in `inputSegments` order. */
 async function writeInput(path: string, job: Job, live: () => boolean): Promise<number> {
   const { data, header } = job;
+  if (!data) throw new Error('S-100 writer: job data already released');
   const fh = await open(path, 'w', 0o600);
   let total = 0;
   try {
@@ -492,7 +519,9 @@ async function runJob(c: ChildProcess, id: number, job: Job): Promise<void> {
   if (!live()) return discard(job, c); // cancelled while the directory was being made
   let expected = 0;
   for (const seg of inputSegments(job.header)) expected += seg.length * seg.bytesPerElement;
-  const written = await writeInput(join(dir, IN_FILE), job, live);
+  const written = await writeInput(join(dir, IN_FILE), job, live).finally(() => {
+    job.data = undefined; // the stream must not keep the caller's arrays alive
+  });
   if (!live()) return;
   if (written !== expected) throw new Error(`S-100 writer: wrote ${written} input bytes, expected ${expected}`);
   await sendMsg(c, { type: 'job', id, header: job.header, dir, inputBytes: expected });
@@ -678,3 +707,37 @@ export const s100WriterTestHooks = {
   /** Kill the live child the hard way, as a crash would. */
   crashChild: (): boolean => child?.kill('SIGKILL') ?? false,
 };
+
+/**
+ * Copy a stream into a writable (e.g. an HTTP response), safely with the reused chunk buffer: each write's
+ * callback is awaited before the next chunk is pulled. If the destination errors or closes early the stream
+ * is destroyed and the promise rejects; on a stream error the destination is left to the caller.
+ */
+export async function pipeS100Stream(stream: S100FileStream, dest: Writable): Promise<void> {
+  let gone: Error | undefined;
+  const onGone = (err?: Error): void => {
+    gone ??= err ?? new Error('S-100 stream destination closed early');
+    stream.destroy();
+  };
+  dest.once('error', onGone);
+  dest.once('close', () => {
+    if (!dest.writableFinished) onGone();
+  });
+  try {
+    for await (const chunk of stream) {
+      if (gone) break;
+      await new Promise<void>((resolve, reject) => {
+        dest.write(chunk, (err) => (err ? reject(err) : resolve()));
+      }).catch((err: unknown) => {
+        onGone(err instanceof Error ? err : new Error(String(err)));
+      });
+      if (gone) break;
+    }
+  } finally {
+    stream.destroy();
+  }
+  if (gone) throw gone;
+  await new Promise<void>((resolve, reject) => {
+    dest.end((err?: Error | null) => (err ? reject(err) : resolve()));
+  });
+}

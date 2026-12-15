@@ -3,9 +3,10 @@
 
 import { strict as assert } from 'node:assert';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readdirSync, rmSync, truncateSync, utimesSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readlinkSync, rmSync, truncateSync, utimesSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { Writable } from 'node:stream';
 import { after, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as sleep } from 'node:timers/promises';
@@ -13,7 +14,9 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { CHUNK_BYTES, DIR_PREFIX, OUT_FILE } from '../dist/s100WriterProtocol.js';
 import { S100Dynamicity, type S104Data, type S111Data } from '../dist/s100Types.js';
 import {
+  pipeS100Stream,
   s100WriterAvailable,
+  MAX_TIMES,
   VERDICT_RETRY_MS,
   S100UnavailableError,
   s100WriterTestHooks as hooks,
@@ -478,6 +481,113 @@ test('a consumer that breaks off deletes the files and leaves the child alone', 
   assert.deepEqual(stubTimes(await writeS111File(tiny(2))), [2]);
   assert.equal(hooks.stats().childrenStarted, 1);
   await hooks.reset();
+});
+
+test('pipeS100Stream: a slow writable receives every byte exactly, despite the reused chunk buffer', async () => {
+  await useStub();
+  const got: Buffer[] = [];
+  const slow = new Writable({
+    write(chunk: Buffer, _enc, cb) {
+      const copy = Buffer.from(chunk); // the chunk is only valid during the write
+      setTimeout(() => {
+        got.push(copy);
+        cb();
+      }, 2);
+    },
+  });
+  await pipeS100Stream(await writeS111Stream(tiny(9)), slow);
+  const all = Buffer.concat(got);
+  assert.equal(all.length, 300_000);
+  for (let i = 0; i < all.length; i += 13) assert.equal(all[i], i % 251);
+  await tmpEmpty('a piped stream');
+  await hooks.reset();
+});
+
+test('pipeS100Stream: a destination that fails destroys the stream and rejects', async () => {
+  await useStub();
+  let n = 0;
+  const bad = new Writable({
+    write(_c, _e, cb) {
+      cb(++n === 2 ? new Error('socket gone') : null);
+    },
+  });
+  bad.on('error', () => undefined);
+  await assert.rejects(pipeS100Stream(await writeS111Stream(tiny(10)), bad), /socket gone/);
+  assert.equal(n, 2);
+  await tmpEmpty('a failed destination');
+  await hooks.reset();
+});
+
+test('destroy() while the first read is opening the file closes the handle that opens afterwards', async () => {
+  await useStub();
+  const stream = await writeS111Stream(tiny(9));
+  const pending = stream[Symbol.asyncIterator]().next(); // starts open()
+  stream.destroy();
+  assert.deepEqual(await pending, { done: true, value: undefined });
+  await tmpEmpty('a destroy during open');
+  if (existsSync('/proc/self/fd')) {
+    const open = (): string[] =>
+      readdirSync('/proc/self/fd').flatMap((f) => {
+        try {
+          return [readlinkSync(join('/proc/self/fd', f))];
+        } catch {
+          return [];
+        }
+      });
+    await waitFor(() => !open().some((l) => l.includes(DIR_PREFIX)), 'the file handle to be closed');
+  }
+  await hooks.reset();
+});
+
+test('an instance with more than MAX_TIMES times is an input error and starts no child', async () => {
+  await useStub();
+  const d = tiny(2);
+  d.instances[0].times = new Array<number>(MAX_TIMES + 1).fill(0);
+  await assert.rejects(writeS111File(d), /at most/);
+  assert.equal(hooks.stats().childrenStarted, 0);
+  await hooks.reset();
+});
+
+test('real writer: precision null keeps 1.2345 kn, 123.456 deg and 0.1234 m unrounded (S-111 and S-104)', { skip }, async () => {
+  await hooks.reset();
+  const times = [Date.UTC(2026, 0, 1)];
+  const inst = {
+    datasetId: 'p',
+    dataDynamicity: S100Dynamicity.HydrodynamicForecast,
+    times,
+    grid: { origin: [0, 50] as [number, number], spacing: [1, 1] as [number, number], columns: 1, rows: 1 },
+  };
+  const f = (x: number): Float32Array[] => [Float32Array.of(x)];
+  const s111 = (): S111Data => ({ issued: 0, layout: 'grid', instances: [inst], values: [{ speeds: f(1.2345), directions: f(123.456) }] });
+  const { openS111 } = await readerOf('s111');
+  const { openS104 } = await readerOf('s104');
+  const ds = await openS111(await writeS111File(s111(), { precision: null }));
+  try {
+    const r = ds.series[0].read(0);
+    assert.equal(r.speed[0], Math.fround(1.2345));
+    assert.equal(r.direction[0], Math.fround(123.456));
+  } finally {
+    ds.close();
+  }
+  const d2 = await openS111(await writeS111File(s111()));
+  try {
+    assert.ok(Math.abs(d2.series[0].read(0).speed[0] - 1.23) < 1e-4, 'default precision rounds to 0.01 kn');
+  } finally {
+    d2.close();
+  }
+  const s104: S104Data = { issued: 0, verticalDatum: 12, instances: [inst], values: [{ heights: f(0.1234) }] };
+  const d3 = await openS104(await writeS104File(s104, { precision: null }));
+  try {
+    assert.equal(d3.series[0].read(0).height[0], Math.fround(0.1234));
+  } finally {
+    d3.close();
+  }
+  const d4 = await openS104(await writeS104File(s104));
+  try {
+    assert.ok(Math.abs(d4.series[0].read(0).height[0] - 0.12) < 1e-4, 'default precision rounds to 0.01 m');
+  } finally {
+    d4.close();
+  }
 });
 
 test('a consumer that stops reading is cut off after the stall time, the files go, the queue is not held', async () => {
