@@ -19,6 +19,7 @@ import { createGribSource } from '../dist/gribcurrents.js';
 import { loadHarmonicsDir } from '../dist/harmonics.js';
 import { resolveBuildCounts } from '../dist/resolve.js';
 import { S100BudgetError, S100RequestError, S100_MAX_STEPS } from '../dist/s100Sample.js';
+import { sampleS111Grid } from '../dist/s100Sample.js';
 import { S100StationCounters, sampleS111Stations } from '../dist/s100SampleStations.js';
 import { S111Data } from '../dist/s100Types.js';
 import { createUtcefSource } from '../dist/utcef.js';
@@ -447,4 +448,12 @@ test('an explicit source labels the instance with the requested id even when ano
   assert.equal(lb.instances[0].datasetId, 'H2');
   const lm = await sampleS111Stations(legacy, { box: box('5,53,5.5,53.5'), ...WIN });
   assert.equal(lm.instances[0].datasetId, 'H1');
+});
+
+test('start and end beyond the Date range are refused (stations and grid)', async () => {
+  const state = utcefState({ 'a.utcef': SPECS });
+  const bx = box('5,53,5.5,53.5');
+  await assert.rejects(sampleS111Stations(state, { box: bx, start: 8_640_000_000_001_000, end: 8_640_000_000_002_000 }), S100RequestError);
+  await assert.rejects(sampleS111Stations(state, { box: bx, start: T0, end: 8_640_000_000_001_000 }), S100RequestError);
+  await assert.rejects(sampleS111Grid(state, { box: bx, start: T0, end: 8_640_000_000_001_000 }), S100RequestError);
 });

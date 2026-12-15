@@ -52,6 +52,7 @@ import {
   S100_DEFAULT_BUDGET,
   S100_DEFAULT_YIELD_MS,
   S100_MAX_STEPS,
+  MAX_EPOCH_MS,
   abortError,
 } from './s100Sample.js';
 import { S100Dynamicity, S100Instance, S111Data, S111InstanceValues } from './s100Types.js';
@@ -140,6 +141,8 @@ export async function sampleS111Stations(state: ApiState, req: S100StationReques
     throw new S100RequestError('stepMs must be a positive whole number of seconds');
   if (!Number.isFinite(start) || !Number.isFinite(end) || start > end || start % 1000 !== 0)
     throw new S100RequestError('start and end must be times (start a whole second) with start <= end');
+  if (Math.abs(start) > MAX_EPOCH_MS || Math.abs(end) > MAX_EPOCH_MS)
+    throw new S100RequestError('start and end must be representable times');
   if (!Number.isFinite(budget) || budget < 1) throw new S100RequestError('budget must be positive');
   if (opts.signal?.aborted) throw abortError();
 

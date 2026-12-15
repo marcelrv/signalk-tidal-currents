@@ -365,3 +365,35 @@ test('plugin: a download finishing after stop() does not touch the stopped plugi
     content.close();
   }
 });
+
+test('plugin: a harmonic load that failed with the files present is retried on the next data change', async (t) => {
+  if (process.getuid?.() === 0) return t.skip('root ignores file modes');
+  const dataDir = fs.mkdtempSync(path.join(ROOT, 'plugin-'));
+  for (const f of ['HARMONIC', 'HARMONIC.IDX']) fs.copyFileSync(path.join(FIXTURES, f), path.join(dataDir, f));
+  fs.chmodSync(path.join(dataDir, 'HARMONIC'), 0o000); // a temporary read error
+  const emitted: Array<{ name: string; value: unknown }> = [];
+  const app = {
+    emitPropertyValue: (name: string, value: unknown) => emitted.push({ name, value }),
+    setPluginStatus: () => {},
+    setPluginError: () => {},
+    handleMessage: () => {},
+  };
+  const plugin = pluginConstructor(app);
+  const handlers = new Map<string, (req: any, res: any) => void>();
+  const reg = (m: string) => (p: string, h: (req: any, res: any) => void) => void handlers.set(`${m} ${p}`, h);
+  const group = { get: reg('GET'), post: reg('POST'), put: reg('PUT'), delete: reg('DELETE') };
+  plugin.registerWithRouter({ ...group, access: () => group } as any);
+  plugin.start({ dataDir, publishDelta: false, catalogUrl: 'http://127.0.0.1:9/catalog.json' });
+  try {
+    const api = emitted[0].value as CurrentsApiV1;
+    assert.equal((await rejection(api.findStations(53.2, 5.2))).status, 503, 'premise: the first load failed');
+    fs.chmodSync(path.join(dataDir, 'HARMONIC'), 0o644); // same size and mtime: the stamp is unchanged
+    await new Promise<void>((resolve) => {
+      const res: any = { status: () => res, json: () => resolve() };
+      handlers.get('DELETE /datasets/:id')!({ params: { id: 'orphan:grib:none.grb2' }, query: {}, body: undefined }, res);
+    });
+    assert.ok((await api.findStations(53.2, 5.2)).length > 0, 'retried after the failed load');
+  } finally {
+    plugin.stop();
+  }
+});

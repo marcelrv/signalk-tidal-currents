@@ -27,9 +27,10 @@ if (!mode) {
     // set MALLOC_MMAP_THRESHOLD_ in the environment to compare
     for (const m of ['control', 'concat', 'stream']) {
       for (const n of [1, 5, 20]) {
-        const r = spawnSync(process.execPath, ['--expose-gc', self, m, String(n)], { env: { ...process.env, ...env }, encoding: 'utf8' });
+        const childEnv = { ...process.env, ...env };
+        const r = spawnSync(process.execPath, ['--expose-gc', self, m, String(n)], { env: childEnv, encoding: 'utf8' });
         console.log(
-          `${env.MALLOC_MMAP_THRESHOLD_ ? 'MMAP_THRESHOLD=128K' : 'default malloc    '} ${r.stdout.trim()}${r.stderr ? ' ERR ' + r.stderr : ''}`,
+          `${childEnv.MALLOC_MMAP_THRESHOLD_ ? `MMAP_THRESHOLD=${childEnv.MALLOC_MMAP_THRESHOLD_}` : 'default malloc    '} ${r.stdout.trim()}${r.stderr ? ' ERR ' + r.stderr : ''}`,
         );
       }
     }

@@ -41,7 +41,7 @@ export interface S100Grid {
   rows: number;
 }
 
-/** Fixed stations, one entry per station, in value order. Longitudes in [-180, 180). */
+/** Fixed stations, one entry per station, in value order. Longitudes in [-180, 180]: an antimeridian station is 180, or -180 for a plain box that starts at -180 and stops short of 180 (the box decides the sign). */
 export interface S100Stations {
   longitude: Float64Array;
   latitude: Float64Array;

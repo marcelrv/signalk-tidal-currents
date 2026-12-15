@@ -844,3 +844,19 @@ test('a stream destroyed while its file is still opening is cleaned up once the 
   await tmpEmpty('a destroy during open');
   await hooks.reset();
 });
+
+test('pipeS100Stream: a destination that stays open but never calls back is released when the source stalls', async () => {
+  await useStub({ stallMs: 100 });
+  const hung = new Writable({
+    write() {
+      /* never calls back, never closes, never errors */
+    },
+  });
+  const stream = await writeS111Stream(tiny(9)); // several chunks: the stall timer only runs while chunks remain
+  await assert.rejects(pipeS100Stream(stream, hung), /stalled/);
+  assert.equal(hung.listenerCount('error'), 0);
+  assert.equal(hung.listenerCount('close'), 0);
+  hung.destroy();
+  await tmpEmpty('a hung destination');
+  await hooks.reset();
+});

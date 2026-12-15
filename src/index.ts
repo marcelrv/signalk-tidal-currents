@@ -466,14 +466,18 @@ function pluginConstructor(app: any) {
       };
       let loadedStamp = 'none';
       const attemptLoad = (): boolean => {
-        loadedStamp = harmonicStamp();
+        const stamp = harmonicStamp();
         try {
           const data: HarmonicsData = loadHarmonicsDir(dataDir);
+          loadedStamp = stamp;
           state.data = data;
           state.error = null;
           updateStatus();
           return true;
         } catch (e) {
+          // A pair that is confirmed missing is a settled state; a load that failed with the files present (a
+          // temporary read error) keeps the old stamp, so the next data change retries.
+          if (stamp === 'none') loadedStamp = stamp;
           state.data = null;
           state.error = e instanceof Error ? e.message : String(e);
           updateStatus();

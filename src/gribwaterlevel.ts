@@ -112,6 +112,7 @@ export function loadWaterLevelDir(dir: string): WaterLevelData | null {
       // A file that yields no water-level field keeps the skipped messages only when it yields nothing at all (an
       // undecodable file) or they are truncation reasons; a current file's other skips are the current loader's to report.
       for (const s of skipped) if (isLevel || fields.length === 0 || /truncated/.test(s)) warnings.push(`${name}: ${s}`);
+      if (!isLevel && fields.length === 0 && skipped.length === 0) warnings.push(`${name}: no GRIB messages found (empty file)`);
       if (!isLevel) continue; // a current file: not ours
       const fileSlots = buildLevelSlots(fields, name);
       if (fileSlots.length === 0) {

@@ -60,6 +60,8 @@ import { S100Dynamicity, S100Instance, S100_MAX_STEPS, S111Data, S111InstanceVal
 /** Default value budget: nodes x steps summed over all instances (about 32 MB of raw float32 pairs). Dirk's largest request (#19): about 3.5 x 3.5 degrees, 96 h, at the source's own steps. */
 export const S100_DEFAULT_BUDGET = 4_000_000;
 export { S100_MAX_STEPS };
+/** Largest epoch a JS Date can represent (ms); beyond it `new Date()` is invalid and ISO formatting throws. */
+export const MAX_EPOCH_MS = 8.64e15;
 /** Default time (ms) a chunk of sampling may run before the event loop gets a turn. */
 export const S100_DEFAULT_YIELD_MS = 20;
 
@@ -335,6 +337,8 @@ export async function sampleS111Grid(state: ApiState, req: S100SampleRequest, op
   if (!Number.isInteger(stride) || stride < 1) throw new S100RequestError('stride must be a positive integer');
   if (!Number.isFinite(start) || !Number.isFinite(end) || start > end)
     throw new S100RequestError('start and end must be times with start <= end');
+  if (Math.abs(start) > MAX_EPOCH_MS || Math.abs(end) > MAX_EPOCH_MS)
+    throw new S100RequestError('start and end must be representable times');
   if (!Number.isFinite(budget) || budget < 1) throw new S100RequestError('budget must be positive');
   if (opts.signal?.aborted) throw abortError();
 

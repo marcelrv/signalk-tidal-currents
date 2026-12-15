@@ -191,3 +191,14 @@ test('water level: a current file whose parser skipped an unsupported message do
   const data = loadWaterLevelDir(dir)!;
   assert.ok(!data.warnings.some((w) => w.startsWith('cur.grb2')), data.warnings.join('\n'));
 });
+
+test('water level: an empty GRIB file warns; decoded current-only files stay silent', () => {
+  const dir = gribDirOf({ 'ok.grb2': [level(0, 2)], 'cur.grb2': uvFields(52.9, 4.9, 0.1, 5) });
+  fs.writeFileSync(path.join(dir, 'empty.grb2'), '');
+  const data = loadWaterLevelDir(dir)!;
+  assert.ok(
+    data.warnings.some((w) => w.startsWith('empty.grb2')),
+    data.warnings.join('\n'),
+  );
+  assert.ok(!data.warnings.some((w) => w.startsWith('cur.grb2')));
+});

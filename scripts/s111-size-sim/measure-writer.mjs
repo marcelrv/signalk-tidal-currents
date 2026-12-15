@@ -57,8 +57,10 @@ if (layout === 'grid') {
   const lons = axis(st.map((x) => x.longitude));
   const lats = axis(st.map((x) => x.latitude));
   const diffs = (a) => a.slice(1).map((v, i) => v - a[i]);
-  const dx = Math.min(...diffs(lons));
-  const dy = Math.min(...diffs(lats));
+  // A single column or row has no spacing to measure: any positive value is fine (1 column / 1 row).
+  const spacing = (a) => (a.length > 1 ? Math.min(...diffs(a)) : 1);
+  const dx = spacing(lons);
+  const dy = spacing(lats);
   const columns = Math.round((lons.at(-1) - lons[0]) / dx) + 1;
   const rows = Math.round((lats.at(-1) - lats[0]) / dy) + 1;
   const idx = st.map((x) => Math.round((x.latitude - lats[0]) / dy) * columns + Math.round((x.longitude - lons[0]) / dx));

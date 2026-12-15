@@ -149,6 +149,12 @@ export interface S100FileStream extends AsyncIterable<Uint8Array> {
    * so the number of open streams is bounded by the job rate times that timeout.
    */
   destroy(): void;
+  /**
+   * Settles (never rejects) with the stream's error when it is terminated before its last chunk was handed out:
+   * a stall, an abort, a failed read or `destroy()`. Never settles after a normal finish. {@link pipeS100Stream}
+   * uses it to give up on a write whose destination neither calls back nor closes.
+   */
+  readonly terminated?: Promise<Error>;
 }
 
 export interface S100StreamOptions {
@@ -190,6 +196,8 @@ class StreamImpl implements S100FileStream {
   private err: Error | undefined;
   private finished = false;
   private stallTimer: NodeJS.Timeout | undefined;
+  private resolveTerminated!: (e: Error) => void;
+  readonly terminated = new Promise<Error>((resolve) => (this.resolveTerminated = resolve));
   constructor(
     readonly size: number,
     private readonly job: Job,
@@ -214,6 +222,7 @@ class StreamImpl implements S100FileStream {
     this.finished = true;
     clearTimeout(this.stallTimer);
     this.err ??= new Error('S-100 stream destroyed');
+    this.resolveTerminated(this.err);
     this.release();
   }
   /** Close the file first (Windows cannot delete an open file), then delete the directory. */
@@ -722,6 +731,8 @@ export const s100WriterTestHooks = {
  * Copy a stream into a writable (e.g. an HTTP response), safely with the reused chunk buffer: each write's
  * callback is awaited before the next chunk is pulled. If the destination errors or closes early the stream
  * is destroyed and the promise rejects; on a stream error the destination is left to the caller.
+ * A stall, abort or destroy of the source also ends a write that never calls back (the destination stays connected but
+ * stops reading); the write of the LAST chunk is not covered, because the stream has finished by then.
  */
 export async function pipeS100Stream(stream: S100FileStream, dest: Writable): Promise<void> {
   let gone: Error | undefined;
@@ -737,6 +748,12 @@ export async function pipeS100Stream(stream: S100FileStream, dest: Writable): Pr
   const onClose = (): void => {
     if (!dest.writableFinished) onGone();
   };
+  // Source termination (stall, abort, destroy) also settles a pending write wait: a destination that stays connected
+  // but never calls back or closes must not hold us once the file is gone.
+  const ended = stream.terminated?.then((e) => {
+    throw e;
+  });
+  ended?.catch(() => undefined);
   dest.once('error', onError);
   dest.once('close', onClose);
   try {
@@ -747,7 +764,7 @@ export async function pipeS100Stream(stream: S100FileStream, dest: Writable): Pr
           dest.write(chunk, (err) => (err ? reject(err) : resolve()));
         });
         written.catch(() => undefined); // a rejection that lost the race below is not unhandled
-        await Promise.race([written, goneP]).catch((err: unknown) => {
+        await Promise.race(ended ? [written, goneP, ended] : [written, goneP]).catch((err: unknown) => {
           onGone(err instanceof Error ? err : new Error(String(err)));
         });
         if (gone) break;
