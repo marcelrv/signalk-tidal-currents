@@ -778,7 +778,7 @@ test('the idle writer holds the event loop open for nobody: a script that writes
     const times = [0];
     const a = () => [Float32Array.of(1, 2)];
     await writeS111File({ issued: 0, layout: 'grid', instances: [{ datasetId: 'x', dataDynamicity: 2, times, grid: { origin: [0, 0], spacing: [1, 1], columns: 2, rows: 1 } }], values: [{ speeds: a(), directions: a() }] });
-    await h.reset(); // must not hang although the idle child is unref'd
+    // No reset(): it would ref and kill the child and hide an idle child that keeps the process alive.
     console.log('written');
   `;
   const t = Date.now();
@@ -808,13 +808,18 @@ test('no cost: importing dist/index.js loads neither s100Writer nor @dirkwa/s-10
 
 test('pipeS100Stream: a destination destroyed while a write is pending (no callback ever) rejects instead of hanging', async () => {
   await useStub();
+  let scheduled = false;
   const stuck = new Writable({
     write() {
-      /* never calls back */
+      // Destroy from inside the first write, so the pending-write path is always the one exercised (never a destination
+      // destroyed before the pipe attaches); the callback is never called.
+      if (!scheduled) {
+        scheduled = true;
+        setImmediate(() => stuck.destroy());
+      }
     },
   });
   stuck.on('error', () => undefined);
-  setTimeout(() => stuck.destroy(), 50);
   await assert.rejects(pipeS100Stream(await writeS111Stream(tiny(11)), stuck), /closed early/);
   await tmpEmpty('a stuck destination');
   await hooks.reset();
@@ -853,10 +858,17 @@ test('pipeS100Stream: a destination that stays open but never calls back is rele
     },
   });
   const stream = await writeS111Stream(tiny(9)); // several chunks: the stall timer only runs while chunks remain
-  await assert.rejects(pipeS100Stream(stream, hung), /stalled/);
-  assert.equal(hung.listenerCount('error'), 0);
-  assert.equal(hung.listenerCount('close'), 0);
-  hung.destroy();
-  await tmpEmpty('a hung destination');
+  // The writer's stall timer is unref'd: hold a ref'd timer so the event loop stays alive while we wait (Node 22 would
+  // otherwise cancel the test as "event loop already resolved").
+  const keepAlive = setInterval(() => undefined, 1_000);
+  try {
+    await assert.rejects(pipeS100Stream(stream, hung), /stalled/);
+    assert.equal(hung.listenerCount('error'), 0);
+    assert.equal(hung.listenerCount('close'), 0);
+    hung.destroy();
+    await tmpEmpty('a hung destination');
+  } finally {
+    clearInterval(keepAlive);
+  }
   await hooks.reset();
 });
