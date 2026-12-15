@@ -304,18 +304,6 @@ function pluginConstructor(app: any) {
       mgr.downloads = downloadEngine;
       mgr.manifestPath = manifestPath;
 
-      // A GRIB2/UTCEF source only re-stats its directory at most once every
-      // checkIntervalMs (60s) — fine for "dropped a file in by hand", but it
-      // meant a catalog-driven download completing (via this same engine)
-      // could sit unserved for up to a minute, and the plugin status text
-      // never reflected new data at all until the next restart. Force an
-      // immediate recheck + status refresh the moment ANY job succeeds.
-      downloadEngine.onAnyDone((job) => {
-        if (job.state !== 'done') return;
-        state.grib?.invalidate();
-        state.utcef?.invalidate();
-        updateStatus();
-      });
       mgr.dataDir = dataDir;
 
       // Memoized per-dataset rank for resolveVector (PRD §5.3 Phase 3). It
@@ -365,6 +353,27 @@ function pluginConstructor(app: any) {
         }
         return rankCache;
       };
+
+      // A GRIB2/UTCEF source only re-stats its directory at most once every
+      // checkIntervalMs (60s), and the rank above at most every 5 s — fine
+      // for "dropped a file in by hand", but a catalog-driven download
+      // completing (via this same engine) or a dataset removed through the
+      // manager could sit unserved (or keep being served) for up to a
+      // minute, with a stale rank on top, and the plugin status text never
+      // reflected new data at all until the next restart. Force an immediate
+      // recheck of all three + a status refresh the moment ANY job succeeds
+      // or a dataset is deleted.
+      const onDataChanged = () => {
+        state.grib?.invalidate();
+        state.utcef?.invalidate();
+        invalidateRank();
+        updateStatus();
+      };
+      downloadEngine.onAnyDone((job) => {
+        if (job.state !== 'done') return;
+        onDataChanged();
+      });
+      mgr.onDataChanged = onDataChanged;
 
       mgr.getPriority = () => currentPriority;
       mgr.setPriority = (order) => {
@@ -530,6 +539,8 @@ function pluginConstructor(app: any) {
 
     stop() {
       running = false;
+      // A manager delete after stop must not refresh the status over 'Stopped'.
+      mgr.onDataChanged = undefined;
       if (timer) {
         clearInterval(timer);
         timer = null;

@@ -471,6 +471,35 @@ test('DELETE /datasets/:id deletes a real install and its files, updates the man
   assert.ok(!fs.existsSync(path.join(dataDir, 'grib', 'f.grb2')));
 });
 
+test('DELETE /datasets/:id calls onDataChanged for an install and an orphan, not for an unknown id', async () => {
+  let changed = 0;
+  const { mgr, dataDir, manifestPath } = baseMgr({ onDataChanged: () => changed++ });
+  fs.writeFileSync(path.join(dataDir, 'grib', 'f.grb2'), 'x');
+  writeManifestAtomic(
+    manifestPath,
+    upsertInstall(
+      { manifest_version: 1, installs: [] },
+      {
+        id: 'grib-install',
+        catalogSourceId: 'grib-install',
+        type: 'grib2',
+        files: ['grib/f.grb2'],
+        size_bytes: 1,
+        downloaded_at: new Date().toISOString(),
+      },
+    ),
+  );
+  fs.writeFileSync(path.join(dataDir, 'grib', 'o.grb2'), 'x');
+  const { router, call } = makeHarness();
+  registerManagerRoutes(router, mgr);
+  assert.equal((await call('DELETE', '/datasets/:id', { params: { id: 'grib-install' } })).statusCode, 200);
+  assert.equal(changed, 1);
+  assert.equal((await call('DELETE', '/datasets/:id', { params: { id: 'orphan:grib:grib/o.grb2' } })).statusCode, 200);
+  assert.equal(changed, 2);
+  assert.equal((await call('DELETE', '/datasets/:id', { params: { id: 'does-not-exist' } })).statusCode, 404);
+  assert.equal(changed, 2);
+});
+
 test('DELETE /datasets/:id returns 404 for an unknown id', async () => {
   const { mgr } = baseMgr();
   const { router, call } = makeHarness();
