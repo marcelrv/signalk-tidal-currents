@@ -60,7 +60,16 @@ interface InstanceBase {
 /** One feature instance: on a grid or at stations, never both. */
 export type S100Instance = InstanceBase & ({ grid: S100Grid; stations?: undefined } | { stations: S100Stations; grid?: undefined });
 
-/** S-111 values of one instance: one array per time, `nodes` long each; NaN = no value (FILL). */
+/**
+ * S-111 values of one instance: one array per time, `nodes` long each; NaN = no value (FILL).
+ *
+ * The step arrays may be VIEWS (`subarray`) on one shared buffer per quantity
+ * (the samplers allocate nodes x times once: big buffers go back to the OS when
+ * freed, many small ones do not). Consumers must respect `byteOffset` /
+ * `length`, must not keep a single step beyond the answer (it pins the whole
+ * buffer), and must send an instance in ONE message to a worker: structured
+ * clone copies a view's entire backing buffer per message.
+ */
 export interface S111InstanceValues {
   /** Knots, >= 0. */
   speeds: Float32Array[];

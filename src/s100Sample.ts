@@ -275,7 +275,7 @@ function suggest(layers: readonly CtxLayer[], box: BboxWrap, stride: number, sta
   // Latest end that fits at the requested stride: candidates are the slot times after `start`; the value count
   // (bracketing slots included, via plansFor) never decreases with the end, so binary search.
   const cand = [...new Set(plans.flatMap((pl) => pl.series.slots.map((sl) => sl.time)))]
-    .filter((t) => t > start && t <= end)
+    .filter((t) => t >= start && t <= end)
     .sort((a, b) => a - b);
   let lo = 0;
   let hi = cand.length - 1;
@@ -432,14 +432,18 @@ export async function sampleS111Grid(state: ApiState, req: S100SampleRequest, op
     const times: number[] = [];
     const speeds: Float32Array[] = [];
     const directions: Float32Array[] = [];
+    // ONE buffer per quantity (views per step): big buffers are returned to the OS when freed, many small ones are not.
+    const allSp = new Float32Array(nodes * plan.slotIdx.length).fill(NaN);
+    const allDi = new Float32Array(nodes * plan.slotIdx.length).fill(NaN);
     let any = false;
     for (const si of plan.slotIdx) {
       await turn(true);
       const slot = series.slots[si];
       const t = slot.time;
       const own = await ownFor(t);
-      const sp = new Float32Array(nodes).fill(NaN);
-      const di = new Float32Array(nodes).fill(NaN);
+      const step = times.length;
+      const sp = allSp.subarray(step * nodes, (step + 1) * nodes);
+      const di = allDi.subarray(step * nodes, (step + 1) * nodes);
       let chunk = 0;
       for (let r = 0; r < plan.rows; r++) {
         const la = lat(r);

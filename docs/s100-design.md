@@ -335,6 +335,7 @@ Order and parallel work:
 
 ## Open points
 
+- Pi follow-up: `ownWinFor` scans every station of a source per range key without yielding (43 ms for 90k stations on the dev box, about 200 ms per build on a Pi); the station sampler inherits it. Yield inside the fill loop if it shows up on the Pi.
 - Dirk's answers on #19: one or several areas per request, size budget,
   change notification type, S-100 edition his reader targets.
 - New for Dirk: will the charts provider use the in-process handle; can

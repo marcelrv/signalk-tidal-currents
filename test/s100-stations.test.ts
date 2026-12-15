@@ -15,11 +15,12 @@ import { ApiState, resolveVector } from '../dist/api.js';
 import { BboxWrap, parseBboxWrap } from '../dist/bbox.js';
 import { createGribSource } from '../dist/gribcurrents.js';
 import { loadHarmonicsDir } from '../dist/harmonics.js';
+import { resolveBuildCounts } from '../dist/resolve.js';
 import { S100BudgetError, S100RequestError } from '../dist/s100Sample.js';
 import { S100StationCounters, sampleS111Stations } from '../dist/s100SampleStations.js';
 import { S111Data } from '../dist/s100Types.js';
 import { createUtcefSource } from '../dist/utcef.js';
-import { HOUR, T0, UtcefStationSpec, gribDirOf, uvFields, writeUtcefDir } from './grid-testutil.js';
+import { HOUR, T0, UtcefStationSpec, gribDirOf, rect, uvFields, writeUtcefDir } from './grid-testutil.js';
 
 const FIXTURES = path.join(path.dirname(fileURLToPath(import.meta.url)), 'fixtures');
 const legacyData = loadHarmonicsDir(FIXTURES);
@@ -131,7 +132,7 @@ test('legacy stations: only vector-capable ones, magnitude and the /grid directi
   assert.equal(assertMatchesVector(state, out, 'station'), 7);
 });
 
-test('antimeridian box: stations normalised to [-180, 180), both sides, values equal /vector', async () => {
+test('antimeridian box: both sides, a station on the antimeridian is written as 180, values equal /vector', async () => {
   const state = utcefState({
     'a.utcef': [
       ['E', 11, 179.9],
@@ -143,8 +144,8 @@ test('antimeridian box: stations normalised to [-180, 180), both sides, values e
   const out = await sampleS111Stations(state, { box: box('179,10,-179,13'), ...WIN });
   const st = out.instances[0].stations!;
   assert.deepEqual(st.ids, ['E', 'W', 'ON']);
-  assert.deepEqual(Array.from(st.longitude), [179.9, -179.9, -180]);
-  for (const lon of st.longitude) assert.ok(lon >= -180 && lon < 180);
+  assert.deepEqual(Array.from(st.longitude), [179.9, -179.9, 180]);
+  for (const lon of st.longitude) assert.ok(lon >= -180 && lon <= 180);
   assertMatchesVector(state, out, 'utcef');
 });
 
@@ -213,4 +214,151 @@ test('abort rejects with AbortError; large station sets yield inside a step', as
   running = false;
   // 3025 stations x 2 steps: 2 forced yields + about 6000 / 2048 chunk yields
   assert.ok(ticks >= 4, `ticks ${ticks}`);
+});
+
+test('antimeridian station longitude: 180 inside a box ending at 180 or crossing, -180 inside a plain box starting at -180', async () => {
+  for (const lon of [180, -180]) {
+    const state = utcefState({ 'a.utcef': [['AM', 11, lon]] });
+    const at = async (raw: string) => (await sampleS111Stations(state, { box: box(raw), ...WIN })).instances[0].stations!.longitude[0];
+    assert.equal(await at('170,10,180,13'), 180, `plain box ending at 180, station ${lon}`);
+    assert.equal(await at('-180,10,-170,13'), -180, `plain box starting at -180, station ${lon}`);
+    assert.equal(await at('179,10,-179,13'), 180, `crossing box, station ${lon}`);
+    assert.equal(await at('-180,10,180,13'), 180, `world box, station ${lon}`);
+  }
+});
+
+test('a coastline (time-dependent) station is decided per step with claimAt', async () => {
+  // 5x5 GRIB at 52.0/4.0: the 3x3 block around node 12 (52.2, 4.2) is NaN from hour 1 on; a UTCEF station sits on it.
+  const n = 5;
+  const hole = (h: number) =>
+    Array.from({ length: n * n }, (_, k) => ([6, 7, 8, 11, 12, 13, 16, 17, 18].includes(k) && h >= 1 ? NaN : 0.4));
+  const grib = createGribSource(
+    gribDirOf({ 'g.grb2': [0, 1, 2, 3].flatMap((h) => uvFields(52.0, 4.0, 0.1, n, { u: hole(h), v: hole(h), forecastHours: h })) }),
+    0,
+  );
+  const state = utcefState({ 'u.utcef': [['COAST', 52.2, 4.2]] }, { grib });
+  state.datasetRank = () => [
+    { id: 'G', type: 'grib2', files: ['g.grb2'] },
+    { id: 'U', type: 'utcef', files: ['u.utcef'] },
+  ];
+  const counters = newCounters();
+  const out = await sampleS111Stations(state, { box: box('4,52,4.5,52.5'), start: T0, end: T0 + 3 * HOUR, stepMs: HOUR }, { counters });
+  assert.ok(counters.claims > 0, `claims ${counters.claims}`);
+  const sp = out.values[0].speeds.map((a: Float32Array) => a[0]);
+  assert.ok(Number.isNaN(sp[0]), 'GRIB still has a value there at hour 0');
+  assert.ok(sp.slice(1).every((x: number) => !Number.isNaN(x)));
+  for (let i = 0; i < 4; i++) assert.equal(resolveVector(state, 52.2, 4.2, T0 + i * HOUR)?.source, i === 0 ? 'grib' : 'utcef');
+  assertMatchesVector(state, out, 'utcef');
+});
+
+test('legacy stations behind a GRIB: FILL while the GRIB is in range, valued after horizon + slack', async () => {
+  const grib = createGribSource(
+    gribDirOf({ 'g.grb2': [0, 1, 2].flatMap((h) => uvFields(52.9, 4.9, 0.1, 7, { u: 0.5, v: 0.2, forecastHours: h })) }),
+    0,
+  );
+  const stack = [
+    { id: 'G', type: 'grib2' as const, files: ['g.grb2'] },
+    { id: 'H', type: 'harmonic' as const, files: [] },
+  ];
+  const state: ApiState = { data: legacyData, error: null, preferGrib: true, grib, datasetRank: () => stack };
+  const out = await sampleS111Stations(state, { box: box('5,53,5.5,53.5'), ...WIN });
+  out.instances[0].times.forEach((t, i) =>
+    assert.equal(Number.isNaN(out.values[0].speeds[i][0]), (t - T0) / HOUR <= 2, `h=${(t - T0) / HOUR}`),
+  );
+  assertMatchesVector(state, out, 'station');
+});
+
+test('duplicate stations across datasets: the losing copy is FILL; an unowned file is labelled utcef:<file>', async () => {
+  const files = {
+    'a.utcef': [['X', 53.2, 5.2]] as UtcefStationSpec[],
+    'b.utcef': [
+      ['Y', 53.2, 5.2],
+      ['Z', 54.6, 5.2],
+    ] as UtcefStationSpec[],
+  };
+  const state = utcefState(files);
+  const stack = [
+    { id: 'A', type: 'utcef' as const, files: ['a.utcef'] },
+    { id: 'B', type: 'utcef' as const, files: ['b.utcef'] },
+  ];
+  state.datasetRank = () => stack;
+  const out = await sampleS111Stations(state, { box: box('5,53,5.5,55'), ...WIN });
+  assert.deepEqual(
+    out.instances.map((i) => i.datasetId),
+    ['A', 'B'],
+  );
+  const b = out.instances[1];
+  const y = b.stations!.ids.indexOf('Y');
+  const z = b.stations!.ids.indexOf('Z');
+  assert.ok(out.values[1].speeds.every((a: Float32Array) => Number.isNaN(a[y]) && !Number.isNaN(a[z])));
+  assertMatchesVector(state, out, 'utcef');
+  // No stack entry owns the file: the label comes from the file name.
+  const orphan = await sampleS111Stations(utcefState(files), { box: box('5,53,5.5,55'), ...WIN });
+  assert.deepEqual(
+    orphan.instances.map((i) => i.datasetId),
+    ['utcef:a.utcef', 'utcef:b.utcef'],
+  );
+});
+
+test("a station inside another station's representative_area loses its own position", async () => {
+  const state = utcefState({
+    'a.utcef': [
+      ['P', 53.2, 5.2, rect(5.0, 53.0, 5.5, 53.5)],
+      ['Q', 53.25, 5.25],
+    ],
+  });
+  const out = await sampleS111Stations(state, { box: box('5,53,5.5,53.5'), ...WIN });
+  const ids = out.instances[0].stations!.ids;
+  assert.deepEqual(ids, ['P', 'Q']);
+  assert.ok(out.values[0].speeds.every((a: Float32Array) => !Number.isNaN(a[0]) && Number.isNaN(a[1])));
+  assertMatchesVector(state, out, 'utcef');
+});
+
+test('ownWin arrays are built once per kind and range key, not per step', async () => {
+  const grib = createGribSource(
+    gribDirOf({ 'g.grb2': [0, 1, 2, 3].flatMap((h) => uvFields(52.9, 4.9, 0.1, 7, { u: 0.5, v: 0.2, forecastHours: h })) }),
+    0,
+  );
+  const stack = [
+    { id: 'G', type: 'grib2' as const, files: ['g.grb2'] },
+    { id: 'U', type: 'utcef' as const, files: ['u.utcef'] },
+    { id: 'H', type: 'harmonic' as const, files: [] },
+  ];
+  const state: ApiState = {
+    data: legacyData,
+    error: null,
+    preferGrib: true,
+    grib,
+    utcef: createUtcefSource(
+      writeUtcefDir({
+        'u.utcef': [
+          ['FAR', 54.5, 8.0],
+          ['S1', 53.2, 5.2],
+        ],
+      }),
+      0,
+    ),
+    datasetRank: () => stack, // memoised: one snapshot
+  };
+  const before = resolveBuildCounts.ownWin;
+  const out = await sampleS111Stations(state, { box: box('4.5,52.5,8.5,55'), start: T0, end: T0 + 12 * HOUR, stepMs: 30 * 60_000 }, {});
+  assert.equal(out.instances[0].times.length, 25);
+  // 2 kinds (utcef, legacy) x 2 range keys (GRIB in range / past its horizon + slack) over 25 steps
+  assert.ok(resolveBuildCounts.ownWin - before <= 4, `builds ${resolveBuildCounts.ownWin - before}`);
+  assert.ok(resolveBuildCounts.ownWin - before >= 2);
+});
+
+test('step arrays are views on ONE shared buffer per quantity', async () => {
+  const state = utcefState({ 'a.utcef': SPECS });
+  const out = await sampleS111Stations(state, { box: box('5,53,5.5,53.5'), ...WIN });
+  for (const arrs of [out.values[0].speeds, out.values[0].directions]) {
+    assert.equal(arrs.length, 7);
+    arrs.forEach((a, i) => {
+      assert.equal(a.buffer, arrs[0].buffer);
+      assert.equal(a.length, 3);
+      assert.equal(a.byteOffset, i * 3 * 4);
+    });
+    assert.equal(arrs[0].buffer.byteLength, 7 * 3 * 4);
+  }
+  assertMatchesVector(state, out, 'utcef');
 });

@@ -28,7 +28,14 @@
  *   magnitude in knots and direction TOWARD [0, 360); legacy stations speed
  *   MAGNITUDE (`/vector` keeps the sign) and the flood or ebb direction by the
  *   sign of the signed speed, exactly what `/grid?stations=1` reports.
- * - Longitudes are normalised to [-180, 180) (a crossing box works per part).
+ * - Longitudes are in [-180, 180]: a station on the antimeridian is written as
+ *   180 (the eastern-hemisphere side, inside a box that ends at 180 or crosses),
+ *   or -180 for a plain box that starts at -180 and stops short of 180, so it is
+ *   never outside the box (and the file's root bounds do not widen to -180..180).
+ *   A crossing box works per part.
+ * - `ownWinFor` scans every station of the source once per range key without
+ *   yielding (about 43 ms for 90k stations on the dev box, ~200 ms on a Pi);
+ *   Pi follow-up, not changed here (resolve.ts stays as is).
  *
  * TODO(router-data#29): UTCEF datasets with `metadata.grid` become grid
  * instances (layout 'grid'); not handled here yet.
@@ -85,6 +92,17 @@ interface Group {
   kind: 'utcef' | 'station';
   ranks: number[];
   items: readonly Item[];
+}
+
+/**
+ * Longitude written for a station: [-180, 180) except on the antimeridian,
+ * where it is 180 (the eastern-hemisphere side) unless the plain box starts at
+ * -180 and stops short of 180 (then -180), as the grid sampler does.
+ */
+function stationLon(lon: number, box: BboxWrap): number {
+  const n = normalizeLon(lon);
+  if (n !== -180) return n;
+  return !box.crosses && box.west === -180 && box.east < 180 ? -180 : 180;
 }
 
 /** Ranks (array positions) inside the box, ascending, deduplicated across the parts of a crossing box. */
@@ -207,6 +225,9 @@ export async function sampleS111Stations(state: ApiState, req: S100StationReques
   };
 
   const times = Array.from({ length: steps }, (_, i) => start + i * stepMs);
+  // ONE buffer per quantity and instance (views per step): big buffers are returned to the OS when freed, many small ones are not.
+  const allSp = groups.map((g) => new Float32Array(g.ranks.length * steps).fill(NaN));
+  const allDi = groups.map((g) => new Float32Array(g.ranks.length * steps).fill(NaN));
   const speeds = groups.map(() => [] as Float32Array[]);
   const directions = groups.map(() => [] as Float32Array[]);
   const any = groups.map(() => false);
@@ -216,8 +237,9 @@ export async function sampleS111Stations(state: ApiState, req: S100StationReques
     for (let gi = 0; gi < groups.length; gi++) {
       const g = groups[gi];
       const n = g.ranks.length;
-      const sp = new Float32Array(n).fill(NaN);
-      const di = new Float32Array(n).fill(NaN);
+      const step = speeds[gi].length;
+      const sp = allSp[gi].subarray(step * n, (step + 1) * n);
+      const di = allDi[gi].subarray(step * n, (step + 1) * n);
       const own = explicit ? undefined : ownWinFor(ctx, g.kind, t);
       for (let k = 0; k < n; k++) {
         if (++work >= CHUNK_STATIONS) {
@@ -263,7 +285,7 @@ export async function sampleS111Stations(state: ApiState, req: S100StationReques
       dataDynamicity: S100Dynamicity.AstronomicalPrediction,
       times: times.slice(),
       stations: {
-        longitude: Float64Array.from(items, (s) => normalizeLon(s.longitude)),
+        longitude: Float64Array.from(items, (s) => stationLon(s.longitude, box)),
         latitude: Float64Array.from(items, (s) => s.latitude),
         ids: items.map((s) => s.id),
       },

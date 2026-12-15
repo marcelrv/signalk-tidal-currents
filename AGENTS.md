@@ -135,7 +135,7 @@ harmonic currents — see `specs/utcef-specification.md` in `router-data`).
   stepMs?, source?}, opts)` → `S111Data` with `layout: 'stations'` (4b): one
   instance per UTCEF dataset plus one for the legacy stations that have a
   flood/ebb axis (reference stations without one never win, so they drop out),
-  each station at its own position (lon normalised to [-180,180)), regular
+  each station at its own position (lon in [-180,180]: an antimeridian station is 180, or -180 for a plain box starting at -180 that stops short of 180), regular
   times `start..end` every `stepMs` (default 30 min, whole seconds). A value is
   written only where the station wins its OWN position (`ownWinFor` per step,
   `claimAt` only for the time-dependent ones), else NaN; `source=<id>` ignores

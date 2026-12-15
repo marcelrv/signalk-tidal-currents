@@ -616,7 +616,7 @@ test('budget: the end suggestion counts the bracketing slots, and applying it su
   await assert.rejects(sampleS111Grid(sparse, reqA, { budget: 20 }), (e: S100BudgetError) => e.suggestion.end === T0 + 3 * HOUR);
   const okA = await sampleS111Grid(sparse, { ...reqA, end: T0 + 3 * HOUR }, { budget: 20 });
   assert.deepEqual(okA.instances[0].times, [T0, T0 + 3 * HOUR]);
-  // (b) a fine hourly 3x3 plus a coarse 5x5 at 0/3/6 h: ending at 2 h needs 27 + 50 values.
+  // (b) a fine hourly 3x3 plus a coarse 5x5 at 0/3/6 h: ending at 1 h needs 18 + 50 values, at 2 h 27 + 50.
   const both = stateOf(
     {
       'f.grb2': series(52.9, 4.9, 0.1, 3, hoursTo(7), ramp(3, 0.4, 0.1), ramp(3, 0.1, 0.1)),
@@ -628,13 +628,40 @@ test('budget: the end suggestion counts the bracketing slots, and applying it su
     ],
   );
   const reqB = { box: box('4.4,52.4,5.4,53.4'), start: T0, end: T0 + 6 * HOUR };
-  await assert.rejects(
-    sampleS111Grid(both, reqB, { budget: 60 }),
-    (e: S100BudgetError) => e.values === 138 && e.suggestion.end === undefined,
-  );
+  await assert.rejects(sampleS111Grid(both, reqB, { budget: 60 }), (e: S100BudgetError) => e.values === 138 && e.suggestion.end === T0);
   let err: S100BudgetError | undefined;
   await sampleS111Grid(both, reqB, { budget: 80 }).catch((e) => (err = e));
   assert.equal(err?.suggestion.end, T0 + 2 * HOUR);
   const okB = await sampleS111Grid(both, { ...reqB, end: err!.suggestion.end! }, { budget: 80 });
   assert.ok(okB.instances.length > 0);
+});
+
+test('budget: a slot exactly at start counts as an end candidate', async () => {
+  const state = stateOf({ 'a.grb2': series(52.9, 4.9, 0.1, 3, [0, 3, 6], ramp(3, 0.4, 0.1), ramp(3, 0.1, 0.1)) }, [
+    { id: 'A', files: ['a.grb2'] },
+  ]);
+  const req = { box: box('4.9,52.9,5.1,53.1'), start: T0 + 3 * HOUR, end: T0 + 6 * HOUR };
+  let err: S100BudgetError | undefined;
+  await sampleS111Grid(state, req, { budget: 9 }).catch((e) => (err = e));
+  assert.equal(err?.values, 18);
+  assert.equal(err?.suggestion.end, T0 + 3 * HOUR);
+  const ok = await sampleS111Grid(state, { ...req, end: err!.suggestion.end! }, { budget: 9 });
+  assert.deepEqual(ok.instances[0].times, [T0 + 3 * HOUR]);
+});
+
+test('step arrays are views on ONE shared buffer per quantity with unchanged values', async () => {
+  const state = stateOf({ 'a.grb2': series(52.9, 4.9, 0.1, 3, hoursTo(4), ramp(3, 0.4, 0.1), ramp(3, 0.1, 0.1)) }, [
+    { id: 'A', files: ['a.grb2'] },
+  ]);
+  const out = await sampleS111Grid(state, { box: box('4.9,52.9,5.1,53.1'), ...WIN });
+  for (const arrs of [out.values[0].speeds, out.values[0].directions]) {
+    assert.equal(arrs.length, 4);
+    arrs.forEach((a, i) => {
+      assert.equal(a.buffer, arrs[0].buffer);
+      assert.equal(a.length, 9);
+      assert.equal(a.byteOffset, i * 9 * 4);
+    });
+    assert.equal(arrs[0].buffer.byteLength, 4 * 9 * 4);
+  }
+  assertMatchesVector(state, out);
 });
