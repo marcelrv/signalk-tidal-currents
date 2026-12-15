@@ -1,0 +1,102 @@
+// SPDX-FileCopyrightText: 2026 Marcel Verpaalen
+// SPDX-License-Identifier: Apache-2.0
+//
+// Real-writer size/time measurement (docs/s100-bench.md, "Writer"): predicts
+// every UTCEF current station inside a bbox with the plugin's own predictor,
+// then writes the result through src/s100Writer.ts (worker + @dirkwa/s-100)
+// as a grid (stations on a regular lattice) or as stations, at the default
+// precision and, for comparison, practically unrounded (the writer needs a positive precision).
+//
+// Needs `npm run build` and the dataset (router-data). Usage:
+//   node scripts/s111-size-sim/measure-writer.mjs <file.utcef> <days> <stepMin> <w,s,e,n> <grid|stations>
+import fs from 'node:fs';
+import zlib from 'node:zlib';
+import { execFileSync } from 'node:child_process';
+
+const { parseUtcef, utcefSampleAt } = await import(new URL('../../dist/utcef.js', import.meta.url));
+const { writeS111File, s100WriterTestHooks } = await import(new URL('../../dist/s100Writer.js', import.meta.url));
+
+const [, , file, days, stepMin, bbox, layout] = process.argv;
+if (!file || !days || !stepMin || !bbox || !layout) {
+  console.error('usage: measure-writer.mjs <file.utcef> <days> <stepMin> <w,s,e,n> <grid|stations>');
+  process.exit(2);
+}
+let buf = fs.readFileSync(file);
+if (buf[0] === 0x1f && buf[1] === 0x8b) buf = zlib.gunzipSync(buf);
+else if (buf[0] === 0x50 && buf[1] === 0x4b) buf = execFileSync('unzip', ['-p', file], { maxBuffer: 2e9 });
+const [w, s, e, n] = bbox.split(',').map(Number);
+const st = parseUtcef(buf.toString('utf8'), file, []).currentStations.filter(
+  (x) => x.longitude >= w && x.longitude <= e && x.latitude >= s && x.latitude <= n,
+);
+
+const t0 = Date.UTC(2027, 0, 1);
+const nt = Math.round((+days * 1440) / +stepMin) + 1;
+const times = Array.from({ length: nt }, (_, k) => t0 + k * +stepMin * 60000);
+
+let tp = performance.now();
+const sp = st.length ? times.map(() => new Float32Array(0)) : [];
+const dr = sp.slice();
+
+// Node order: stations sorted south->north, west->east on the lattice, or as listed.
+let order = st.map((_, i) => i);
+let instance;
+if (layout === 'grid') {
+  const lons = [...new Set(st.map((x) => +x.longitude.toFixed(4)))].sort((a, b) => a - b);
+  const lats = [...new Set(st.map((x) => +x.latitude.toFixed(4)))].sort((a, b) => a - b);
+  const diffs = (a) => a.slice(1).map((v, i) => v - a[i]);
+  const dx = Math.min(...diffs(lons));
+  const dy = Math.min(...diffs(lats));
+  const columns = Math.round((lons.at(-1) - lons[0]) / dx) + 1;
+  const rows = Math.round((lats.at(-1) - lats[0]) / dy) + 1;
+  const idx = st.map((x) => Math.round((x.latitude - lats[0]) / dy) * columns + Math.round((x.longitude - lons[0]) / dx));
+  order = idx;
+  instance = { grid: { origin: [lons[0], lats[0]], spacing: [dx, dy], columns, rows } };
+  var nodes = columns * rows;
+} else {
+  instance = {
+    stations: { longitude: Float64Array.from(st, (x) => x.longitude), latitude: Float64Array.from(st, (x) => x.latitude), ids: [] },
+  };
+  var nodes = st.length;
+}
+const speeds = times.map(() => new Float32Array(nodes).fill(NaN));
+const dirs = times.map(() => new Float32Array(nodes).fill(NaN));
+for (let k = 0; k < nt; k++) {
+  for (let i = 0; i < st.length; i++) {
+    const v = utcefSampleAt(st[i], times[k]);
+    speeds[k][order[i]] = v.speedKn;
+    dirs[k][order[i]] = v.direction;
+  }
+}
+const predictMs = Math.round(performance.now() - tp);
+const mk = () => ({
+  issued: t0,
+  layout,
+  instances: [
+    {
+      datasetId: 'utcef:measure',
+      dataDynamicity: 2,
+      times,
+      ...(instance.grid
+        ? instance
+        : { stations: { longitude: instance.stations.longitude.slice(), latitude: instance.stations.latitude.slice(), ids: [] } }),
+    },
+  ],
+  values: [{ speeds: speeds.map((a) => a.slice()), directions: dirs.map((a) => a.slice()) }],
+});
+
+const mb = (b) => (b / 1e6).toFixed(2);
+console.log(
+  `${file.split('/').pop()} ${bbox} ${days} d @ ${stepMin} min: ${st.length} stations, ${nodes} nodes, ${nt} steps, predict ${predictMs} ms`,
+);
+for (const [label, opts] of [
+  ['default precision (0.01 kn, 1 deg)', {}],
+  ['practically unrounded (precision 1e-6)', { precision: { speed: 1e-6, direction: 1e-6 } }],
+  ['default again (warm worker)', {}],
+]) {
+  const cold = s100WriterTestHooks.stats().workersStarted === 0;
+  const t = performance.now();
+  const bytes = await writeS111File(mk(), opts);
+  const ms = Math.round(performance.now() - t);
+  console.log(`  ${label}: ${mb(bytes.length)} MB, ${ms} ms${cold ? ' (includes cold worker start + module load)' : ''}`);
+}
+await s100WriterTestHooks.reset();
