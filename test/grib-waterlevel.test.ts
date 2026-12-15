@@ -5,6 +5,7 @@ import { strict as assert } from 'node:assert';
 import { test } from 'node:test';
 
 import { loadGribDir, GRIB_TIME_SLACK_MS, GRIB_SINGLE_SLOT_SLACK_MS } from '../dist/gribcurrents.js';
+import { isUsableWaterLevelField } from '../dist/grib2.js';
 import { loadWaterLevelDir, levelSeriesInRange, waterLevelAt } from '../dist/gribwaterlevel.js';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
@@ -201,4 +202,14 @@ test('water level: an empty GRIB file warns; decoded current-only files stay sil
     data.warnings.join('\n'),
   );
   assert.ok(!data.warnings.some((w) => w.startsWith('cur.grb2')));
+});
+
+test('isUsableWaterLevelField: type 160 needs an explicit depth of 0 (a missing depth is not the surface)', () => {
+  const f = (surfaceType: number | null, surfaceValue: number | null) =>
+    ({ discipline: 10, paramCategory: 3, paramNumber: 1, surfaceType, surfaceValue }) as Parameters<typeof isUsableWaterLevelField>[0];
+  assert.equal(isUsableWaterLevelField(f(null, null)), true);
+  assert.equal(isUsableWaterLevelField(f(1, null)), true);
+  assert.equal(isUsableWaterLevelField(f(160, 0)), true);
+  assert.equal(isUsableWaterLevelField(f(160, null)), false);
+  assert.equal(isUsableWaterLevelField(f(160, 10)), false);
 });
