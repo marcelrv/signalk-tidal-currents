@@ -93,10 +93,31 @@ harmonic currents — see `specs/utcef-specification.md` in `router-data`).
   supplies that slot), and because depth ranks before `refTime`, a shallower
   slot from an older cycle outranks a deeper slot from a newer one. This is
   deliberate — dropping older-cycle slots would leave gaps — so do not "fix"
-  it. `createGribSource(dir)` re-stats the dir at most 1×/min and reloads on
+  it. `loadGribDir` skips a file silently when none of its fields is a current
+  but at least one is a usable water level (S-104 input, read by
+  `gribwaterlevel.ts`); a file with neither, or only unusable water-level
+  fields, still gets the "no ocean-current fields" warning.
+  `createGribSource(dir)` re-stats the dir at most 1×/min and reloads on
   file-set change, re-decoding only files whose size/mtime changed (per-file
   parse cache — a full re-decode of every file on each change froze small
   ARM boxes once many regions were installed).
+- `src/bbox.ts` — antimeridian-aware boxes for the S-100 routes (nothing calls
+  it from `/grid` or `/stations`, which keep the strict `parseBbox`).
+  `parseBboxWrap(raw)`: `west > east` = a box crossing ±180° (`parts` =
+  `[west,180]` + `[-180,east]`), lon in [-180,180], lat in [-90,90],
+  south < north, west != east; a west edge of 180 reads as -180, an east edge
+  of -180 as 180; non-string input is an error. `normalizeLon` → [-180,180).
+  `createResolveCtxForBox` is ONE `createResolveCtx` call, passing a crossing
+  box as `east + 360` (the resolver's 10° extent buckets wrap mod 360) — don't
+  merge per-part contexts by object identity.
+- `src/gribwaterlevel.ts` — scalar water level GRIB2 (discipline 10, category
+  3, parameter 1; surface only: type unspecified, 1, or 160 at depth 0 —
+  `isUsableWaterLevelField` in `grib2.ts`, shared with `loadGribDir`). Same
+  series model as the currents (one series per grid geometry, dedup per valid
+  time: newest `refTime`, then later file name), `bracketIndex` and the same
+  time slack, bilinear with NaN corners dropped. **Not loaded at plugin
+  start** (no cost for non-S-104 users); `loadWaterLevelDir` has no per-file
+  cache or cell mask yet.
 - `src/astro.ts` — dependency-free astronomical engine for UTCEF. UTCEF
   carries only amplitude + Greenwich phase; this derives ω (catalog
   speeds), V₀ (Greenwich equilibrium arg from the mean-longitude
@@ -147,6 +168,14 @@ harmonic currents — see `specs/utcef-specification.md` in `router-data`).
   out-flag raised when a GRIB probe before the winner went through the
   mask-partial branch). `ctx.counters` (claims, resolves, layerProbes,
   samples) is what the tests assert the cost bounds on.
+  **Dataset identity:** `Layer.datasetId` = the stack entry id (install id or
+  `orphan:…`), set once in `orderedLayers()`, never read on the probe path;
+  type-rank fallback layers have none. `datasetIdOfClaim(ctx, claim, lat, lon,
+  t)` maps a claim to a dataset: the winning stack layer's id, else the first
+  stack entry of that type that owns the answering file (GRIB:
+  `gribAnsweringSlot` = the slot the sampler answers from, UTCEF:
+  `station.file`; legacy harmonic → the stack's harmonic entry or
+  `undefined`). Reporting only (`/coverage`, S-100) — keep it off the hot path.
   **Long-lived caches hang off (data object, layer snapshot)** — the snapshot
   being the array `orderedLayers()` returns — in a two-level `WeakMap`, so they
   are freed when the data reloads or the stack changes, are keyed by layer
