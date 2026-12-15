@@ -8,8 +8,9 @@
  * GRIB datasets in the priority stack, at a Europe-sized zoomed-out bbox and
  * a harbour-sized zoomed-in bbox, sweeping the time over 48 steps. Prints
  * ms/request and the RSS delta across the sweep as a markdown table. Also
- * measures the plugin's own footprint: RSS / heap after `start()` on an empty
- * data dir (run first, before the big fixtures exist), then `stop()`.
+ * measures the plugin's own footprint in a child process (bench-footprint.ts):
+ * RSS / heap before loading the plugin, after loading it and after `start()`
+ * on an empty data dir.
  *
  * Run with --expose-gc (the npm script does) so RSS is measured after a GC.
  */
@@ -17,12 +18,12 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 
-import * as os from 'node:os';
+import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 
 import { ApiState } from '../dist/api.js';
 import { createGribSource } from '../dist/gribcurrents.js';
 import { DatasetRankEntry } from '../dist/priority.js';
-import { pluginConstructor } from '../dist/index.js';
 import { createUtcefSource } from '../dist/utcef.js';
 import { encodeGrib2File, EncodeField } from './grib2-testutil.js';
 import { ROOT, T0, HOUR, rng, makeApi, uvFields } from './grid-testutil.js';
@@ -38,27 +39,12 @@ const heapMb = (): number => {
 };
 const ms = (t: number) => Math.round(t * 100) / 100;
 
-// ── Plugin footprint after start() (before any fixture is built) ──
+// ── Plugin footprint (child process, so module load is inside the numbers) ──
 {
-  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sk-tc-bench-start-'));
-  const app = { setPluginStatus: () => {}, setPluginError: () => {}, handleMessage: () => {} };
-  const plugin = pluginConstructor(app);
-  const before = { rss: rssMb(), heap: heapMb() };
-  const tStart = performance.now();
-  // Unroutable catalog URL: the fire-and-forget refresh fails fast and offline.
-  plugin.start({ dataDir, publishDelta: false, catalogUrl: 'http://127.0.0.1:9/catalog.json' });
-  const startMs = performance.now() - tStart;
-  const during = { rss: rssMb(), heap: heapMb() };
-  plugin.stop();
-  const after = { rss: rssMb(), heap: heapMb() };
-  fs.rmSync(dataDir, { recursive: true, force: true });
-  console.log(
-    '| plugin start() on an empty data dir | RSS before (MB) | RSS started (MB) | RSS stopped (MB) | heap before (MB) | heap started (MB) | heap stopped (MB) | start() ms |',
-  );
-  console.log('|---|---|---|---|---|---|---|---|');
-  console.log(
-    `| empty temp dir | ${ms(before.rss)} | ${ms(during.rss)} | ${ms(after.rss)} | ${ms(before.heap)} | ${ms(during.heap)} | ${ms(after.heap)} | ${ms(startMs)} |\n`,
-  );
+  const child = spawnSync(process.execPath, ['--expose-gc', fileURLToPath(new URL('./bench-footprint.js', import.meta.url))], {
+    encoding: 'utf8',
+  });
+  console.log(child.status === 0 ? child.stdout : `footprint run failed (${child.status}): ${child.stderr}`);
 }
 
 // ── Data ──

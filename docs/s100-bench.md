@@ -31,11 +31,9 @@ Europe, `/stations` Europe) are index builds and dominate their rows.
 
 Commit: `test(bench)` (bench extended; no `src/` change yet). Two runs.
 
-Plugin after `start()` on an empty data dir (run 1; heap/RSS in MB):
-
-| RSS before | RSS started | RSS stopped | heap before | heap started | heap stopped | start() ms |
-| ---------- | ----------- | ----------- | ----------- | ------------ | ------------ | ---------- |
-| 58.83      | 63.80       | 63.80       | 6.61        | 8.52         | 8.52         | 29.06      |
+Plugin footprint: see "Plugin footprint (child process)" below. The first
+baseline measured it in-process (module load was not in the delta); that
+method is replaced by the child-process one, and the old numbers are dropped.
 
 Requests (mean ms over 48 steps; run 1 / run 2):
 
@@ -74,11 +72,38 @@ run 1 / run 3 (baseline run 1 / run 2 in brackets):
 | /stations?bbox Europe, maxPoints 500        | 46.23 / 46.58   | 47.17 / 47.76      |
 | /stations?bbox harbour, maxPoints 2000      | 2.24 / 2.01     | 1.86 / 1.91        |
 
-Plugin after `start()` (empty dir): RSS 58.58 -> 63.74 MB, heap 6.61 -> 8.52
-MB (baseline 58.83 -> 63.80, 6.61 -> 8.52): unchanged.
-
 The change adds one string field per layer, set when the layer list is built;
 `claimAt` / `resolveAt` do not read it, so the hot path has no new work. The
 differences above (at most about 3-8% on the longest requests) are inside
 the run-to-run noise seen while the machine was shared; the `/grid`,
 `/vector` and `/stations` rows do not move.
+
+## Plugin footprint (child process)
+
+`test/bench-footprint.ts`, started by `npm run bench` in its own node process
+(`--expose-gc`), so module load is inside the numbers. Steps: GC and read
+RSS/heap before requiring `dist/index.js`; require, construct the plugin and
+call `registerWithRouter` with a stub router (after load); `start()` with the
+default config (deltas on, unroutable catalog URL) on an empty data dir, wait
+1.5 s for the fire-and-forget work, GC (after start). Mock app has `get`,
+`emitPropertyValue`, `getSelfPath`, `getDataDirPath` and the status/message
+hooks.
+
+Dev server, three runs each (MB; start() 24-28 ms in all):
+
+| code                                                | RSS before | RSS after load | RSS after start | heap before | heap after load | heap after start |
+| --------------------------------------------------- | ---------- | -------------- | --------------- | ----------- | --------------- | ---------------- |
+| baseline, `16113b8` (before any S-100 `src` change) | 48.2       | 62.8-63.0      | 67.7-68.2       | 4.20        | 6.55            | 8.44             |
+| current branch (all four subprojects + fixes)       | 48.2-48.3  | 56.7-57.3      | 62.0-62.3       | 4.19        | 6.56            | 8.45             |
+
+Heap is identical (8.44 vs 8.45 MB after start): the new modules
+(`bbox`, `gribwaterlevel`) are not loaded at start. The RSS difference
+between the two rows (about 6 MB lower on the branch) is not a code effect
+we can explain from the heap; the two builds were compiled in different
+directories, so treat RSS to within a few MB and rely on the heap column.
+The Pi run is still to be done.
+
+Full bench after these fixes (one run, quiet box): `/vector` 0.71 harbour and
+0.22 sea; `/timeline` 62.7 harbour and 1.86 sea; `/grid` 29.9 Europe, 7.6
+harbour, 11.4 world; `/stations?bbox` 46.2 Europe and 1.9 harbour: all back
+at the baseline (the 3-8% in the table above was machine load).
