@@ -123,8 +123,11 @@ stride?}, {budget?, yieldMs?, signal?, now?, counters?})` → `S111Data`, GRIB
   cache. One instance per (layer, grid geometry) reaching the box, on the
   source's OWN nodes (no resampling; `stride` = every n-th node from grid index
   0; a 0–360 grid crossing ±180 or a crossing box → one instance per side).
-  Times = the instance's slots inside the window, values straight from the slot
-  (u/v m/s → knots, direction TOWARD), never interpolated. Ownership per (node,
+  Times = the instance's slots inside the window plus both bracketing slots
+  (hourly slots, request 01:10–01:50 → 01:00 and 02:00; the budget counts them
+  too), values straight from the slot (u/v m/s → knots, direction TOWARD), never
+  interpolated. `S111Data.depth` is set when the contributing slots are
+  subsurface (type 160, one depth; mixed depths → `S100RequestError`). Ownership per (node,
   time) = `claimAt` (its optional `TimeDependence` out-flag) answers with this
   layer/series, else NaN; claims run once per range key (which GRIB series are
   in range) for all sea nodes, only flagged coastline nodes are re-claimed per
