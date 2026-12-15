@@ -117,6 +117,27 @@ harmonic currents — see `specs/utcef-specification.md` in `router-data`).
   `stations`, own `times`, one `Float32Array` per time; NaN = FILL). Plain data
   only: no import from `@dirkwa/s-100` (an optional dependency), so nothing
   that runs for a non-S-100 user pulls it in.
+- `src/s100Coverage.ts` — `GET /coverage` (plugin router only, behind
+  `router.access('readonly')`; NOT on the `/signalk/v2/api/currents` mount) and
+  `getCoverage(bbox, {quantity?})` on the in-process handle: one JSON answer
+  from one handler (`handleCoverage` stub in `api.ts` does
+  `await import('./s100Coverage.js')`, so nothing S-100 loads, or stays in
+  memory, until the first request; a test pins this with a loader hook).
+  Metadata only: `sources[]` per dataset reaching the box in the resolver's
+  layer order (stack id, or `grib:<file>` / `utcef:<file>` for unstacked
+  files, `legacy:harmonic` for the legacy stations), `files[]` = how they split
+  into S-111 (layout, depth) and S-104 (vertical datum) files, ETags (per
+  source: id + manifest version from `ApiState.datasetVersions()` + file
+  size/mtime; top level adds source-type order, `stationReachKm`, box,
+  quantity; no cache, so they follow a download, delete or priority change at
+  once). `nodesInBox` uses `gridNodesInBox` (s100Sample.ts, same row/column
+  selection as the plans) and `ranksIn` (stations). Water level is schema
+  only: `waterLevelEligibility` is the pure rule (datum vocabulary of
+  router-data#45; codes provisional, router-data#29), `buildCoverage` takes
+  optional `waterLevelSources`; nothing supplies them yet. The OpenAPI draft
+  (`/coverage`, `/s111`, `/s104`, with the open questions for Dirk) is the
+  exported `s100OpenApi` in `index.ts`; `npm run openapi:dump` writes it to
+  `docs/s100-openapi.json`.
 - `src/s100Sample.ts` — `sampleS111Grid(state, {box, start, end, source?,
 stride?}, {budget?, yieldMs?, signal?, now?, counters?})` → `S111Data`, GRIB
   only (UTCEF/stations = 4b). Not imported by `index.ts`/`api.ts`, no module

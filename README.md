@@ -363,6 +363,11 @@ interface CurrentsApiV1 {
   providerId: 'signalk-tidal-currents';
   findStations(latitude: number, longitude: number, limit?: number): Promise<CurrentStationDto[]>;
   getTimeline(stationId: string, startIso: string, endIso: string, stepMinutes?: number): Promise<CurrentTimelineDto>;
+  /** Optional (S-100 output, draft): what S-111 / S-104 data exists for a box. */
+  getCoverage?(
+    bbox: { west: number; south: number; east: number; north: number },
+    opts?: { quantity?: 'current' | 'waterLevel' },
+  ): Promise<CoverageDto>;
 }
 ```
 
@@ -376,6 +381,18 @@ interface CurrentsApiV1 {
   `message` is the body's `error` text. 404 means only "unknown station id":
   without station data every call answers 503, whatever the arguments. (A
   500 would mean an internal bug: the route answered nothing.)
+- `getCoverage` (optional, check `typeof handle.getCoverage === 'function'`;
+  contract version stays 1) returns exactly the JSON of
+  `GET /plugins/signalk-tidal-currents/coverage?bbox=west,south,east,north[&quantity=current|waterLevel]`:
+  the data sources that reach the box in the user's priority order (extent,
+  native resolution, time range and steps, depth, nodes in the box, version,
+  ETag) and how they split into S-111 / S-104 files. `west > east` is a box
+  crossing ±180°. It reads metadata only and samples nothing; it rejects with
+  400 (bad box or quantity) or 503 (stopped, or no data) like the route. The
+  route exists on the plugin path only, not on `/signalk/v2/api/currents`.
+  `getS111`, `getS104` and `onChange` are reserved for later versions of the
+  S-100 output and are not on the handle yet. The OpenAPI draft is in
+  [docs/s100-openapi.json](docs/s100-openapi.json).
 - The handle is emitted **once** per server run (the server keeps a bounded
   history per property name) and stays valid across a plugin config save.
   While the plugin is stopped or has no station data, every call rejects
