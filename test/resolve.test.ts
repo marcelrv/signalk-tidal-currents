@@ -15,7 +15,7 @@ import { resolveVector, stationReachKm, UTCEF_DATASET_FALLBACK_MAX_KM, ApiState 
 import { distanceKm } from '../dist/geoindex.js';
 import { createGribSource } from '../dist/gribcurrents.js';
 import { loadHarmonicsDir } from '../dist/harmonics.js';
-import { Layer, claimAt, createResolveCtx, orderedLayers, resolveAt } from '../dist/resolve.js';
+import { Layer, claimAt, createResolveCtx, datasetIdOfClaim, orderedLayers, resolveAt } from '../dist/resolve.js';
 import { createUtcefSource } from '../dist/utcef.js';
 import { T0, HOUR, gridTime, gribDirOf, makeApi, rng, uvFields, writeUtcefDir, rect } from './grid-testutil.js';
 
@@ -258,4 +258,68 @@ test('a stacked UTCEF layer reaches only stationReachKm: past it a lower-ranked 
 
   // Without a configured reach the 50 km ceiling applies: the station claims the offshore spot.
   assert.equal(makeApi(mk(undefined))('/vector', { ...offshore, time: gridTime }).source, 'utcef');
+});
+
+test('Layer.datasetId: stack layers carry the stack entry id (installs and orphans), fallback layers none', () => {
+  const stack = [
+    { id: 'inst-1', type: 'grib2' as const, files: ['a.grb2'] },
+    { id: 'orphan:utcef:o.utcef', type: 'utcef' as const, files: ['o.utcef'] },
+  ];
+  const layers = orderedLayers({ data: null, error: null, preferGrib: true, datasetRank: () => stack }, 50);
+  assert.deepEqual(
+    layers.filter((l) => l.stack).map((l) => l.datasetId),
+    ['inst-1', 'orphan:utcef:o.utcef'],
+  );
+  assert.ok(layers.filter((l) => !l.stack).every((l) => l.datasetId === undefined));
+  assert.ok(orderedLayers({ data: null, error: null, preferGrib: true }, 50).every((l) => l.datasetId === undefined));
+});
+
+test('datasetIdOfClaim: stack winner, UTCEF/GRIB fallback by answering file, legacy station, unowned', () => {
+  const grib = createGribSource(
+    gribDirOf({
+      'a.grb2': uvFields(52.9, 4.9, 0.1, 7, { forecastHours: 0 }),
+      'b.grb2': uvFields(52.9, 4.9, 0.1, 7, { forecastHours: 10 }),
+    }),
+    0,
+  );
+  const utcef = createUtcefSource(writeUtcefDir({ 'x.utcef': [['X', 53.2, 5.2]], 'y.utcef': [['Y', 54.5, 8.0]] }), 0);
+  const stack = [
+    { id: 'ia', type: 'grib2' as const, files: ['a.grb2'] },
+    { id: 'ib', type: 'grib2' as const, files: ['b.grb2'] },
+    { id: 'iu', type: 'utcef' as const, files: ['x.utcef'] },
+    { id: 'ih', type: 'harmonic' as const, files: [] },
+  ];
+  const base = { data: legacyData, error: null, grib, utcef, preferGrib: true };
+  const withStack: ApiState = { ...base, datasetRank: () => stack };
+  const ctx = createResolveCtx(withStack, 50);
+
+  // Stack winners.
+  assert.equal(datasetIdOfClaim(ctx, claimAt(ctx, 53.2, 5.2, T0)!, T0), 'ia');
+  assert.equal(datasetIdOfClaim(ctx, claimAt(ctx, 53.2, 5.2, T0 + 10 * HOUR)!, T0 + 10 * HOUR), 'ib');
+
+  // Fallback winners: claims taken without a stack, mapped through the stack.
+  const bare = createResolveCtx(base, 50);
+  const g0 = claimAt(bare, 53.2, 5.2, T0)!;
+  assert.equal(g0.layer.stack, false);
+  assert.equal(datasetIdOfClaim(ctx, g0, T0), 'ia');
+  assert.equal(datasetIdOfClaim(ctx, g0, T0 + 9 * HOUR), 'ib', 'the slot nearest the time names the file');
+  const noGrib = createResolveCtx({ ...base, sourcePriority: ['utcef', 'harmonic'] }, 50);
+  const u = claimAt(noGrib, 53.2, 5.2, T0)!;
+  assert.equal(u.source, 'utcef');
+  assert.equal(u.layer.stack, false);
+  assert.equal(datasetIdOfClaim(ctx, u, T0), 'iu');
+  // A station in a file the stack does not list has no dataset.
+  const y = claimAt(noGrib, 54.5, 8.0, T0)!;
+  assert.equal(y.source, 'utcef');
+  assert.equal(datasetIdOfClaim(ctx, y, T0), undefined);
+  // The stack with no entry at all: nothing to map to.
+  assert.equal(datasetIdOfClaim(createResolveCtx(base, 50), u, T0), undefined);
+
+  // Legacy station: the stack's harmonic entry if any, else undefined.
+  const legacyOnly = createResolveCtx({ ...base, grib: undefined, utcef: undefined }, 50);
+  const st = claimAt(legacyOnly, 53.2, 5.2, T0);
+  assert.ok(st, 'legacy fixture claims at the probe point');
+  assert.equal(st.source, 'station');
+  assert.equal(datasetIdOfClaim(ctx, st, T0), 'ih');
+  assert.equal(datasetIdOfClaim(createResolveCtx({ ...base, datasetRank: () => stack.slice(0, 3) }, 50), st, T0), undefined);
 });

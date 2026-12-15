@@ -29,6 +29,7 @@ import {
   GribCurrentsData,
   GridSeries,
   TimeDependence,
+  TimeSlot,
   gribClaimSeries,
   gribSeriesInRange,
   gribSeriesSample,
@@ -102,6 +103,13 @@ export interface Layer {
   utcefMaxKm: number;
   /** True for a per-dataset stack layer, false for a type-rank (fallback) layer. */
   stack: boolean;
+  /**
+   * Stack layers only: the id of the stack entry (a manifest install id, or an
+   * `orphan:…` pseudo-dataset). Set once when the layers are built; never read
+   * on the probe path. Type-rank fallback layers have none — see
+   * `datasetIdOfClaim`.
+   */
+  datasetId?: string;
 }
 
 const NO_STACK: DatasetRankEntry[] = [];
@@ -158,6 +166,7 @@ export function orderedLayers(state: ApiState, maxStationKm: number): readonly L
       files: new Set(entry.files),
       utcefMaxKm: stackKm,
       stack: true,
+      datasetId: entry.id,
     });
   }
   for (const type of rank) layers.push({ type, utcefMaxKm: maxStationKm, stack: false });
@@ -483,6 +492,46 @@ function claimLoop(
     }
   }
   return null;
+}
+
+/**
+ * The dataset (stack entry id) a claim belongs to, for reporting (`/coverage`,
+ * `source=<id>`, instance grouping, ETags). Not on the probe path: it only
+ * reads ids that `orderedLayers()` set once when it built the layers.
+ *
+ * - A claim won by a stack layer: that layer's `datasetId`.
+ * - A claim won by a type-rank fallback layer: the first stack entry (in
+ *   priority order) of the same type whose files contain the answering file —
+ *   GRIB: the file of the series slot nearest `timeMs` (a series can mix
+ *   files of several datasets, so the slot answering at that time decides;
+ *   with interpolation the nearer of the two bracketing slots); UTCEF:
+ *   `station.file`.
+ * - Legacy harmonic station answered by the fallback layer: the legacy
+ *   dataset has no per-file provenance, so it maps to the first stack entry
+ *   of type `harmonic` if the stack has one, else `undefined`.
+ * - `undefined` when no stack entry owns the file (e.g. hand-built data with
+ *   no `file`, or a file no longer in the stack).
+ */
+export function datasetIdOfClaim(ctx: ResolveCtx, claim: Claim, timeMs: number): string | undefined {
+  if (claim.layer.datasetId !== undefined) return claim.layer.datasetId;
+  let file: string | undefined;
+  let type: SourceType;
+  if (claim.source === 'grib') {
+    type = 'grib2';
+    let best: TimeSlot | undefined;
+    for (const slot of claim.series.slots) if (!best || Math.abs(slot.time - timeMs) < Math.abs(best.time - timeMs)) best = slot;
+    file = best?.file;
+  } else if (claim.source === 'utcef') {
+    type = 'utcef';
+    file = claim.station.file;
+  } else {
+    type = 'harmonic';
+  }
+  for (const l of ctx.snapshot) {
+    if (!l.stack || l.type !== type || l.datasetId === undefined) continue;
+    if (type === 'harmonic' || (file !== undefined && l.files?.has(file))) return l.datasetId;
+  }
+  return undefined;
 }
 
 /** Which source answers at (lat, lon, t), without sampling it. */

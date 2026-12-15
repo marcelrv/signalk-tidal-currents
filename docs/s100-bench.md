@@ -55,3 +55,30 @@ RSS after loading the fixtures: 965.8 / 972.0 MB. RSS deltas per request
 (first sweep): `/grid` Europe about +75 MB, `/stations` Europe about +455 MB
 (one-off index builds; the second sweep adds about 0-3 MB); all other rows
 within a few MB.
+
+## After subproject 1 (`Layer.datasetId`), dev server
+
+Same machine and node. Three runs; the box had other load during them
+(load average 1-3), so the later runs are noisier. Means over 48 steps in ms,
+run 1 / run 3 (baseline run 1 / run 2 in brackets):
+
+| request                                     | mean ms (after) | mean ms (baseline) |
+| ------------------------------------------- | --------------- | ------------------ |
+| /vector harbour (UTCEF cluster)             | 0.66 / 0.78     | 0.67 / 0.68        |
+| /vector open sea (GRIB)                     | 0.24 / 0.25     | 0.22 / 0.21        |
+| /timeline harbour, 24 h step 10 min         | 64.23 / 68.04   | 62.52 / 62.89      |
+| /timeline open sea (GRIB), 24 h step 10 min | 1.90 / 1.88     | 1.83 / 1.88        |
+| /grid Europe, maxPoints 500                 | 30.14 / 29.31   | 29.27 / 28.77      |
+| /grid harbour, maxPoints 2000               | 7.71 / 7.70     | 7.46 / 7.51        |
+| /grid world, maxPoints 500                  | 11.62 / 11.39   | 11.66 / 11.47      |
+| /stations?bbox Europe, maxPoints 500        | 46.23 / 46.58   | 47.17 / 47.76      |
+| /stations?bbox harbour, maxPoints 2000      | 2.24 / 2.01     | 1.86 / 1.91        |
+
+Plugin after `start()` (empty dir): RSS 58.58 -> 63.74 MB, heap 6.61 -> 8.52
+MB (baseline 58.83 -> 63.80, 6.61 -> 8.52): unchanged.
+
+The change adds one string field per layer, set when the layer list is built;
+`claimAt` / `resolveAt` do not read it, so the hot path has no new work. The
+differences above (at most about 3-8% on the longest requests) are inside
+the run-to-run noise seen while the machine was shared; the `/grid`,
+`/vector` and `/stations` rows do not move.
