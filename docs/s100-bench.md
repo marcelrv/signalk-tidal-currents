@@ -116,3 +116,16 @@ after load, 62.26 after start, 62.26 after boot tick; heap 4.19, 6.56, 8.45,
 8.45. The tick adds nothing measurable on an empty data dir (no installs, and
 the catalog fetch fails offline); with real installs it would be larger, which
 is why it is now printed.
+
+## After subproject 4a (GRIB sampling engine), dev server
+
+One run, quiet box. `src/s100Sample.ts` is not imported by `index.ts` or
+`api.ts`; `resolve.ts` only gained an optional `td` argument on `claimAt`
+(passed straight to the loop that already took it). Means over 48 steps in ms
+(baseline run 1 / run 2 in brackets): `/vector` harbour 0.67 (0.67 / 0.68) and
+sea 0.23 (0.22 / 0.21); `/timeline` harbour 63.17 (62.52 / 62.89) and sea 1.86
+(1.83 / 1.88); `/grid` Europe 29.58 (29.27 / 28.77), harbour 7.57 (7.46 /
+7.51), world 10.90 (11.66 / 11.47); `/stations?bbox` Europe 45.97 (47.17 /
+47.76), harbour 1.88 (1.86 / 1.91). All inside run-to-run noise. Footprint:
+RSS 48.2 / 56.95 / 62.34 / 62.34 MB (before, after load, after start, after
+boot tick), heap 4.19 / 6.56 / 8.46 / 8.46 MB, `start()` 25.6 ms: unchanged.
