@@ -872,3 +872,19 @@ test('pipeS100Stream: a destination that stays open but never calls back is rele
   }
   await hooks.reset();
 });
+
+test('S-111: a subsurface S111Data.depth reaches the file as surfaceCurrentDepth with verticalDatum 3', { skip }, async () => {
+  const data = gridData();
+  data.depth = { kind: 'heightOrDepth', depth: 10, verticalDatum: 3 };
+  const bytes = await writeS111File(data);
+  const { openH5 } = await readerOf('hdf5');
+  const h5 = await openH5(bytes);
+  try {
+    const attrs = h5.file.get('/').attrs as Record<string, { value: unknown }>;
+    assert.equal(Number(attrs.surfaceCurrentDepth.value), 10);
+    assert.equal(Number(attrs.verticalDatum.value), 3);
+    assert.equal(Number(attrs.depthTypeIndex.value), 1);
+  } finally {
+    h5.close?.();
+  }
+});

@@ -759,3 +759,49 @@ test('a one-row grid reports a positive latitude spacing and keeps its row', asy
   assert.ok(g.spacing[1] > 0, 'positive latitude spacing');
   assert.ok(Math.abs(g.spacing[0] - 0.1) < 1e-9);
 });
+
+test('depth: the same depth with decimal scale noise is one depth', async () => {
+  // 0.30000000000000004 (raw 3, scale 1) vs 0.3 (raw 30, scale 2) differ as doubles but are one depth. The test
+  // encoder writes integer depths only, so the slot depths are set after loading.
+  const state = stateOf({ 'a.grb2': series(52.9, 4.9, 0.1, 7, [0, 1, 2], ramp(7, 0.2, 0.03), ramp(7, -0.1, 0.02)) });
+  const slots = state.grib!.get()!.series[0].slots;
+  slots[0].depth = 0.1 + 0.2;
+  slots[1].depth = 0.3;
+  slots[2].depth = 0.3;
+  const out = await sampleS111Grid(state, { box: W, ...WIN });
+  assert.equal((out.depth as { depth: number }).depth, 0.3);
+});
+
+test('depth: different depths in two series (files) are refused', async () => {
+  const files = {
+    'fine.grb2': atDepth(series(52.9, 4.9, 0.1, 7, [0, 1], ramp(7, 0.3, 0.02), ramp(7, 0.1, 0.01)), 10),
+    'coarse.grb2': series(52.0, 4.0, 0.5, 9, [0, 1], ramp(9, 1, 0.1), ramp(9, 0.5, 0.05)),
+  };
+  const state = stateOf(files, [
+    { id: 'fine', files: ['fine.grb2'] },
+    { id: 'coarse', files: ['coarse.grb2'] },
+  ]);
+  await assert.rejects(
+    sampleS111Grid(state, { box: box('4,52,8,56'), ...WIN }),
+    (e: unknown) => e instanceof S100RequestError && /depth/.test(e.message),
+  );
+});
+
+test('depth: a shadowed instance at another depth does not count', async () => {
+  const files = {
+    'fine.grb2': series(52.9, 4.9, 0.1, 11, [0, 1], ramp(11, 0.3, 0.02), ramp(11, 0.1, 0.01)),
+    // Entirely inside the fine grid (4.9..5.9 x 52.9..53.9): every node is owned by the higher dataset.
+    'coarse.grb2': atDepth(series(53.0, 5.0, 0.5, 2, [0, 1], ramp(2, 1, 0.1), ramp(2, 0.5, 0.05)), 10),
+  };
+  const state = stateOf(files, [
+    { id: 'fine', files: ['fine.grb2'] },
+    { id: 'coarse', files: ['coarse.grb2'] },
+  ]);
+  const out = await sampleS111Grid(state, { box: box('4.9,52.9,5.9,53.9'), ...WIN });
+  assert.deepEqual(
+    out.instances.map((i) => i.datasetId),
+    ['fine'],
+    'the shadowed instance is dropped',
+  );
+  assert.equal(out.depth, undefined);
+});

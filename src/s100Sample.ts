@@ -502,7 +502,7 @@ export async function sampleS111Grid(state: ApiState, req: S100SampleRequest, op
           await turn(false);
         }
       }
-      if (slotAny) planDepths.add(slot.depth);
+      if (slotAny) planDepths.add(Math.round(slot.depth * 1e6) / 1e6); // decimal scale noise (0.30000000000000004 vs 0.3) is one depth
       times.push(t);
       speeds.push(sp);
       directions.push(di);
