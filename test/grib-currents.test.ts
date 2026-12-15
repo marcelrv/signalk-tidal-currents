@@ -737,3 +737,24 @@ test("gribSeriesFor: a file subset that is a region's whole file set IS the cano
   assert.deepEqual(gribSeriesFor(data, new Set(['nope.grb2'])), []);
   assert.equal(gribSeriesFor(data), data.series);
 });
+
+test('a type-160 current with a missing or negative depth is skipped, depth 0 and 10 m are kept', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sk-tc-depth-'));
+  const write = (name: string, surfaceValue: number) =>
+    fs.writeFileSync(
+      path.join(dir, name),
+      encodeGrib2File([
+        { ...gridField(2, 0, 1), surfaceType: 160, surfaceValue },
+        { ...gridField(3, 0, 0), surfaceType: 160, surfaceValue },
+      ]),
+    );
+  write('missing.grb2', 0xffffffff); // raw "missing" depth
+  write('negative.grb2', 0x80000005); // sign-magnitude -5
+  write('zero.grb2', 0);
+  write('deep.grb2', 10);
+  const data = loadGribDir(dir)!;
+  const files = data.series.flatMap((s) => s.slots.map((sl) => `${sl.file}:${sl.depth}`)).sort();
+  // zero and deep share one valid time on one grid: the shallowest (surface) wins, so only zero survives.
+  assert.deepEqual(files, ['zero.grb2:0']);
+  assert.ok(data.warnings.some((w) => /missing\.grb2/.test(w)) && data.warnings.some((w) => /negative\.grb2/.test(w)));
+});

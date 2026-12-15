@@ -100,7 +100,8 @@ function isCurrentField(f: Grib2Field): boolean {
 /** Surface types acceptable as "the surface current": water surface or a depth below it. */
 function fieldDepth(f: Grib2Field): number | null {
   if (f.surfaceType === null || f.surfaceType === 1) return 0;
-  if (f.surfaceType === 160) return f.surfaceValue ?? 0; // depth below sea level, m
+  // Depth below sea level, m. A missing or negative depth is not a usable level (same rule as the water level): skipped.
+  if (f.surfaceType === 160) return f.surfaceValue !== null && f.surfaceValue >= 0 ? f.surfaceValue : null;
   return null;
 }
 
