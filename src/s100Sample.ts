@@ -19,7 +19,11 @@
  *   [-180, 180] (a node exactly on the antimeridian is written once, on the
  *   eastern-hemisphere side, as 180; with a plain box starting at -180 as -180).
  * - Times are the instance's own valid times (series slots) inside
- *   [start, end]; values are read straight from the slot, never interpolated
+ *   [start, end], plus the bracketing slots (the last slot at or before
+ *   `start`, the first at or after `end`) when the window lies within the
+ *   series, so a window between two slots still gets times that cover it.
+ *   There is no `step` parameter and no time interpolation here (that is for
+ *   the endpoint to add later); values are read straight from the slot, never interpolated
  *   (at a slot time `/vector` returns exactly that slot where both of its
  *   bracketing slots have a value). Speed is knots (slots hold m/s), direction
  *   degrees true TOWARD in [0, 360), 0 for a still current - as `/vector`.
@@ -32,16 +36,25 @@
  *   has a value (NaN in either component -> NaN). The resolver's fall-through
  *   to a station is never used to fill a node. Deviation from `/vector` in one
  *   corner: where a coastline node is NaN in this slot but defined in the next,
- *   `/vector` would answer from the next slot; here it stays FILL.
+ *   `/vector` would answer from the next slot; here it stays FILL. Likewise at
+ *   land nodes `/vector` can answer from a neighbouring corner through float
+ *   drift (weights ~1e-15) while the sampler writes FILL: deliberate (no arrows
+ *   on land), and parity tests must not include such nodes.
+ * - Budget: nodes x steps is computed BEFORE ownership, so it can over-count
+ *   fully shadowed stack datasets (one the higher-priority sources cover
+ *   completely still counts). A type-rank fallback layer whose series' files
+ *   all belong to earlier stack layers of the same geometry is left out of the
+ *   plan (it can only repeat them).
  */
 
 import * as path from 'node:path';
 
 import type { ApiState } from './api.js';
 import { BboxWrap, createResolveCtxForBox } from './bbox.js';
+import type { Grib2Grid } from './grib2.js';
 import { GridSeries, TimeDependence, bracketIndex, gribSeriesDefinedAt } from './gribcurrents.js';
 import { KNOTS_TO_MS } from './predict.js';
-import { CtxLayer, claimAt, datasetIdOfClaim, stationReachKm } from './resolve.js';
+import { CtxLayer, claimAt, stationReachKm } from './resolve.js';
 import { S100Dynamicity, S100Instance, S111Data, S111InstanceValues } from './s100Types.js';
 
 /** Default value budget: nodes x steps summed over all instances (about 40 MB of raw float32 pairs). */
@@ -147,13 +160,34 @@ interface Plan {
   slotIdx: number[];
 }
 
+/** Slots in [start, end] plus the bracketing ones (last at or before start, first at or after end) where the window overlaps the series. */
+function windowSlots(series: GridSeries, start: number, end: number): number[] {
+  const slots = series.slots;
+  const n = slots.length;
+  if (n === 0 || start > slots[n - 1].time || end < slots[0].time) return [];
+  let lo = -1;
+  let hi = n;
+  for (let i = 0; i < n; i++) {
+    if (slots[i].time <= start) lo = i;
+    if (slots[i].time >= end && hi === n) hi = i;
+  }
+  const out: number[] = [];
+  for (let i = Math.max(lo, 0); i < n && i <= Math.min(hi, n - 1); i++) out.push(i);
+  return out;
+}
+
 const nodesOf = (p: Plan): number => p.ks.length * p.rows;
 
 /** Output columns of one grid for a box: [stored index, longitude] sorted by longitude, split into regularly spaced runs. */
 function columnRuns(g: GridSeries['grid'], box: BboxWrap, stride: number): Array<{ k: number; lon: number }[]> {
   const found: { k: number; lon: number }[] = [];
+  const seenLon = new Set<number>();
   for (let k = 0; k < g.ni; k += stride) {
     const l360 = (((g.lon0 + k * g.di) % 360) + 360) % 360;
+    // A grid stored 0..360 (or -180..180) inclusive holds the wrap meridian twice: keep the first column.
+    const key = Math.round(l360 * 1e6) % 360_000_000;
+    if (seenLon.has(key)) continue;
+    seenLon.add(key);
     const rep = l360 > 180 ? l360 - 360 : l360;
     for (const part of box.parts) {
       let lon = rep;
@@ -181,16 +215,23 @@ function columnRuns(g: GridSeries['grid'], box: BboxWrap, stride: number): Array
 function plansFor(layers: readonly CtxLayer[], box: BboxWrap, stride: number, start: number, end: number): Plan[] {
   const plans: Plan[] = [];
   const seen = new Set<GridSeries>();
+  /** Files of the stack layers seen so far, per grid geometry (the grid object is shared per geometry). */
+  const stackFiles = new Map<Grib2Grid, Set<string>>();
   for (const layer of layers) {
     if (layer.type !== 'grib2') continue;
     for (const series of layer.series!) {
       // The same series object in a later layer can only claim what the earlier layer's copy did not claim: shadowed.
       if (seen.has(series)) continue;
       seen.add(series);
-      const slotIdx: number[] = [];
-      series.slots.forEach((s, i) => {
-        if (s.time >= start && s.time <= end) slotIdx.push(i);
-      });
+      // A fallback layer's merged series over files that stack layers of the same geometry already own repeats them.
+      const owned = stackFiles.get(series.grid);
+      if (!layer.stack && owned && series.files.every((f) => owned.has(f))) continue;
+      if (layer.stack) {
+        let set = stackFiles.get(series.grid);
+        if (!set) stackFiles.set(series.grid, (set = new Set()));
+        for (const f of series.files) set.add(f);
+      }
+      const slotIdx = windowSlots(series, start, end);
       if (slotIdx.length === 0) continue;
       const g = series.grid;
       const rowIdx: number[] = [];
@@ -222,7 +263,9 @@ function suggest(layers: readonly CtxLayer[], box: BboxWrap, stride: number, sta
   const suggestion: S100Suggestion = {};
   for (let p = 1; p <= 1 << 20; p *= 2) {
     if (p <= stride) continue;
-    if (valuesOf(plansFor(layers, box, p, start, end)) <= budget) {
+    const v = valuesOf(plansFor(layers, box, p, start, end));
+    if (v === 0) break; // a coarser stride only has fewer nodes
+    if (v <= budget) {
       suggestion.stride = p;
       break;
     }
@@ -325,26 +368,36 @@ export async function sampleS111Grid(state: ApiState, req: S100SampleRequest, op
 
     // Sea nodes of this source (defined in some slot): the rest is land and never written or claimed.
     const sea = new Uint8Array(nodes);
+    let work = 0;
     for (let r = 0; r < plan.rows; r++) {
       const la = lat(r);
-      for (let c = 0; c < cols; c++) if (gribSeriesDefinedAt(series, la, plan.lons[c])) sea[r * cols + c] = 1;
-      if ((r & 15) === 15) await turn(false);
+      for (let c = 0; c < cols; c++) {
+        if (gribSeriesDefinedAt(series, la, plan.lons[c])) sea[r * cols + c] = 1;
+        if (++work >= CHUNK_NODES) {
+          work = 0;
+          await turn(false);
+        }
+      }
     }
 
     let datasetId = layer.datasetId;
     const ownByKey = new Map<string, Uint8Array>();
     const td: TimeDependence = { timeDependent: false };
-    const matches = (claim: ReturnType<typeof claimAt>, la: number, lo: number, t: number): boolean => {
-      if (!claim || claim.layer !== layer || claim.source !== 'grib' || claim.series !== series) return false;
-      datasetId ??= datasetIdOfClaim(ctx, claim, la, lo, t);
-      return true;
+    const matches = (claim: ReturnType<typeof claimAt>): boolean =>
+      !!claim && claim.layer === layer && claim.source === 'grib' && claim.series === series;
+    /** Label of a fallback-layer instance, decided once from the slot that answered its first written node (as datasetIdOfClaim does). */
+    const labelFor = (file: string): string => {
+      for (const l of ctx.snapshot)
+        if (l.stack && l.type === 'grib2' && l.datasetId !== undefined && l.files?.has(file)) return l.datasetId;
+      return `grib:${path.basename(file)}`;
     };
-    const ownFor = (t: number): Uint8Array => {
+    const ownFor = async (t: number): Promise<Uint8Array> => {
       const key = rangeKeyAt(t);
       let own = ownByKey.get(key);
       if (!own) {
         counters.claimPasses++;
         own = new Uint8Array(nodes);
+        let claimed = 0;
         for (let r = 0; r < plan.rows; r++) {
           const la = lat(r);
           for (let c = 0; c < cols; c++) {
@@ -356,7 +409,11 @@ export async function sampleS111Grid(state: ApiState, req: S100SampleRequest, op
             }
             td.timeDependent = false;
             const claim = claimAt(ctx, la, plan.lons[c], t, td);
-            own[n] = td.timeDependent ? OWN_TD : matches(claim, la, plan.lons[c], t) ? OWN_YES : OWN_NO;
+            own[n] = td.timeDependent ? OWN_TD : matches(claim) ? OWN_YES : OWN_NO;
+            if (++claimed >= CHUNK_NODES) {
+              claimed = 0;
+              await turn(false);
+            }
           }
         }
         ownByKey.set(key, own);
@@ -372,7 +429,7 @@ export async function sampleS111Grid(state: ApiState, req: S100SampleRequest, op
       await turn(true);
       const slot = series.slots[si];
       const t = slot.time;
-      const own = ownFor(t);
+      const own = await ownFor(t);
       const sp = new Float32Array(nodes).fill(NaN);
       const di = new Float32Array(nodes).fill(NaN);
       let chunk = 0;
@@ -385,7 +442,7 @@ export async function sampleS111Grid(state: ApiState, req: S100SampleRequest, op
           if (o === OWN_NO) continue;
           if (o === OWN_TD) {
             td.timeDependent = false;
-            o = matches(claimAt(ctx, la, plan.lons[c], t, td), la, plan.lons[c], t) ? OWN_YES : OWN_NO;
+            o = matches(claimAt(ctx, la, plan.lons[c], t, td)) ? OWN_YES : OWN_NO;
             if (o === OWN_NO) continue;
           }
           const idx = rowBase + plan.ks[c];
@@ -397,6 +454,7 @@ export async function sampleS111Grid(state: ApiState, req: S100SampleRequest, op
           di[n] = ms > 1e-6 ? (((Math.atan2(u, v) * RAD2DEG) % 360) + 360) % 360 : 0;
           counters.samples++;
           any = true;
+          datasetId ??= labelFor(slot.file);
         }
         chunk += cols;
         if (chunk >= CHUNK_NODES) {
@@ -410,7 +468,7 @@ export async function sampleS111Grid(state: ApiState, req: S100SampleRequest, op
     }
     if (!any) continue; // shadowed by higher-priority sources (or all land) over the whole window
     instances.push({
-      datasetId: datasetId ?? `grib:${path.basename(series.files[0] ?? 'unknown')}`,
+      datasetId: datasetId!,
       dataDynamicity: S100Dynamicity.HydrodynamicForecast,
       times,
       grid: {

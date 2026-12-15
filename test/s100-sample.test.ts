@@ -15,6 +15,7 @@ import { createGribSource } from '../dist/gribcurrents.js';
 import { S100BudgetError, S100RequestError, S100SampleCounters, sampleS111Grid } from '../dist/s100Sample.js';
 import { S100Instance, S111Data, instanceNodes } from '../dist/s100Types.js';
 import { createUtcefSource } from '../dist/utcef.js';
+import { EncodeField } from './grib2-testutil.js';
 import { HOUR, T0, gribDirOf, uvFields, writeUtcefDir } from './grid-testutil.js';
 
 const box = (raw: string): BboxWrap => {
@@ -28,8 +29,8 @@ const ramp = (n: number, a: number, b: number): number[] =>
   Array.from({ length: n * n }, (_, k) => a + (k % n) * 0.05 + Math.floor(k / n) * b);
 
 /** u/v fields for the given forecast hours of one n x n grid. */
-function series(la1: number, lo1: number, d: number, n: number, hours: number[], u: number[], v: number[]) {
-  return hours.flatMap((h) => uvFields(la1, lo1, d, n, { u, v, forecastHours: h }));
+function series(la1: number, lo1: number, d: number, n: number, hours: number[], u: number[], v: number[], refTime = T0) {
+  return hours.flatMap((h) => uvFields(la1, lo1, d, n, { u, v, forecastHours: h, refTime }));
 }
 
 const hoursTo = (n: number): number[] => Array.from({ length: n }, (_, h) => h);
@@ -389,11 +390,11 @@ test('cost: a new range key re-claims all nodes once; partially defined nodes ar
   assert.ok(!Number.isNaN(out.values[0].speeds[0][12]));
   assert.ok(Number.isNaN(out.values[0].speeds[1][12]));
   assertMatchesVector(state, out);
-  // A: one range key; B: two (A in range / out of range); the type-rank fallback layer's merged series (shadowed, dropped): two.
+  // A: one range key; B: two (A in range / out of range); the type-rank fallback layer's merged series is left out of the plan (its files belong to the stack layers).
   // Far below nodes x times (25 x 11 = 275), flagged nodes re-claimed per step.
-  assert.equal(counters.claimPasses, 5);
+  assert.equal(counters.claimPasses, 3);
   assert.ok(counters.claims < 275, `claims ${counters.claims}`);
-  assert.ok(counters.claims > 5 * 25, `claims ${counters.claims}`);
+  assert.ok(counters.claims > 3 * 25, `claims ${counters.claims}`);
 });
 
 test('source=<id> answers wherever that dataset has a value; request errors', async () => {
@@ -427,4 +428,176 @@ test('source=<id> answers wherever that dataset has a value; request errors', as
   await assert.rejects(sampleS111Grid(state, { box: bx, start: T0 + 99 * HOUR, end: T0 + 100 * HOUR }), S100RequestError);
   await assert.rejects(sampleS111Grid(state, { box: bx, start: T0 + HOUR, end: T0 }), S100RequestError);
   await assert.rejects(sampleS111Grid({ ...state, grib: null }, { box: bx, ...WIN }), S100RequestError);
+});
+
+const MIN = 60_000;
+
+test('claim pass and sea pass yield inside a step (fake clock)', async () => {
+  const n = 60; // 3600 nodes > one chunk
+  const state = stateOf({ 'a.grb2': series(10, 4, 0.1, n, [0], ramp(n, 0.3, 0.001), ramp(n, 0.1, 0.001)) }, [
+    { id: 'dsA', files: ['a.grb2'] },
+  ]);
+  let ticks = 0;
+  let running = true;
+  const tick = () => {
+    if (!running) return;
+    ticks++;
+    setImmediate(tick);
+  };
+  setImmediate(tick);
+  let clock = 0;
+  await sampleS111Grid(state, { box: box('4,10,10,16'), ...WIN }, { yieldMs: 20, now: () => (clock += 100) });
+  running = false;
+  // sea pass 1 + claim pass 1 + step 1 + in-step chunk 1 (the claim pass used to run in one block)
+  assert.ok(ticks >= 4, `ticks ${ticks}`);
+});
+
+test('a grid stored 0..360 / -180..180 inclusive keeps one column on the wrap meridian and stays one instance', async () => {
+  const wide = (lo1: number): EncodeField[] =>
+    [2, 3].map((param) => ({
+      param,
+      refTime: T0,
+      forecastHours: 0,
+      la1: 0,
+      lo1,
+      dLat: 10,
+      dLon: 10,
+      ni: 37,
+      nj: 3,
+      values: Array.from({ length: 37 * 3 }, (_, k) => 0.2 + (k % 37) * 0.01 + (param === 3 ? 0.1 : 0)),
+    }));
+  for (const lo1 of [0, -180]) {
+    const state = stateOf({ 'w.grb2': wide(lo1) }, [{ id: 'W', files: ['w.grb2'] }]);
+    const out = await sampleS111Grid(state, { box: box('-180,0,180,20'), start: T0, end: T0 });
+    assert.equal(out.instances.length, 1, `lo1=${lo1}`);
+    const g = out.instances[0].grid!;
+    assert.equal(g.columns, 36);
+    assert.equal(g.origin[0], -170);
+    assert.equal(g.rows, 3);
+    assert.equal(assertMatchesVector(state, out), 36 * 3);
+  }
+});
+
+test('budget: a fallback layer repeating stack datasets of one geometry is not counted; shadowed stack datasets still are', async () => {
+  const files = {
+    'a.grb2': series(52.9, 4.9, 0.1, 4, [0, 1, 2], ramp(4, 0.4, 0.1), ramp(4, 0.1, 0.1)),
+    'b.grb2': series(52.9, 4.9, 0.1, 4, [0, 1, 2], ramp(4, 0.9, 0.1), ramp(4, 0.3, 0.1)),
+  };
+  const state = stateOf(files, [
+    { id: 'A', files: ['a.grb2'] },
+    { id: 'B', files: ['b.grb2'] },
+  ]);
+  const counters = newCounters();
+  const out = await sampleS111Grid(state, { box: box('4.9,52.9,5.2,53.2'), ...WIN }, { budget: 96, counters });
+  assert.equal(counters.values, 96); // A and B (16 nodes x 3 steps each); the merged fallback series is left out
+  assert.deepEqual(
+    out.instances.map((i) => i.datasetId),
+    ['A'],
+  ); // B is fully shadowed: counted in the budget, dropped from the output
+});
+
+test('stride suggestion never points at a stride with no nodes', async () => {
+  const state = stateOf({ 'a.grb2': series(52.0, 4.0, 0.1, 9, hoursTo(12), ramp(9, 0.3, 0.02), ramp(9, 0.1, 0.01)) }, [
+    { id: 'dsA', files: ['a.grb2'] },
+  ]);
+  const req = { box: box('4.3,52.3,4.5,52.5'), start: T0, end: T0 + 12 * HOUR }; // indices 3..5: 9 nodes
+  await assert.rejects(
+    sampleS111Grid(state, req, { budget: 5 }),
+    (e: S100BudgetError) => e.values === 108 && e.suggestion.stride === undefined,
+  );
+  await assert.rejects(sampleS111Grid(state, req, { budget: 20 }), (e: S100BudgetError) => e.suggestion.stride === 2);
+});
+
+test('a fallback instance is labelled from its answering file, grib:<basename> when no stack entry owns it', async () => {
+  const state = stateOf({ 'a.grb2': series(52.9, 4.9, 0.1, 3, [0, 1], ramp(3, 0.4, 0.1), ramp(3, 0.1, 0.1)) });
+  const out = await sampleS111Grid(state, { box: W, ...WIN });
+  assert.deepEqual(
+    out.instances.map((i) => i.datasetId),
+    ['grib:a.grb2'],
+  );
+  // A stack entry that owns the file names it even for the type-rank layer.
+  const other = stateOf(
+    {
+      'a.grb2': series(52.9, 4.9, 0.1, 3, [0, 1], ramp(3, 0.4, 0.1), ramp(3, 0.1, 0.1)),
+      'z.grb2': series(10, 10, 0.1, 3, [0], ramp(3, 1, 0), ramp(3, 1, 0)),
+    },
+    [{ id: 'Z', files: ['z.grb2'] }],
+  );
+  const out2 = await sampleS111Grid(other, { box: W, ...WIN });
+  assert.deepEqual(
+    out2.instances.map((i) => i.datasetId),
+    ['grib:a.grb2'],
+  );
+});
+
+test('times include the bracketing slots when the window lies between slots', async () => {
+  const state = stateOf({ 'a.grb2': series(52.0, 4.0, 0.1, 4, hoursTo(4), ramp(4, 0.3, 0.02), ramp(4, 0.1, 0.01)) }, [
+    { id: 'dsA', files: ['a.grb2'] },
+  ]);
+  const bx = box('4,52,4.3,52.3');
+  const between = await sampleS111Grid(state, { box: bx, start: T0 + HOUR + 10 * MIN, end: T0 + HOUR + 50 * MIN });
+  assert.deepEqual(between.instances[0].times, [T0 + HOUR, T0 + 2 * HOUR]);
+  const exact = await sampleS111Grid(state, { box: bx, start: T0 + HOUR, end: T0 + 2 * HOUR });
+  assert.deepEqual(exact.instances[0].times, [T0 + HOUR, T0 + 2 * HOUR]);
+  const wide = await sampleS111Grid(state, { box: bx, start: T0 - 5 * HOUR, end: T0 + 10 * HOUR });
+  assert.equal(wide.instances[0].times.length, 4);
+});
+
+test('handover with slot times off a common hour grid: horizon + 30 min slack', async () => {
+  const mk = (offsetMin: number) =>
+    stateOf(
+      {
+        'a.grb2': series(52.9, 4.9, 0.1, 3, hoursTo(25), ramp(3, 0.4, 0.1), ramp(3, 0.1, 0.1)),
+        'b.grb2': series(52.9, 4.9, 0.1, 3, hoursTo(30), ramp(3, 0.9, 0.1), ramp(3, 0.3, 0.1), T0 + offsetMin * MIN),
+      },
+      [
+        { id: 'A', files: ['a.grb2'] },
+        { id: 'B', files: ['b.grb2'] },
+      ],
+    );
+  for (const [offset, bOwnsFirstAfter] of [
+    [20, 25], // B slot at 24h20 is within A's last + 30 min: A still answers, B is FILL; B owns 25h20
+    [31, 24], // B slot at 24h31 is past the slack: B owns it
+  ]) {
+    const state = mk(offset);
+    const out = await sampleS111Grid(state, { box: box('4.9,52.9,5.1,53.1'), start: T0, end: T0 + 40 * HOUR });
+    const b = out.instances.find((i) => i.datasetId === 'B')!;
+    b.times.forEach((t, i) => {
+      const owned = !Number.isNaN(out.values[out.instances.indexOf(b)].speeds[i][0]);
+      assert.equal(owned, t >= T0 + bOwnsFirstAfter * HOUR, `offset ${offset} min, t=${(t - T0) / MIN} min`);
+    });
+    assertMatchesVector(state, out);
+  }
+});
+
+test('a single-slot series keeps its 2 h slack: the lower dataset is FILL until it ends', async () => {
+  const state = stateOf(
+    {
+      'a.grb2': series(52.9, 4.9, 0.1, 3, [0], ramp(3, 0.4, 0.1), ramp(3, 0.1, 0.1)),
+      'b.grb2': series(52.9, 4.9, 0.1, 3, hoursTo(7), ramp(3, 0.9, 0.1), ramp(3, 0.3, 0.1)),
+    },
+    [
+      { id: 'A', files: ['a.grb2'] },
+      { id: 'B', files: ['b.grb2'] },
+    ],
+  );
+  const out = await sampleS111Grid(state, { box: box('4.9,52.9,5.1,53.1'), ...WIN });
+  const [a, b] = out.instances;
+  assert.deepEqual(a.times, [T0]);
+  b.times.forEach((t, i) => assert.equal(!Number.isNaN(out.values[1].speeds[i][0]), t > T0 + 2 * HOUR, `t=${(t - T0) / HOUR} h`));
+  assertMatchesVector(state, out);
+});
+
+test('UTCEF ranked above GRIB (preferGrib false): the nodes it claims are FILL', async () => {
+  const dir = writeUtcefDir({ 's.utcef': [['S1', 52.9, 4.9]] });
+  const state = stateOf({ 'a.grb2': series(52.9, 4.9, 0.1, 8, [0, 1], ramp(8, 0.4, 0.05), ramp(8, 0.1, 0.05)) }, undefined, {
+    utcef: createUtcefSource(dir, 0),
+    preferGrib: false,
+  });
+  const out = await sampleS111Grid(state, { box: box('4.9,52.9,5.6,53.6'), ...WIN });
+  const sp = out.values[0].speeds[0];
+  assert.ok(Number.isNaN(sp[0]), 'next to the station');
+  assert.ok(!Number.isNaN(sp[sp.length - 1]), 'far corner is beyond the station reach');
+  assert.equal(resolveVector(state, 52.9, 4.9, T0)?.source, 'utcef');
+  assertMatchesVector(state, out);
 });
