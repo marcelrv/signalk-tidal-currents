@@ -271,8 +271,8 @@ class StreamImpl implements S100FileStream {
   /** Read the whole file into one exact-size array (the convenience wrappers). */
   async readAll(): Promise<Uint8Array> {
     clearTimeout(this.stallTimer);
-    const out = new Uint8Array(this.size); // standalone: byteOffset 0, exact length
     try {
+      const out = new Uint8Array(this.size); // standalone: byteOffset 0, exact length; an allocation failure takes the cleanup path
       const fh = await this.handle();
       if (this.finished) throw this.err ?? new Error('S-100 stream destroyed');
       while (this.pos < this.size) {
