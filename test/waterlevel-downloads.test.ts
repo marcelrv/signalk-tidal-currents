@@ -11,7 +11,7 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 
 import { computeInstallStatus } from '../dist/datasetStatus.js';
-import { createDownloadEngine, selectorsOverlap, DownloadEngine } from '../dist/downloads.js';
+import { createDownloadEngine, selectorsOverlap, separationDirName, DownloadEngine } from '../dist/downloads.js';
 import { installStillNeeded } from '../dist/waterLevelCompanions.js';
 import { ManifestInstall, readManifest, upsertInstall, writeManifestAtomic } from '../dist/manifest.js';
 import { listDataFilesRecursive } from '../dist/utcef.js';
@@ -91,7 +91,7 @@ test('a datum-separation grid installs per file as <sourceId>:<filename> under w
     assert.equal(install.id, 'sep-grids:B_native_to_lat.grb2');
     assert.equal(install.filename, 'B_native_to_lat.grb2');
     assert.equal(install.origin, 'dependency');
-    assert.deepEqual(install.files, ['waterlevel/datum/sep-grids/B_native_to_lat.grb2']);
+    assert.deepEqual(install.files, [`waterlevel/datum/${separationDirName('sep-grids')}/B_native_to_lat.grb2`]);
     assert.equal(install.sha256, (sep.files[0] as any).sha256);
     assert.ok(fs.existsSync(path.join(root, install.files[0])));
     assert.equal(done.resultInstallId, install.id);
@@ -422,7 +422,10 @@ test('grids of two separation sources with the same filename do not share a file
       .installs.filter((i) => i.type === 'grib2-datum-separation')
       .flatMap((i) => i.files)
       .sort();
-    assert.deepEqual(files, ['waterlevel/datum/sep-grids/B_native_to_lat.grb2', 'waterlevel/datum/sep-other/B_native_to_lat.grb2']);
+    assert.deepEqual(files, [
+      `waterlevel/datum/${separationDirName('sep-grids')}/B_native_to_lat.grb2`,
+      `waterlevel/datum/${separationDirName('sep-other')}/B_native_to_lat.grb2`,
+    ]);
     for (const f of files) assert.ok(fs.existsSync(path.join(root, f)));
   });
 });
@@ -452,7 +455,7 @@ test('a refresh of a grid recorded under the old flat layout moves it to the per
     const j = s.engine.start('sep-grids', { filename: 'B_native_to_lat.grb2' }, { refresh: true });
     assert.equal((await finish(s.engine, j.id)).state, 'done');
     const [i] = readManifest(s.manifestPath).installs;
-    assert.deepEqual(i.files, ['waterlevel/datum/sep-grids/B_native_to_lat.grb2']);
+    assert.deepEqual(i.files, [`waterlevel/datum/${separationDirName('sep-grids')}/B_native_to_lat.grb2`]);
     assert.ok(!fs.existsSync(path.join(s.root, old)));
   });
 });
@@ -460,7 +463,7 @@ test('a refresh of a grid recorded under the old flat layout moves it to the per
 test('a refresh whose download fails its hash leaves the last good copy and the manifest untouched', async () => {
   await withServer(async (baseUrl) => {
     const s = setup(baseUrl); // fixture hash is a placeholder: the served bytes never match it
-    const good = 'waterlevel/datum/sep-grids/B_native_to_lat.grb2';
+    const good = `waterlevel/datum/${separationDirName('sep-grids')}/B_native_to_lat.grb2`;
     fs.mkdirSync(path.dirname(path.join(s.root, good)), { recursive: true });
     fs.writeFileSync(path.join(s.root, good), 'GOOD');
     const install: ManifestInstall = {
@@ -528,4 +531,69 @@ test('the "datum" region directory remap ignores case', async () => {
       i.files.join(),
     );
   });
+});
+
+test('separation folders of ids that sanitize alike stay apart', () => {
+  assert.notEqual(separationDirName('a/b'), separationDirName('a-b'));
+  assert.notEqual(separationDirName('a b'), separationDirName('a?b'));
+  assert.equal(separationDirName('sep-grids'), separationDirName('sep-grids'));
+  assert.match(separationDirName('../x'), /^[A-Za-z0-9._-]+$/);
+});
+
+test('a discarded refresh publishes nothing: a file already at the target stays untouched, and no .part is left', async () => {
+  await withServer(async (baseUrl) => {
+    const s = setup(baseUrl);
+    unhash(s.doc);
+    const target = path.join(s.root, 'waterlevel/datum', separationDirName('sep-grids'), 'B_native_to_lat.grb2');
+    fs.mkdirSync(path.dirname(target), { recursive: true });
+    fs.writeFileSync(target, 'HAND');
+    // No install exists: a refresh of it is discarded.
+    const j = s.engine.start('sep-grids', { filename: 'B_native_to_lat.grb2' }, { refresh: true });
+    assert.equal((await finish(s.engine, j.id)).state, 'done');
+    assert.equal(fs.readFileSync(target, 'utf8'), 'HAND');
+    assert.ok(!fs.existsSync(`${target}.part`));
+    assert.deepEqual(readManifest(s.manifestPath).installs, []);
+  });
+});
+
+test('a symlinked folder inside the managed tree cannot carry a download out of it', async () => {
+  await withServer(async (baseUrl) => {
+    const s = setup(baseUrl);
+    const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'signalk-tidal-outside-'));
+    fs.mkdirSync(path.join(s.root, 'waterlevel'), { recursive: true });
+    try {
+      fs.symlinkSync(outside, path.join(s.root, 'waterlevel', 'A'), 'dir');
+    } catch {
+      return; // no symlinks here
+    }
+    const j = s.engine.start('cur-wl', { region_id: 'A' });
+    const done = await finish(s.engine, j.id);
+    assert.equal(done.state, 'error');
+    assert.match(done.error ?? '', /resolves outside/);
+    assert.deepEqual(fs.readdirSync(outside), []);
+  });
+});
+
+test('cancelling a queued job leaves nothing behind and it never runs', async () => {
+  await withServer(async (baseUrl, hits) => {
+    const s = setup(baseUrl);
+    const first = s.engine.start('cur-wl', { region_id: 'A' });
+    const second = s.engine.start('cur-wl', { region_id: 'B' });
+    s.engine.cancel(second.id);
+    assert.equal((await finish(s.engine, first.id)).state, 'done');
+    assert.equal(s.engine.get(second.id)!.error, 'cancelled');
+    assert.ok(!hits.some((h) => h.includes('/B_')), hits.join());
+    assert.deepEqual(
+      readManifest(s.manifestPath).installs.map((i) => i.id),
+      ['cur-wl:A:forecast'],
+    );
+  });
+});
+
+test('listDataFilesRecursive skips a top-level folder whatever its case', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'signalk-tidal-skip-'));
+  fs.mkdirSync(path.join(root, 'WaterLevel'));
+  fs.writeFileSync(path.join(root, 'WaterLevel', 'a.grb2'), 'x');
+  fs.writeFileSync(path.join(root, 'b.grb2'), 'x');
+  assert.deepEqual(listDataFilesRecursive(root, /\.grb2$/, 4, ['waterlevel']), ['b.grb2']);
 });

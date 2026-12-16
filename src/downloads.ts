@@ -272,8 +272,10 @@ function fillTemplate(template: string, ymd: string, hh: string, forecastHour: n
 }
 
 /** A separation grid's `filename` becomes a path under waterlevel/datum/: no traversal, no absolute or backslash path. */
-function safeSegment(name: string): string {
-  return name.replace(/[^A-Za-z0-9._-]+/g, '-').replace(/^\.+$/, '_');
+/** Folder name for one separation source: readable, and collision-resistant (distinct ids that sanitize alike stay apart). */
+export function separationDirName(sourceId: string): string {
+  const readable = sourceId.replace(/[^A-Za-z0-9._-]+/g, '-').replace(/^\.+$/, '_');
+  return `${readable}-${crypto.createHash('sha256').update(sourceId).digest('hex').slice(0, 8)}`;
 }
 
 function assertSafeFilename(name: string | undefined): void {
@@ -367,17 +369,47 @@ function rejectHashMismatch(partPath: string, url: string, expected: string | un
 /**
  * Resolves `relName` under the data dir and refuses unless it stays inside
  * `subdir` (catalog-supplied ids and filenames must not steer a write elsewhere).
+ * The folders are then created and the REAL parent is checked against the real
+ * `subdir`, so a symlink inside the tree cannot carry the write out of it (the
+ * data root itself may be a symlink: both sides are resolved).
  */
-function containedTarget(dataDir: string, subdir: string, relName: string): string {
+function prepareTarget(dataDir: string, subdir: string, relName: string): string {
   const root = path.resolve(dataDir, subdir);
   const target = path.resolve(dataDir, relName);
   if (target === root || !target.startsWith(root + path.sep)) {
     throw new Error(`refusing to write "${relName}": outside ${subdir}/`);
   }
+  fs.mkdirSync(root, { recursive: true });
+  fs.mkdirSync(path.dirname(target), { recursive: true });
+  const realRoot = fs.realpathSync(root);
+  const realParent = fs.realpathSync(path.dirname(target));
+  if (realParent !== realRoot && !realParent.startsWith(realRoot + path.sep)) {
+    throw new Error(`refusing to write "${relName}": resolves outside ${subdir}/`);
+  }
   return target;
 }
 
-/** Streams one FTP URL into `<target>.part`, then hashes and renames it into place on success. */
+/** A downloaded file waiting to be published: it is renamed into place only once the install is known to be wanted. */
+interface StagedFile {
+  part: string;
+  target: string;
+}
+
+function discardStaged(staged: StagedFile[]): void {
+  for (const f of staged) {
+    try {
+      fs.unlinkSync(f.part);
+    } catch {
+      /* best effort */
+    }
+  }
+}
+
+function publishStaged(staged: StagedFile[]): void {
+  for (const f of staged) fs.renameSync(f.part, f.target);
+}
+
+/** Streams one FTP URL into `<target>.part` and hashes it (the caller publishes it, see downloadOne). */
 async function downloadOneFtp(
   url: string,
   target: string,
@@ -446,11 +478,10 @@ async function downloadOneFtp(
   const sha256 = hash.digest('hex');
   const size = fs.statSync(partPath).size;
   rejectHashMismatch(partPath, url, expectedSha256, sha256);
-  fs.renameSync(partPath, target);
   return { sha256, size };
 }
 
-/** Streams one URL into `<target>.part`, hashing incrementally; renames into place on success. */
+/** Streams one URL into `<target>.part`, hashing incrementally. The staged file is NOT published: the caller renames it into place once the install is known to be wanted. */
 async function downloadOne(
   url: string,
   target: string,
@@ -500,7 +531,6 @@ async function downloadOne(
 
   const sha256 = hash.digest('hex');
   rejectHashMismatch(partPath, url, expectedSha256, sha256);
-  fs.renameSync(partPath, target);
   return { sha256, size };
 }
 
@@ -535,14 +565,18 @@ export function createDownloadEngine(opts: DownloadEngineOptions): DownloadEngin
   /**
    * Records `install` unless it must be discarded: a refresh whose install
    * was deleted meanwhile, or a companion/dependency whose reason to exist
-   * is gone (`keepInstall`). A discarded install's files are removed. An
-   * install that already exists is always kept. Returns whether it was kept.
+   * is gone (`keepInstall`). The downloaded files are still staged (`.part`)
+   * at this point: a discarded install only loses those, and nothing already
+   * on disk is touched. They are published (renamed into place) only once the
+   * install is kept. An install that already exists is always kept. Returns
+   * whether it was kept.
    */
   function commitInstall(
     job: DownloadJob,
     install: ManifestInstall,
     manifest: InstallManifest,
     previous: ManifestInstall | undefined,
+    staged: StagedFile[],
   ): boolean {
     const origin = resolveOrigin(previous, origins.get(job.id));
     if (origin) install.origin = origin;
@@ -550,15 +584,15 @@ export function createDownloadEngine(opts: DownloadEngineOptions): DownloadEngin
       const discard =
         job.refresh === true || (origin !== undefined && opts.keepInstall !== undefined && !opts.keepInstall(install, manifest));
       if (discard) {
-        for (const relName of install.files) {
-          try {
-            fs.unlinkSync(path.join(opts.dataDir, relName));
-          } catch {
-            /* best effort */
-          }
-        }
+        discardStaged(staged);
         return false;
       }
+    }
+    try {
+      publishStaged(staged);
+    } catch (e) {
+      discardStaged(staged);
+      throw e;
     }
     writeManifestAtomic(opts.manifestPath, upsertInstall(manifest, keepAutoUpdateChoice(manifest.installs, install)));
     job.resultInstallId = install.id;
@@ -588,45 +622,52 @@ export function createDownloadEngine(opts: DownloadEngineOptions): DownloadEngin
       // A single sha256 is only meaningful when there's exactly one file.
       let sha256: string | undefined;
       const names: string[] = [];
+      const staged: StagedFile[] = [];
       let sizeBytes = 0;
-      for (const file of staticFiles) {
-        const url = resolveStaticUrl(file, opts.catalogUrl);
-        if (!url) throw new Error(`file "${file.filename}" has no url and none could be derived`);
-        // file.filename may itself carry a catalog-supplied region path
-        // (e.g. "regions/europe/netherlands.utcef") — always forward-slash
-        // joined here regardless of platform, same reasoning as regionDir
-        // below.
-        // Separation grids get a per-source folder: two sources may ship the same filename.
-        const relName = perFile ? `${subdir}/${safeSegment(source.id)}/${file.filename}` : `${subdir}/${file.filename}`;
-        const target = containedTarget(opts.dataDir, subdir, relName);
-        // `total` is the SAME constant Content-Length on every chunk callback
-        // (see downloadOne) — only fold it into job.totalBytes once per file,
-        // or it inflates by (chunk count × file size) and the progress
-        // percentage stays near 0 until the download is already done.
-        let totalCounted = false;
-        const result = await downloadOne(
-          url,
-          target,
-          (delta, total) => {
-            job.bytes += delta;
-            if (total !== null && !totalCounted) {
-              job.totalBytes = (job.totalBytes ?? 0) + total;
-              totalCounted = true;
-            }
-            notify(job, true);
-          },
-          controller.signal,
-          file.sha256,
-        );
-        // No integrity hash provided by the catalog for this file — skip
-        // verification rather than failing (covers the observed real-world
-        // catalog gap where some static utcef entries omit both url/sha256).
-        names.push(relName);
-        sizeBytes += result.size;
-        // Record the hash only when there's exactly one file AND the catalog
-        // actually declared one to verify against — a locally-computed hash
-        // the catalog never asserted isn't a fact worth persisting.
-        if (staticFiles.length === 1 && file.sha256) sha256 = result.sha256;
+      try {
+        for (const file of staticFiles) {
+          const url = resolveStaticUrl(file, opts.catalogUrl);
+          if (!url) throw new Error(`file "${file.filename}" has no url and none could be derived`);
+          // file.filename may itself carry a catalog-supplied region path
+          // (e.g. "regions/europe/netherlands.utcef") — always forward-slash
+          // joined here regardless of platform, same reasoning as regionDir
+          // below.
+          // Separation grids get a per-source folder: two sources may ship the same filename.
+          const relName = perFile ? `${subdir}/${separationDirName(source.id)}/${file.filename}` : `${subdir}/${file.filename}`;
+          const target = prepareTarget(opts.dataDir, subdir, relName);
+          // `total` is the SAME constant Content-Length on every chunk callback
+          // (see downloadOne) — only fold it into job.totalBytes once per file,
+          // or it inflates by (chunk count × file size) and the progress
+          // percentage stays near 0 until the download is already done.
+          let totalCounted = false;
+          const result = await downloadOne(
+            url,
+            target,
+            (delta, total) => {
+              job.bytes += delta;
+              if (total !== null && !totalCounted) {
+                job.totalBytes = (job.totalBytes ?? 0) + total;
+                totalCounted = true;
+              }
+              notify(job, true);
+            },
+            controller.signal,
+            file.sha256,
+          );
+          // No integrity hash provided by the catalog for this file — skip
+          // verification rather than failing (covers the observed real-world
+          // catalog gap where some static utcef entries omit both url/sha256).
+          names.push(relName);
+          staged.push({ part: `${target}.part`, target });
+          sizeBytes += result.size;
+          // Record the hash only when there's exactly one file AND the catalog
+          // actually declared one to verify against — a locally-computed hash
+          // the catalog never asserted isn't a fact worth persisting.
+          if (staticFiles.length === 1 && file.sha256) sha256 = result.sha256;
+        }
+      } catch (e) {
+        discardStaged(staged);
+        throw e;
       }
       const install: ManifestInstall = {
         id: wanted ? `${source.id}:${wanted.filename}` : source.id,
@@ -641,7 +682,7 @@ export function createDownloadEngine(opts: DownloadEngineOptions): DownloadEngin
       if (wanted) install.filename = wanted.filename;
       const manifest = readManifest(opts.manifestPath);
       const previousStatic = manifest.installs.find((i) => i.id === install.id);
-      if (commitInstall(job, install, manifest, previousStatic) && perFile && previousStatic) {
+      if (commitInstall(job, install, manifest, previousStatic, staged) && perFile && previousStatic) {
         // A grid installed under an older layout: drop the superseded copy once the new one is in place.
         for (const relName of previousStatic.files) {
           if (names.includes(relName)) continue;
@@ -722,10 +763,12 @@ export function createDownloadEngine(opts: DownloadEngineOptions): DownloadEngin
 
     let chosen: { ymd: string; hh: string; iso: string } | null = null;
     let names: string[] = [];
+    let staged: StagedFile[] = [];
     let sizeBytes = 0;
     let lastNotFoundError: unknown = null;
     for (const candidate of cycleCandidates) {
       names = [];
+      staged = [];
       sizeBytes = 0;
       job.bytes = 0;
       job.totalBytes = null;
@@ -738,7 +781,7 @@ export function createDownloadEngine(opts: DownloadEngineOptions): DownloadEngin
           seenUrls.add(url);
           const filename = `${source.id}_${regionTag}_${candidate.ymd}${candidate.hh}_f${pad3(hour)}${path.extname(new URL(url).pathname) || '.grb2'}`;
           const relName = `${subdir}/${regionDir}/${filename}`;
-          const target = containedTarget(opts.dataDir, subdir, relName);
+          const target = prepareTarget(opts.dataDir, subdir, relName);
           // Same fix as the static-file branch above: `total` repeats on every
           // chunk, only count it once per forecast-hour file.
           let totalCounted = false;
@@ -756,18 +799,13 @@ export function createDownloadEngine(opts: DownloadEngineOptions): DownloadEngin
             controller.signal,
           );
           names.push(relName);
+          staged.push({ part: `${target}.part`, target });
           sizeBytes += result.size;
         }
         chosen = candidate;
         break;
       } catch (e) {
-        for (const relName of names) {
-          try {
-            fs.unlinkSync(path.join(opts.dataDir, relName));
-          } catch {
-            /* best effort */
-          }
-        }
+        discardStaged(staged);
         if (!isFileNotFoundError(e)) throw e;
         lastNotFoundError = e;
         // else: this cycle genuinely isn't published for this file yet — try the next-older candidate.
@@ -809,7 +847,7 @@ export function createDownloadEngine(opts: DownloadEngineOptions): DownloadEngin
     // as an orphan (`orphan:grib:...`) the user had to notice and delete by
     // hand.
     const previousInstall = manifest.installs.find((i) => i.id === install.id);
-    if (!commitInstall(job, install, manifest, previousInstall)) return;
+    if (!commitInstall(job, install, manifest, previousInstall, staged)) return;
 
     if (previousInstall) {
       for (const relName of previousInstall.files) {
@@ -902,7 +940,13 @@ export function createDownloadEngine(opts: DownloadEngineOptions): DownloadEngin
     cancel(id: string): void {
       abortControllers.get(id)?.abort();
       const idx = queue.indexOf(id);
-      if (idx >= 0) queue.splice(idx, 1);
+      if (idx >= 0) {
+        queue.splice(idx, 1);
+        // Never reached processQueue's cleanup: drop its per-job state here.
+        abortControllers.delete(id);
+        selectors.delete(id);
+        origins.delete(id);
+      }
       const job = jobs.get(id);
       if (job && (job.state === 'queued' || job.state === 'active')) {
         job.state = 'error';

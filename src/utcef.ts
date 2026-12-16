@@ -350,7 +350,8 @@ export function listDataFilesRecursive(dir: string, match: RegExp, maxDepth = 4,
     for (const e of entries) {
       const relPath = rel === '' ? e.name : `${rel}/${e.name}`;
       if (e.isDirectory()) {
-        if (depth < maxDepth && !(rel === '' && skipTopDirs.includes(e.name))) walk(relPath, depth + 1);
+        if (depth < maxDepth && !(rel === '' && skipTopDirs.some((d) => d.toLowerCase() === e.name.toLowerCase())))
+          walk(relPath, depth + 1);
       } else if (match.test(e.name)) {
         out.push(relPath);
       }

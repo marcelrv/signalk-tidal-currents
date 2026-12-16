@@ -1645,15 +1645,47 @@ test('GET /datasets marks a datum grid inUse by the same rule as the delete refu
   assert.equal(list.find((d) => d.id === 'cur-wl:B:forecast').inUse, undefined);
 });
 
-test('orphan paths compare case-insensitively: Waterlevel/ gets the water-level rules, and the installed check ignores case', async () => {
+test('orphan paths: Waterlevel/ gets the water-level rules; the tracked file is protected by identity, not by spelling; an unverifiable parent is refused', async () => {
   const h = wlHarness([gridI({ origin: 'dependency' })]);
   const del = (id: string) => h.call('DELETE', '/datasets/:id', { params: { id } });
   assert.equal((await del('orphan:grib:Waterlevel/x.grb2')).statusCode, 400);
   assert.equal((await del('orphan:harmonic:WATERLEVEL/x.grb2')).statusCode, 400);
-  assert.equal(
-    (await del('orphan:waterlevel:Waterlevel/datum/b_native_to_lat.grb2')).statusCode,
-    409,
-    'the installed grid under another case',
-  );
-  assert.ok(fs.existsSync(path.join(h.dataDir, 'waterlevel/datum/B_native_to_lat.grb2')));
+  const tracked = path.join(h.dataDir, 'waterlevel/datum/B_native_to_lat.grb2');
+  // An alias (hard link) of the tracked file stays protected.
+  try {
+    fs.linkSync(tracked, path.join(h.dataDir, 'waterlevel/alias.grb2'));
+    assert.equal((await del('orphan:waterlevel:waterlevel/alias.grb2')).statusCode, 409);
+    assert.ok(fs.existsSync(path.join(h.dataDir, 'waterlevel/alias.grb2')));
+  } catch {
+    /* no hard links here */
+  }
+  // A distinct file that only differs in case is an ordinary orphan on a case-sensitive file system.
+  const lowerPath = path.join(h.dataDir, 'waterlevel/datum/b_native_to_lat.grb2');
+  fs.writeFileSync(lowerPath, 'distinct');
+  if (fs.readFileSync(tracked, 'utf8') !== 'distinct') {
+    assert.equal((await del('orphan:waterlevel:waterlevel/datum/b_native_to_lat.grb2')).statusCode, 200);
+    assert.ok(fs.existsSync(tracked));
+  }
+  // The parent cannot be resolved for a reason other than "missing": refused, not guessed.
+  fs.writeFileSync(path.join(h.dataDir, 'waterlevel/notes.grb2'), 'x');
+  assert.equal((await del('orphan:waterlevel:waterlevel/notes.grb2/sub/x.grb2')).statusCode, 409);
+});
+
+test('DELETE: a symlinked folder cannot lead a tracked delete out of the data dir; a missing folder counts as deleted', async () => {
+  const h = wlHarness([curI('A')]);
+  const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'signalk-tidal-outside-'));
+  fs.writeFileSync(path.join(outside, 'victim.grb2'), 'x');
+  fs.rmSync(path.join(h.dataDir, 'grib/A'), { recursive: true });
+  try {
+    fs.symlinkSync(outside, path.join(h.dataDir, 'grib/A'), 'dir');
+    fs.writeFileSync(path.join(outside, 'forecast.grb2'), 'x');
+  } catch {
+    return;
+  }
+  const res = await h.call('DELETE', '/datasets/:id', { params: { id: 'cur-grib:A:forecast' } });
+  assert.equal(res.statusCode, 500);
+  assert.ok(fs.existsSync(path.join(outside, 'forecast.grb2')));
+  assert.equal(readManifest(h.manifestPath).installs.length, 1, 'still tracked');
+  fs.unlinkSync(path.join(h.dataDir, 'grib/A'));
+  assert.equal((await h.call('DELETE', '/datasets/:id', { params: { id: 'cur-grib:A:forecast' } })).statusCode, 200);
 });

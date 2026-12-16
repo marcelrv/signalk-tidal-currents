@@ -286,8 +286,8 @@ function waterLevelJobInFlight(mgr: ManagerState): boolean {
  */
 function waterLevelOrphanRefusal(mgr: ManagerState, filename: string, target: string): { status: number; error: string } | null {
   if (!/\.(grb2|grib2|grb|grib)$/i.test(filename)) return { status: 409, error: 'refused: not a GRIB file' };
-  const lower = filename.toLowerCase();
-  if (readManifest(mgr.manifestPath).installs.some((i) => i.files.some((f) => f.toLowerCase() === lower))) {
+  const installs = readManifest(mgr.manifestPath).installs;
+  if (installs.some((i) => i.files.includes(filename))) {
     return { status: 409, error: 'refused: this file is an installed dataset now, delete it from the installed list' };
   }
   if (waterLevelJobInFlight(mgr)) return { status: 409, error: 'refused: a water-level download is running, try again when it is done' };
@@ -298,10 +298,46 @@ function waterLevelOrphanRefusal(mgr: ManagerState, filename: string, target: st
     if (!isWithinManagedDir(parent, wl) || !isWithinManagedDir(wl, root)) {
       return { status: 400, error: 'refused: path outside the water-level directory' };
     }
+  } catch (e) {
+    // A missing folder or parent: nothing to delete, the idempotent path answers ok. Anything else cannot be verified.
+    if ((e as NodeJS.ErrnoException).code !== 'ENOENT')
+      return { status: 409, error: 'refused: could not verify the location of this file' };
+    return null;
+  }
+  // The same file under another spelling (a case-folding file system, a link) is the tracked one: compare identity.
+  let identity: fs.Stats;
+  try {
+    identity = fs.statSync(target);
   } catch {
-    // Folder or parent gone: nothing to delete, the idempotent path below answers ok.
+    return null; // not there: nothing to protect
+  }
+  for (const i of installs) {
+    for (const f of i.files) {
+      try {
+        const st = fs.statSync(path.join(mgr.dataDir, f));
+        if (st.ino === identity.ino && st.dev === identity.dev) {
+          return { status: 409, error: 'refused: this file is an installed dataset now, delete it from the installed list' };
+        }
+      } catch {
+        /* a tracked file that is gone cannot be this one */
+      }
+    }
   }
   return null;
+}
+
+/** Deletes one tracked file; null = gone (a missing file or folder counts), else an error code. The real parent must stay inside the real data dir. */
+function unlinkManaged(dataDir: string, target: string): string | null {
+  try {
+    const parent = fs.realpathSync(path.dirname(target));
+    const root = fs.realpathSync(dataDir);
+    if (parent !== root && !parent.startsWith(root + path.sep)) return 'EOUTSIDE';
+    fs.unlinkSync(target);
+    return null;
+  } catch (e) {
+    const code = (e as NodeJS.ErrnoException).code;
+    return code === 'ENOENT' ? null : (code ?? 'error');
+  }
 }
 
 /** Size to reserve for a manual download: the catalog size of static files; for a template the previous install's size, else the linked currents install's, else 0. */
@@ -600,14 +636,12 @@ export function registerManagerRoutes(
         }
         if (!alreadyDeclined.has(declinedId)) newlyDeclined.push(declinedId);
       }
+      // A missing file or folder = already gone = deleted. Anything else leaves a file behind. The REAL
+      // parent must be inside the managed directory, so a symlinked folder cannot lead a delete out of it.
       const unlinkAll = (files: string[]): string | null => {
-        // ENOENT = already gone = deleted. Anything else leaves a file behind.
         for (const t of files) {
-          try {
-            fs.unlinkSync(t);
-          } catch (e) {
-            if ((e as NodeJS.ErrnoException).code !== 'ENOENT') return (e as NodeJS.ErrnoException).code ?? 'error';
-          }
+          const failure = unlinkManaged(mgr.dataDir, t);
+          if (failure) return failure;
         }
         return null;
       };
