@@ -153,6 +153,8 @@ export interface DatasetEntry {
   origin?: 'user' | 'companion' | 'dependency';
   /** Water-level installs: install ids of the datum-separation grids they use. */
   datumDeps?: string[];
+  /** Per-file installs (a datum grid): the catalog file name a refresh re-selects. */
+  filename?: string;
   /** Water-level installs: the linked currents source and region. */
   companionOf?: { sourceId: string; regionId: string };
 }

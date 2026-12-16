@@ -33,7 +33,7 @@ export function ManageSheet({ onClose }: { onClose: () => void }) {
     void fetchPriority(); // never rejects (catches internally)
   }, [fetchPriority]); // zustand actions are stable, so this still runs once
 
-  const orphans = useMemo(() => datasets.filter((d) => d.id.startsWith('orphan:')), [datasets]);
+  const orphans = useMemo(() => datasets.filter((d) => d.id.startsWith('orphan:') && !d.id.startsWith('orphan:waterlevel:')), [datasets]);
 
   return (
     <Modal title="Storage & data" onClose={onClose}>

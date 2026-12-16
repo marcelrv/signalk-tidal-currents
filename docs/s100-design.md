@@ -352,6 +352,14 @@ not make their own maps, so the switch is off by default.
   water-level files and grids like any install and, while the switch is on,
   starts missing eligible water level for installed currents regions (same
   disk and in-flight checks).
+- **Update All and orphans.** Update All covers datum grids too: the banner
+  takes every update-available install, grids included (they are not in
+  `/catalog`), and refreshes a grid by file name with `refresh: true`; grids
+  are only ever refreshed, never installed by hand (`POST /downloads` refuses
+  a grid without `refresh`). GRIB files under `waterlevel/` that no install
+  names are listed as `orphan:waterlevel:<path>` (not while a water-level job
+  runs) and can be deleted in the Water level section; they stay out of the
+  currents scan, rank and priority stack.
 - **Webapp.** `grib2-waterlevel` is a catalog type with its own pill, not
   part of "All"; `grib2-datum-separation` never reaches the webapp. Source
   details show a datum badge per file ("S-104 ready · LAT", "S-104 ready via

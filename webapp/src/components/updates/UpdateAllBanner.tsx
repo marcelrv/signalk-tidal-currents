@@ -11,6 +11,7 @@ import {
   wouldExceedDiskThreshold,
 } from '../../lib/sources';
 import { formatBytes } from '../../lib/format';
+import { isSeparationDataset } from '../../lib/waterLevel';
 import { Modal } from '../shared/Modal';
 
 /**
@@ -31,10 +32,13 @@ export function UpdateAllBanner() {
   const updatable = useMemo(() => {
     const sources = catalog?.document?.sources ?? [];
     const rows = rowsForSources(sources);
-    return datasets
-      .filter((d) => d.status === 'update-available' && d.catalogSourceId)
-      .map((d) => ({ dataset: d, source: sources.find((s) => s.id === d.catalogSourceId), row: rowForDataset(rows, d) }))
-      .filter((u) => u.source);
+    return (
+      datasets
+        .filter((d) => d.status === 'update-available' && d.catalogSourceId)
+        .map((d) => ({ dataset: d, source: sources.find((s) => s.id === d.catalogSourceId), row: rowForDataset(rows, d) }))
+        // A datum grid is not in /catalog (the server hides those sources) but is refreshed like the rest.
+        .filter((u) => u.source || isSeparationDataset(u.dataset))
+    );
   }, [catalog, datasets]);
 
   if (updatable.length === 0) return null;
@@ -47,7 +51,7 @@ export function UpdateAllBanner() {
   let knownTotal = 0;
   let unknownCount = 0;
   for (const { dataset, source, row } of updatable) {
-    const size = row ? estimatedSizeBytes(row, dataset) : dataset.sizeBytes > 0 ? dataset.sizeBytes : totalSizeBytes(source!);
+    const size = row ? estimatedSizeBytes(row, dataset) : dataset.sizeBytes > 0 || !source ? dataset.sizeBytes : totalSizeBytes(source);
     if (size === null) unknownCount++;
     else knownTotal += size;
   }
@@ -61,9 +65,12 @@ export function UpdateAllBanner() {
       // silently vanish the way a bare try/finally with no catch would.
       const results = await Promise.allSettled(
         updatable.map(({ dataset, source }) =>
-          startDownload(dataset.catalogSourceId!, downloadSelector(source!, dataset.regionId, dataset.fileType, dataset.variant), {
-            refresh: true,
-          }),
+          startDownload(
+            dataset.catalogSourceId!,
+            // A grid is re-selected by its file name (it has no region/type of its own).
+            source ? downloadSelector(source, dataset.regionId, dataset.fileType, dataset.variant) : { filename: dataset.filename },
+            { refresh: true },
+          ),
         ),
       );
       const failures = results.filter((r): r is PromiseRejectedResult => r.status === 'rejected');
@@ -105,10 +112,14 @@ export function UpdateAllBanner() {
         </summary>
         <ul className="mb-2 mt-1 list-inside list-disc text-xs text-muted">
           {updatable.map(({ dataset, source, row }) => {
-            const size = row ? estimatedSizeBytes(row, dataset) : dataset.sizeBytes > 0 ? dataset.sizeBytes : totalSizeBytes(source!);
+            const size = row
+              ? estimatedSizeBytes(row, dataset)
+              : dataset.sizeBytes > 0 || !source
+                ? dataset.sizeBytes
+                : totalSizeBytes(source);
             return (
               <li key={dataset.id}>
-                {row?.name ?? source!.name}
+                {row?.name ?? source?.name ?? dataset.name}
                 {size !== null ? ` — ${formatBytes(size)}` : ' — size varies (forecast cycle)'}
               </li>
             );

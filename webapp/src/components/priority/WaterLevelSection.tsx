@@ -21,9 +21,11 @@ export function WaterLevelSection({ onSelected }: { onSelected?: () => void }) {
 
   const rows = useMemo(() => rowsForSources((catalog?.document?.sources ?? []).filter((s) => isKnownSourceType(s.type))), [catalog]);
   const installs = useMemo(() => waterLevelDatasets(datasets).filter((d) => !d.id.startsWith('orphan:')), [datasets]);
+  // Unmanaged files under waterlevel/ (water level and datum grids alike): nothing else lists them.
+  const orphans = useMemo(() => datasets.filter((d) => d.id.startsWith('orphan:waterlevel:')), [datasets]);
   const grids = useMemo(() => new Map(datasets.filter(isSeparationDataset).map((d) => [d.id, d])), [datasets]);
 
-  if (installs.length === 0) return null;
+  if (installs.length === 0 && orphans.length === 0) return null;
 
   const companionTag = (d: DatasetEntry): string | null => {
     if (d.origin !== 'companion') return null;
@@ -41,7 +43,16 @@ export function WaterLevelSection({ onSelected }: { onSelected?: () => void }) {
           const row = rowForDataset(rows, d);
           const name = row?.name ?? d.name;
           const tag = companionTag(d);
-          const deps = (d.datumDeps ?? []).map((id) => grids.get(id)?.name ?? id);
+          // A grid that is stale or whose file is gone is said so: the water level may not convert until it is refreshed.
+          const deps = (d.datumDeps ?? []).map((id) => {
+            const g = grids.get(id);
+            if (!g) return `${id} (missing)`;
+            return g.status === 'update-available'
+              ? `${g.name} (update available)`
+              : g.status === 'error'
+                ? `${g.name} (file missing)`
+                : g.name;
+          });
           return (
             <li key={d.id} className="flex items-center gap-1 rounded-xl border border-border bg-surface px-2 py-1">
               <button
@@ -66,6 +77,25 @@ export function WaterLevelSection({ onSelected }: { onSelected?: () => void }) {
           );
         })}
       </ul>
+      {orphans.length > 0 && (
+        <>
+          <h4 className="text-xs font-semibold text-muted">Unmanaged water-level files</h4>
+          <ul className="flex flex-col gap-1.5">
+            {orphans.map((d) => (
+              <li key={d.id} className="flex items-center gap-2 rounded-xl border border-border px-3 py-1">
+                <span className="min-w-0 flex-1">
+                  <span className="block truncate text-sm font-medium">{d.name}</span>
+                  <span className="block text-xs text-muted tabular-nums">
+                    {isSeparationDataset(d) ? 'Datum grid · ' : ''}
+                    {formatBytes(d.sizeBytes)}
+                  </span>
+                </span>
+                <DeleteDatasetButton id={d.id} name={d.name} sizeBytes={d.sizeBytes} />
+              </li>
+            ))}
+          </ul>
+        </>
+      )}
       <p className="text-xs text-muted">Not part of the currents priority above; its order comes with a later update.</p>
     </section>
   );
