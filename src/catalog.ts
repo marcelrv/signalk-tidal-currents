@@ -95,7 +95,9 @@ export function createCatalogClient(opts: CatalogClientOptions): CatalogClient {
       return state;
     },
     isStale(staleAfterMs: number, now: number = Date.now()): boolean {
-      return !state.fetchedAt || now - Date.parse(state.fetchedAt) > staleAfterMs || cachedPluginVersion !== opts.pluginVersion;
+      if (!state.fetchedAt || cachedPluginVersion !== opts.pluginVersion) return true;
+      const age = now - Date.parse(state.fetchedAt);
+      return Number.isNaN(age) || age > staleAfterMs; // unparsable fetchedAt counts as stale
     },
     async refresh(): Promise<CatalogState> {
       try {

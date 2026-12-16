@@ -222,6 +222,10 @@ test('age-based staleness still applies with a matching version', () => {
 for (const [label, impl] of [
   ['network error', () => Promise.reject(new Error('network down'))],
   ['HTTP 500', () => Promise.resolve({ ok: false, status: 500, json: async () => ({}) })],
+  [
+    'invalid document',
+    () => Promise.resolve({ ok: true, json: async () => ({ ...validCatalogJson('bad'), catalog_schema_version: '99.0.0' }) }),
+  ],
 ] as const) {
   test(`failed refresh (${label}) with an old-version cache keeps document, fetchedAt and file; stays stale`, async () => {
     const cacheFile = tmpCacheFile();
@@ -262,6 +266,40 @@ test('start() decision across a plugin upgrade and a restart: exactly one fetch 
     assert.equal(second.isStale(24 * HOUR), false);
   } finally {
     m.restore();
+    fs.rmSync(path.dirname(cacheFile), { recursive: true, force: true });
+  }
+});
+
+test('a failed cache write after a successful fetch keeps the old state and stamp', async () => {
+  const cacheFile = tmpCacheFile();
+  writeOldCache(cacheFile, V1);
+  const m = mockFetch(okFetch);
+  try {
+    const client = createCatalogClient({ url: URL, cacheFile, pluginVersion: V2 });
+    const fetchedAt = client.get().fetchedAt;
+    // Replace the cache file by a non-empty directory: renameSync onto it fails on every platform.
+    fs.rmSync(cacheFile);
+    fs.mkdirSync(cacheFile);
+    fs.writeFileSync(path.join(cacheFile, 'blocker'), 'x');
+    const state = await client.refresh(); // must not throw
+    assert.equal(m.counter.calls, 1);
+    assert.ok(state.error);
+    assert.equal(state.document?.sources[0].id, 'old');
+    assert.equal(state.fetchedAt, fetchedAt);
+    assert.equal(client.isStale(24 * HOUR), true);
+  } finally {
+    m.restore();
+    fs.rmSync(path.dirname(cacheFile), { recursive: true, force: true });
+  }
+});
+
+test('an unparsable fetchedAt counts as stale', () => {
+  const cacheFile = tmpCacheFile();
+  writeOldCache(cacheFile, V1, 'not-a-date');
+  try {
+    const client = createCatalogClient({ url: URL, cacheFile, pluginVersion: V1 });
+    assert.equal(client.isStale(24 * HOUR), true);
+  } finally {
     fs.rmSync(path.dirname(cacheFile), { recursive: true, force: true });
   }
 });

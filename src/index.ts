@@ -433,10 +433,11 @@ function pluginConstructor(app: any) {
       };
 
       // Fire-and-forget: refresh the catalog if there's no cached copy yet,
-      // the cached one is older than catalogRefreshHours, or it was
-      // written by a different plugin version (an upgrade may accept more source types). Never blocks
-      // start() — the webapp renders "Last catalog sync: X ago" from
-      // whatever's cached in the meantime (PRD §5.5 / §9 offline criterion).
+      // the cached one is older than catalogRefreshHours, or it was written
+      // by a different plugin version (an upgrade may accept more source
+      // types). Never blocks start() — the webapp renders "Last catalog
+      // sync: X ago" from whatever's cached in the meantime (PRD §5.5 / §9
+      // offline criterion).
       const staleAfterMs = Math.max(1, config.catalogRefreshHours) * 3600_000;
       if (catalogClient.isStale(staleAfterMs)) {
         catalogClient.refresh().catch((e) => {
