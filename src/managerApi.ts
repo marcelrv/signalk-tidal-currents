@@ -14,15 +14,21 @@ import * as path from 'path';
 
 import { ApiState } from './api.js';
 import { AutoDownloadController, AutoDownloadInterval, isValidInterval } from './autoDownload.js';
-import { CatalogClient } from './catalog.js';
-import { CatalogSourceType } from './catalogTypes.js';
+import { CatalogClient, CatalogState } from './catalog.js';
+import { CatalogDocument, CatalogFile, CatalogSourceType, isTemplateFile } from './catalogTypes.js';
 import { computeInstallStatus } from './datasetStatus.js';
 import { DownloadEngine, DownloadJob, FileSelector } from './downloads.js';
-import { currentsInstalls, readManifest, removeInstall, upsertInstall, writeManifestAtomic } from './manifest.js';
+import { InstallOrigin, currentsInstalls, readManifest, removeInstall, upsertInstall, writeManifestAtomic } from './manifest.js';
 import { DEFAULT_PRIORITY, SourceType, isValidDatasetStack, isValidPriorityOrder, resolveDatasetStack } from './priority.js';
 import { StorageStats, cleanupCandidates, statStorage } from './storage.js';
 import { listDataFilesRecursive } from './utcef.js';
-import { planCascade, selectedTemplateInstallId } from './waterLevelCompanions.js';
+import {
+  CompanionEligibility,
+  catalogFileOf,
+  companionEligibility,
+  planCascade,
+  selectedTemplateInstallId,
+} from './waterLevelCompanions.js';
 import { WATERLEVEL_DIR } from './waterLevelDatum.js';
 
 /** Orphan-scan classification tag — same three labels the download engine's own subfolder convention uses, kept only for the `orphan:<tag>:<path>` id shape and the UI's type icon; not used to resolve a path (there's only one configured directory now). */
@@ -135,6 +141,12 @@ interface DatasetEntry {
   maxAgeHours?: number;
   /** Included in auto-download (false = opted out) — always false for orphans, which aren't manifest-tracked so there's nothing to re-download against. */
   autoUpdate: boolean;
+  /** Who owns the install (manifest installs only; absent in the manifest = the user's own). */
+  origin?: InstallOrigin;
+  /** Water-level installs: install ids of the separation grids they use. */
+  datumDeps?: string[];
+  /** Water-level installs: the currents source and region the catalog links this file to. */
+  companionOf?: { sourceId: string; regionId: string };
   contributor?: string;
   sourceUrl?: string;
   // UTCEF-only attribution surface (PRD §5.7) — parsed from the file's own metadata, see utcef.ts.
@@ -142,6 +154,52 @@ interface DatasetEntry {
   licenseUrl?: string;
   citationRequired?: string;
   copyright?: string;
+}
+
+/** What the webapp sees of a water-level file: the verdict, never the grid ids. */
+function publicS104(e: CompanionEligibility) {
+  return {
+    eligible: e.eligible,
+    datum: e.datum,
+    method: e.method,
+    s100VerticalDatum: e.s100VerticalDatum,
+    ...(e.via ? { via: { toDatum: e.via.toDatum } } : {}),
+    ...(e.reason !== undefined ? { reason: e.reason } : {}),
+  };
+}
+
+const catalogViews = new WeakMap<CatalogDocument, CatalogDocument>();
+
+/**
+ * The catalog as `GET /catalog` serves it: separation sources are an
+ * implementation detail of the planner and are removed (and with them the
+ * `datum_conversions` that name them), and every water-level file carries its
+ * `s104` verdict. A catalog without those two types is returned as it is.
+ * Memoized per document: a document never changes after validation.
+ */
+function catalogView(state: CatalogState): CatalogState {
+  const doc = state.document;
+  if (!doc || !doc.sources.some((s) => s.type === 'grib2-waterlevel' || s.type === 'grib2-datum-separation')) return state;
+  let view = catalogViews.get(doc);
+  if (!view) {
+    const sources = doc.sources
+      .filter((s) => s.type !== 'grib2-datum-separation')
+      .map((s) =>
+        s.type !== 'grib2-waterlevel'
+          ? s
+          : {
+              ...s,
+              files: s.files.map((f) => {
+                if (!isTemplateFile(f)) return f;
+                const { datum_conversions: _hidden, ...rest } = f;
+                return { ...rest, s104: publicS104(companionEligibility(s, f, doc)) } as CatalogFile;
+              }),
+            },
+      );
+    view = { ...doc, sources, source_count: sources.length };
+    catalogViews.set(doc, view);
+  }
+  return { ...state, document: view };
 }
 
 function installedDatasets(mgr: ManagerState): DatasetEntry[] {
@@ -170,9 +228,17 @@ function installedDatasets(mgr: ManagerState): DatasetEntry[] {
       status,
       ...expiry,
       autoUpdate: install.autoUpdate !== false,
+      origin: install.origin ?? 'user',
       contributor: source?.contributor,
       sourceUrl: source?.url,
     };
+    if (install.datumDeps) entry.datumDeps = install.datumDeps;
+    if (install.type === 'grib2-waterlevel' && catalogDoc) {
+      const link = catalogFileOf(catalogDoc, install);
+      if (link?.source.currents_source_id && link.file.currents_region_id) {
+        entry.companionOf = { sourceId: link.source.currents_source_id, regionId: link.file.currents_region_id };
+      }
+    }
     if (install.type === 'utcef' && utcefData) {
       entry.license = utcefData.license;
       entry.licenseUrl = utcefData.licenseUrl;
@@ -372,7 +438,7 @@ export function registerManagerRoutes(
   };
 
   reads.get('/catalog', (req, res) => {
-    const state = mgr.catalog.get();
+    const state = catalogView(mgr.catalog.get());
     if (isAdminRequest(req)) {
       res.json(state);
       return;
@@ -385,8 +451,9 @@ export function registerManagerRoutes(
   router.post('/catalog/refresh', (_req, res) => {
     mgr.catalog
       .refresh()
-      .then((state) => {
+      .then((refreshed) => {
         invalidatePublic(); // dataset names/status derive from the catalog document
+        const state = catalogView(refreshed);
         if (state.error) {
           res.status(502).json(state);
           return;

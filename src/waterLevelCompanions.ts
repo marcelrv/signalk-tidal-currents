@@ -113,7 +113,7 @@ export function companionEligibility(wlSource: CatalogSource, file: TemplateCata
 }
 
 /** The catalog water-level source and file an installed water-level install was made from. */
-function catalogFileOf(doc: CatalogDocument, install: ManifestInstall): { source: CatalogSource; file: TemplateCatalogFile } | null {
+export function catalogFileOf(doc: CatalogDocument, install: ManifestInstall): { source: CatalogSource; file: TemplateCatalogFile } | null {
   const source = doc.sources.find((s) => s.id === install.catalogSourceId && s.type === 'grib2-waterlevel');
   const file = source?.files
     .filter(isTemplateFile)

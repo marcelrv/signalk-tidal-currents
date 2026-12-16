@@ -18,9 +18,9 @@ import {
 import { writeManifestAtomic, upsertInstall, readManifest, InstallManifest } from '../dist/manifest.js';
 import { DEFAULT_PRIORITY } from '../dist/priority.js';
 import { CatalogClient, CatalogState } from '../dist/catalog.js';
-import { CatalogDocument, CatalogSource } from '../dist/catalogTypes.js';
+import { CatalogDocument, CatalogSource, validateCatalogDocument } from '../dist/catalogTypes.js';
 import { DownloadEngine, DownloadJob } from '../dist/downloads.js';
-import { fakeCatalog as fakeWaterLevelCatalog, waterLevelCatalog } from './waterlevel-fixture.js';
+import { fakeCatalog as fakeWaterLevelCatalog, rawCatalogFixture, waterLevelCatalog } from './waterlevel-fixture.js';
 
 interface FakeRes {
   statusCode: number;
@@ -1231,4 +1231,68 @@ test('POST /downloads is a user download (origin user) and clears the water-leve
   // A currents source clears nothing.
   await h.call('POST', '/downloads', { body: { sourceId: 'cur-grib', region_id: 'A', type: 'forecast' } });
   assert.deepEqual(h.undeclined, ['cur-wl:A:forecast']);
+});
+
+// ── /catalog filtering and /datasets ownership fields ──
+
+test('GET /catalog removes separation sources and their conversions, and annotates every water-level file with s104 (no grid ids)', async () => {
+  const { mgr } = baseMgr({ catalog: fakeWaterLevelCatalog(waterLevelCatalog()) });
+  const { router, call } = makeHarness();
+  registerManagerRoutes(router, mgr);
+  for (const principal of [undefined, { permissions: 'readonly' }]) {
+    const res = await call('GET', '/catalog', { skPrincipal: principal });
+    const doc = (res.body as any).document;
+    assert.deepEqual(
+      doc.sources.map((s: any) => s.id),
+      ['cur-grib', 'cur-wl'],
+    );
+    assert.equal(doc.source_count, 2);
+    const files = doc.sources[1].files;
+    assert.deepEqual(files[0].s104, { eligible: true, datum: 'lat', method: 'official_grid', s100VerticalDatum: 23 });
+    assert.deepEqual(files[1].s104, {
+      eligible: true,
+      datum: 'model_native',
+      method: 'raw',
+      s100VerticalDatum: 23,
+      via: { toDatum: 'lat' },
+    });
+    assert.equal(files[2].s104.eligible, false);
+    assert.match(files[2].s104.reason, /model-native/);
+    assert.ok(!JSON.stringify(res.body).includes('sep-grids'), 'no grid id leaks');
+    // The currents source is served untouched.
+    assert.deepEqual(doc.sources[0], waterLevelCatalog().sources[0]);
+  }
+  // The validated document itself is not modified.
+  assert.ok(mgr.catalog.get().document!.sources.some((s) => s.type === 'grib2-datum-separation'));
+  assert.equal((mgr.catalog.get().document!.sources[1].files[0] as any).s104, undefined);
+});
+
+test('GET /catalog of a schema 1.0 catalog is served exactly as before', async () => {
+  const doc = validateCatalogDocument(rawCatalogFixture('catalog-1.0.0-currents.json')).document;
+  const { mgr } = baseMgr({ catalog: fakeWaterLevelCatalog(doc) });
+  const { router, call } = makeHarness();
+  registerManagerRoutes(router, mgr);
+  const res = await call('GET', '/catalog', {});
+  assert.deepEqual((res.body as any).document, doc);
+});
+
+test('GET /datasets carries origin, datumDeps and companionOf for water-level installs', async () => {
+  const h = wlHarness([
+    curI('B'),
+    wlI('B', { origin: 'companion', datumDeps: ['sep-grids:B_native_to_lat.grb2'] }),
+    gridI({ origin: 'dependency' }),
+    wlI('Q'),
+  ]);
+  const res = await h.call('GET', '/datasets', {});
+  const byId = Object.fromEntries((res.body as any[]).map((d) => [d.id, d]));
+  assert.equal(byId['cur-grib:B:forecast'].origin, 'user');
+  assert.equal(byId['cur-grib:B:forecast'].companionOf, undefined);
+  assert.equal(byId['cur-wl:B:forecast'].origin, 'companion');
+  assert.deepEqual(byId['cur-wl:B:forecast'].datumDeps, ['sep-grids:B_native_to_lat.grb2']);
+  assert.deepEqual(byId['cur-wl:B:forecast'].companionOf, { sourceId: 'cur-grib', regionId: 'B' });
+  assert.equal(byId['cur-wl:B:forecast'].type, 'grib2-waterlevel');
+  assert.equal(byId['sep-grids:B_native_to_lat.grb2'].origin, 'dependency');
+  assert.equal(byId['sep-grids:B_native_to_lat.grb2'].type, 'grib2-datum-separation');
+  assert.equal(byId['cur-wl:Q:forecast'].companionOf, undefined, 'the catalog has no such file: no link is invented');
+  assert.equal(byId['cur-wl:Q:forecast'].origin, 'user');
 });
