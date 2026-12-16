@@ -334,15 +334,29 @@ not make their own maps, so the switch is off by default.
   Overlap matching for UTCEF/harmonic-only regions is deferred; the user can
   pick a water-level source by hand.
 - **Ownership.** Installs carry `origin`: `user`, `companion` or
-  `dependency` (a separation grid), and every water-level install records
-  the grid ids it uses (`datumDeps`), also when the grid was already there.
-  A water-level file the user downloads by hand also pulls its grid.
-  Deleting the last currents install of a region removes its `companion`
-  water level, never a `user` one; a grid goes when no water-level install
-  records it. Deleting a companion by hand adds it to `declined` in
-  `auto-download.json`, so the sweep does not bring it back; installing it by
-  hand, or reinstalling its currents region, clears that.
-- **Storage.** `waterlevel/<region>/` and `waterlevel/datum/`. The GRIB
+  `dependency` (a separation grid). A water-level install records the grid
+  ids it uses (`datumDeps`, kept equal to what the catalog resolves to, also
+  when the grid was already there) and the currents source and region it was
+  linked to (`currentsLink`). A water-level file the user downloads by hand
+  also pulls its grid. Deleting the last currents install of a region removes
+  its `companion` water level, never a `user` one; a grid goes when no
+  water-level install uses it, and a grid that one still uses cannot be
+  deleted (409) or offered by Smart Cleanup. Deleting ANY water level while
+  its currents region is still installed adds it to `declined` in
+  `auto-download.json` (saved first, a failed save answers 503 and deletes
+  nothing), so the sweep does not bring it back. A decline is cleared only
+  when the user installs it again and that job succeeds, or when the user
+  reinstalls its currents region by hand.
+- **Repair.** Grids that existing water-level installs lack (never
+  downloaded, skipped for disk, file gone) are planned whatever the
+  water-level switch says: the sweep does it, and so does any finished job
+  while a `waterlevel/` folder exists (a user without water level pays
+  nothing). The sweep also refreshes a grid whose file is gone, and honours a
+  grid's own `autoUpdate: false`. When scheduled downloads are Off the Water
+  level section shows a Repair button (admin only) on a water level whose grid
+  is missing or broken: it refreshes the water-level file, and the finished
+  job starts the grid.
+- **Storage.** `waterlevel/<region>/` and `waterlevel/datum/<source>/` (the source id, sanitized, plus a short hash of the full id; a grid recorded under an older layout keeps its path until it is refreshed). The GRIB
   loader, its reload signature, the orphan lists and the dataset rank skip
   `waterlevel/`; water-level installs never enter the currents priority
   stack. Separation sources are static and hold one grid per region, so

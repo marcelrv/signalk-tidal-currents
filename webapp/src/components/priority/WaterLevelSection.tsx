@@ -20,7 +20,10 @@ export function WaterLevelSection({ onSelected }: { onSelected?: () => void }) {
   const select = useAppStore((s) => s.select);
   const startDownload = useAppStore((s) => s.startDownload);
   const readOnly = useReadOnly();
-  const [repairError, setRepairError] = useState<string | null>(null);
+  const downloads = useAppStore((s) => s.downloads);
+  // The job each Repair started (by install id): its progress and its failure show on the row.
+  const [repairJobs, setRepairJobs] = useState<Record<string, string>>({});
+  const [repairErrors, setRepairErrors] = useState<Record<string, string>>({});
 
   const rows = useMemo(() => rowsForSources((catalog?.document?.sources ?? []).filter((s) => isKnownSourceType(s.type))), [catalog]);
   const installs = useMemo(() => waterLevelDatasets(datasets).filter((d) => !d.id.startsWith('orphan:')), [datasets]);
@@ -55,6 +58,9 @@ export function WaterLevelSection({ onSelected }: { onSelected?: () => void }) {
             const name = row?.name ?? d.name;
             const tag = companionTag(d);
             // A grid that is stale or whose file is gone is said so: the water level may not convert until it is refreshed.
+            const repairJob = repairJobs[d.id] ? downloads[repairJobs[d.id]] : undefined;
+            const repairActive = repairJob?.state === 'queued' || repairJob?.state === 'active';
+            const repairError = repairErrors[d.id] || (repairJob?.state === 'error' ? (repairJob.error ?? 'Repair failed') : '');
             const gridBroken = (d.datumDeps ?? []).some((id) => {
               const g = grids.get(id);
               return !g || g.status === 'error';
@@ -86,16 +92,22 @@ export function WaterLevelSection({ onSelected }: { onSelected?: () => void }) {
                     {tag && ` · ${tag}`}
                   </span>
                   {deps.length > 0 && <span className="truncate text-[11px] text-muted opacity-80">Datum grid: {deps.join(', ')}</span>}
+                  {repairError && (
+                    <span role="alert" className="truncate text-[11px] text-danger">
+                      {repairError}
+                    </span>
+                  )}
                 </button>
-                {gridBroken && (
+                {gridBroken && !repairActive && (
                   <button
                     type="button"
                     disabled={readOnly}
                     title={readOnly ? READ_ONLY_HINT : 'Download this water level again; its datum grid is fetched with it'}
                     onClick={() => {
-                      setRepairError(null);
-                      startDownload(d.catalogSourceId ?? '', d.regionId ? { region_id: d.regionId } : undefined, { refresh: true }).catch(
-                        (e: unknown) => setRepairError(e instanceof Error ? e.message : String(e)),
+                      setRepairErrors((e) => ({ ...e, [d.id]: '' }));
+                      startDownload(d.catalogSourceId ?? '', d.regionId ? { region_id: d.regionId } : undefined, { refresh: true }).then(
+                        (jobId) => setRepairJobs((j) => ({ ...j, [d.id]: jobId })),
+                        (e: unknown) => setRepairErrors((r) => ({ ...r, [d.id]: e instanceof Error ? e.message : String(e) })),
                       );
                     }}
                     className="min-h-11 shrink-0 rounded-full px-3 text-sm font-medium text-accent disabled:opacity-50"
@@ -103,16 +115,16 @@ export function WaterLevelSection({ onSelected }: { onSelected?: () => void }) {
                     Repair
                   </button>
                 )}
+                {repairActive && (
+                  <span role="status" className="shrink-0 text-xs text-accent motion-safe:animate-pulse">
+                    Repairing…
+                  </span>
+                )}
                 <DeleteDatasetButton id={d.id} name={name} sizeBytes={d.sizeBytes} />
               </li>
             );
           })}
         </ul>
-      )}
-      {repairError && (
-        <p role="alert" className="text-xs text-danger">
-          {repairError}
-        </p>
       )}
       {unusedGrids.length > 0 && (
         <>

@@ -27,7 +27,10 @@ export function UpdateAllBanner() {
   const startDownload = useAppStore((s) => s.startDownload);
   const [confirmingOverfull, setConfirmingOverfull] = useState(false);
   const [starting, setStarting] = useState(false);
+  const downloads = useAppStore((s) => s.downloads);
   const [error, setError] = useState<string | null>(null);
+  // Jobs started here, with the name to show: a datum grid has no row of its own, so its failure is reported here.
+  const [started, setStarted] = useState<Array<{ id: string; name: string }>>([]);
 
   const updatable = useMemo(() => {
     const sources = catalog?.document?.sources ?? [];
@@ -73,6 +76,13 @@ export function UpdateAllBanner() {
           ),
         ),
       );
+      setStarted(
+        results.flatMap((r, i) =>
+          r.status === 'fulfilled'
+            ? [{ id: r.value, name: updatable[i].row?.name ?? updatable[i].source?.name ?? updatable[i].dataset.name }]
+            : [],
+        ),
+      );
       const failures = results.filter((r): r is PromiseRejectedResult => r.status === 'rejected');
       if (failures.length > 0) {
         const reasons = failures.map((f) => (f.reason instanceof Error ? f.reason.message : String(f.reason))).join('; ');
@@ -99,6 +109,10 @@ export function UpdateAllBanner() {
 
   // "~" because forecast re-downloads are estimated from the prior cycle's
   // size — the new cycle's bytes aren't known until fetched.
+  const jobErrors = started.flatMap(({ id, name }) => {
+    const job = downloads[id];
+    return job?.state === 'error' ? [`${name}: ${job.error ?? 'download failed'}`] : [];
+  });
   const sizeLabel = `~${formatBytes(knownTotal)}${unknownCount > 0 ? ` + ${unknownCount} unknown` : ''}`;
 
   return (
@@ -138,6 +152,11 @@ export function UpdateAllBanner() {
         {error && (
           <span role="alert" className="max-w-[16rem] text-right text-xs text-danger">
             {error}
+          </span>
+        )}
+        {jobErrors.length > 0 && (
+          <span role="alert" className="max-w-[16rem] text-right text-xs text-danger">
+            {jobErrors.join('; ')}
           </span>
         )}
       </div>
