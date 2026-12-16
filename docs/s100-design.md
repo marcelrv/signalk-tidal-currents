@@ -15,8 +15,9 @@ Related issues:
 | [router-data#28](https://github.com/marcelrv/signalk-router-data/issues/28)       | reference-level grids (model mean, MSL to LAT) for S-104  |
 | [router-data#29](https://github.com/marcelrv/signalk-router-data/issues/29)       | UTCEF 1.1.0: `chart_datum` list, optional `metadata.grid` |
 
-Status (2026-12-15): architecture posted on #19; `@dirkwa/s-100` 1.4.0
-released with the S-111/S-104 writer. A review of this plan against the
+Status (2026-12-16): architecture posted on #19; `@dirkwa/s-100` 1.4.0
+released with the S-111/S-104 writer, 1.4.1 with ISO 19115 bounds for files
+crossing ±180°. A review of this plan against the
 code and that release changed the plan below (in-process interface, one
 coding format per file, native grids, child process, antimeridian, no cost for
 users who do not use S-100). Nothing of the S-100 output is implemented
@@ -75,7 +76,7 @@ before compression.
 
 ## Constraints from the standard and the writer
 
-Checked against `@dirkwa/s-100` 1.4.0 (`time-series-write.js`, `s111.js`,
+Checked against `@dirkwa/s-100` 1.4.0 and 1.4.1 (`time-series-write.js`, `s111.js`,
 `s104.js`); they decide the shape of every response.
 
 - **One data coding format per file.** A file holds grid instances
@@ -93,8 +94,10 @@ Checked against `@dirkwa/s-100` 1.4.0 (`time-series-write.js`, `s111.js`,
   and deflate runs on the calling thread.
 - **Deflate without shuffle**; `precision` rounds floats before
   compression (`period` wraps directions at 360).
-- **Root bounds are min/max over all instances.** An answer split at ±180°
-  gets a root extent of -180..180 (see the antimeridian rule below).
+- **Root bounds are min/max over all instances, except across ±180°.**
+  1.4.0 stated -180..180 for an answer split at ±180°. 1.4.1 writes ISO 19115
+  bounds for such a file: `westBoundLongitude > eastBoundLongitude` within
+  -180..180, in the root and per instance (see the antimeridian rule below).
 - **Dependencies:** Node >= 22.18 (the plugin declares >= 18); h5wasm
   (~15 MB WASM), wasmoon and xslt-processor, the last two for portrayal,
   which we do not use. `ol` is an optional peer and is not installed.
@@ -261,10 +264,10 @@ Order: OpenAPI and the in-process contract first, then `/coverage`, then
    `[west, 180]` and `[-180, east]`, for layer pruning and the cell index
    (whose keys already wrap). Output keeps longitudes in -180..180: a GRIB
    grid stored 0–360 that crosses 180 becomes two instances, one each
-   side; stations are normalised. Because the writer's root bounds are a
-   min/max, such a file states -180..180 as its extent. Open with Dirk:
-   whether his reader is fine with that, or whether the writer should
-   write `westBoundLongitude > eastBoundLongitude` for a crossing file.
+   side; stations are normalised. The file's bounds follow ISO 19115
+   (settled with Dirk on #19): `west > east` within -180..180 for a file
+   crossing ±180°, which `@dirkwa/s-100` 1.4.1 writes, root bounds included
+   (1.4.0 wrote -180..180 there, hence the ^1.4.1 requirement).
    `/coverage` reports crossing extents the same way (`west > east`).
 6. **Change event.** `onChange` on the in-process handle (and SSE at
    `/s100/events` for external tools), fired from `onDataChanged` and the

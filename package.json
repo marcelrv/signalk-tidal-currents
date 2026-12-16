@@ -88,6 +88,6 @@
     "jpeg2000": "^1.1.1"
   },
   "optionalDependencies": {
-    "@dirkwa/s-100": "^1.4.0"
+    "@dirkwa/s-100": "^1.4.1"
   }
 }
