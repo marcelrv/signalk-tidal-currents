@@ -323,7 +323,7 @@ test('switch off: a finished currents download queues nothing and reads nothing 
     () => {},
   );
   assert.deepEqual(started, []);
-  assert.ok(manifestReads <= 1, 'one read at most (for the grids of existing water levels); no planning');
+  assert.equal(manifestReads, 0, 'no waterlevel/ folder: the manifest is not read');
 });
 
 test('switch on: a finished currents download starts its water level; B also starts its grid, after it; C starts nothing', async () => {

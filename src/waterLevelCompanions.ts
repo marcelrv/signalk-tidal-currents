@@ -23,7 +23,7 @@ import { CatalogDocument, CatalogSource, DatumConversion, StaticCatalogFile, Tem
 import { DownloadEngine, DownloadJob, FileSelector } from './downloads.js';
 import { InstallManifest, InstallOrigin, ManifestInstall, readManifest, writeManifestAtomic } from './manifest.js';
 import { DiskBudget, createDiskBudget } from './storage.js';
-import { waterLevelEligibility } from './waterLevelDatum.js';
+import { WATERLEVEL_DIR, waterLevelEligibility } from './waterLevelDatum.js';
 
 export interface CompanionEligibility {
   eligible: boolean;
@@ -416,6 +416,8 @@ export async function startPlannedCompanions(
  * starts nothing, when there is no water-level install.
  */
 async function repairMissingGrids(deps: CompanionDeps, doc: CatalogDocument): Promise<void> {
+  // Zero cost for a user without water level: no waterlevel/ folder, no manifest read.
+  if (!fs.existsSync(path.join(deps.dataDir, WATERLEVEL_DIR))) return;
   const manifest = readManifest(deps.manifestPath);
   if (!manifest.installs.some((i) => i.type === 'grib2-waterlevel')) return;
   const items = planMissingGrids(presentManifest(manifest, deps.dataDir), doc);
