@@ -279,13 +279,18 @@ export const useAppStore = create<AppState>((set, get) => {
         await refresh().catch(() => undefined);
         throw e;
       }
-      await refresh();
-      // A water-level companion or an unused datum grid can go with it: say so.
-      const names = (ids: string[]) => ids.map((r) => namesBefore.get(r) ?? r).join(', ');
-      const parts: string[] = [];
-      if (removed && removed.length > 0) parts.push(`Also removed: ${names(removed)}`);
-      if (failed && failed.length > 0) parts.push(`Could not remove: ${names(failed)}`);
-      if (parts.length > 0) get().setNotice(parts.join('. '));
+      // The notice is published whatever the refresh does: the files are gone either way. A refresh
+      // error still reaches the caller, separately.
+      try {
+        await refresh();
+      } finally {
+        // A water-level companion or an unused datum grid can go with it: say so.
+        const names = (ids: string[]) => ids.map((r) => namesBefore.get(r) ?? r).join(', ');
+        const parts: string[] = [];
+        if (removed && removed.length > 0) parts.push(`Also removed: ${names(removed)}`);
+        if (failed && failed.length > 0) parts.push(`Could not remove: ${names(failed)}`);
+        if (parts.length > 0) get().setNotice(parts.join('. '));
+      }
     },
     setAutoUpdate: async (id, enabled) => {
       await write(() => api.setAutoUpdate(id, enabled));

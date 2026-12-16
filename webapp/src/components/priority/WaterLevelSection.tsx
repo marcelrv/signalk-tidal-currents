@@ -25,7 +25,13 @@ export function WaterLevelSection({ onSelected }: { onSelected?: () => void }) {
   const orphans = useMemo(() => datasets.filter((d) => d.id.startsWith('orphan:waterlevel:')), [datasets]);
   const grids = useMemo(() => new Map(datasets.filter(isSeparationDataset).map((d) => [d.id, d])), [datasets]);
 
-  if (installs.length === 0 && orphans.length === 0) return null;
+  // Tracked grids no water-level install lists any more (a failed cascade, a catalog change): still on disk, so removable here.
+  const unusedGrids = useMemo(() => {
+    const used = new Set(installs.flatMap((d) => d.datumDeps ?? []));
+    return [...grids.values()].filter((g) => !g.id.startsWith('orphan:') && !used.has(g.id));
+  }, [installs, grids]);
+
+  if (installs.length === 0 && orphans.length === 0 && unusedGrids.length === 0) return null;
 
   const companionTag = (d: DatasetEntry): string | null => {
     if (d.origin !== 'companion') return null;
@@ -78,6 +84,22 @@ export function WaterLevelSection({ onSelected }: { onSelected?: () => void }) {
             );
           })}
         </ul>
+      )}
+      {unusedGrids.length > 0 && (
+        <>
+          <h4 className="text-xs font-semibold text-muted">Unused datum grids</h4>
+          <ul className="flex flex-col gap-1.5">
+            {unusedGrids.map((g) => (
+              <li key={g.id} className="flex items-center gap-2 rounded-xl border border-border px-3 py-1">
+                <span className="min-w-0 flex-1">
+                  <span className="block truncate text-sm font-medium">{g.name}</span>
+                  <span className="block text-xs text-muted tabular-nums">{formatBytes(g.sizeBytes)}</span>
+                </span>
+                <DeleteDatasetButton id={g.id} name={g.name} sizeBytes={g.sizeBytes} />
+              </li>
+            ))}
+          </ul>
+        </>
       )}
       {orphans.length > 0 && (
         <>

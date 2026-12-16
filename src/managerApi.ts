@@ -648,11 +648,9 @@ export function registerManagerRoutes(
       // (the in-flight, installed and symlink safeguards apply), and a water-level tag never reaches other data.
       const underWaterLevel = filename.startsWith(`${WATERLEVEL_DIR}/`);
       if (underWaterLevel !== (tag === 'waterlevel')) {
-        res
-          .status(400)
-          .json({
-            error: underWaterLevel ? 'refused: tag does not match a water-level path' : 'refused: path outside the water-level directory',
-          });
+        res.status(400).json({
+          error: underWaterLevel ? 'refused: tag does not match a water-level path' : 'refused: path outside the water-level directory',
+        });
         return;
       }
       if (!isWithinManagedDir(target, mgr.dataDir)) {
