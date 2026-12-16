@@ -709,6 +709,13 @@ const S100_ERROR_RESPONSE = (description: string) => ({
   content: { 'application/json': { schema: { $ref: '#/components/schemas/Error' } } },
 });
 
+const S100_SOURCE_PARAM = (description: string) => ({
+  name: 'source',
+  in: 'query',
+  schema: { type: 'string', default: 'merged' },
+  description,
+});
+
 const S100_FILE_PARAMS = [
   S100_BBOX_PARAM,
   {
@@ -726,18 +733,10 @@ const S100_FILE_PARAMS = [
   {
     name: 'step',
     in: 'query',
-    schema: { type: 'integer', minimum: 1000 },
+    schema: { type: 'string', example: 'PT30M', default: 'PT30M' },
     description:
-      'layout=stations only: step between times in milliseconds (a whole number of seconds, default 1800000). ' +
-      'Grid files use the source own valid times and have no step.',
-  },
-  {
-    name: 'source',
-    in: 'query',
-    schema: { type: 'string', default: 'merged' },
-    description:
-      '"merged" (default): priority ownership as /vector decides it, nodes owned by another source are FILL. ' +
-      'Or a dataset id from /coverage: that dataset alone, wherever it has values (higher-priority sources are not consulted).',
+      'layout=stations only: step between times as an ISO 8601 duration, a whole number of seconds (e.g. PT30M, PT1H; default PT30M). ' +
+      'Copy one from /coverage `time.defaultStep` or `time.steps`. Grid files use the source own valid times and have no step.',
   },
   {
     name: 'res',
@@ -747,7 +746,7 @@ const S100_FILE_PARAMS = [
   },
 ];
 
-const S100_FILE_RESPONSES = (product: string) => ({
+const S100_FILE_RESPONSES = (product: string, badRequest: string) => ({
   '200': {
     description: `An ${product} HDF5 file (IHO S-100 Part 10c).`,
     headers: {
@@ -761,7 +760,7 @@ const S100_FILE_RESPONSES = (product: string) => ({
     content: { 'application/x-hdf5': { schema: { type: 'string', format: 'binary' } } },
   },
   '304': { description: 'If-None-Match matched the ETag; no body.' },
-  '400': S100_ERROR_RESPONSE('Bad bbox, time, step, source, layout or res.'),
+  '400': S100_ERROR_RESPONSE(badRequest),
   '413': {
     description: 'More values (nodes x steps) than the budget, or more than the step cap in one instance. Nothing was sampled.',
     content: { 'application/json': { schema: { $ref: '#/components/schemas/BudgetError' } } },
@@ -789,6 +788,8 @@ const s100OpenApi = {
       '`/s111` and `/s104` are drafts (x-status: draft) and are NOT mounted yet. Vertical datum mapping is provisional (router-data#29).',
   },
   'x-open-questions': S100_OPEN_QUESTIONS,
+  // The standalone document is served on its own, so its paths are relative to the plugin router.
+  servers: [{ url: '/plugins/signalk-tidal-currents' }],
   paths: {
     '/coverage': {
       get: {
@@ -796,8 +797,11 @@ const s100OpenApi = {
         'x-status': 'implemented',
         'x-open-questions': S100_OPEN_QUESTIONS,
         description:
-          'Metadata only: nothing is sampled. One `sources[]` entry per dataset that reaches the box, in the user priority order ' +
-          '(`rank` is the position), with extent, native resolution, time range and steps, depth, `nodesInBox`, version and ETag. ' +
+          'Metadata only: nothing is sampled. One `sources[]` entry per dataset that has data inside the box (a dataset with nothing in the box ' +
+          "is not listed), in the user priority order (`rank` is the position), with the dataset's full extent, native resolution, time range and " +
+          'steps (ISO 8601 durations), depth, `nodesInBox`, version and ETag. A grid dataset whose slots have different depths is listed once per ' +
+          'depth (same `id`, own `depth`, `time` (only the slots of that depth) and `nodesInBox`, filed in the matching `files[]` group): select a depth ' +
+          'with the `depth` parameter of /s111; the time window alone does not select it. ' +
           '`files[]` says how the sources split into files: S-111 by layout (grid, stations) and depth, S-104 by vertical datum; ' +
           'a source that cannot be served (`s104Eligible: false`) is in no file. Data coding format: 2 = regular grid, 1 = fixed stations. ' +
           'Reflects changes at once (download, delete, priority). The ETag is in the body (`etag`); there is no HTTP ETag or 304 on this route. ' +
@@ -824,7 +828,10 @@ const s100OpenApi = {
             content: { 'application/json': { schema: { $ref: '#/components/schemas/CoverageResponse' } } },
           },
           '400': S100_ERROR_RESPONSE('Bad or repeated bbox, or a quantity other than current / waterLevel.'),
-          '503': S100_ERROR_RESPONSE('The plugin is stopped, or no data is loaded at all (no GRIB, UTCEF or harmonic data).'),
+          '500': S100_ERROR_RESPONSE('The coverage could not be computed. Fixed message `coverage unavailable`: no internal detail.'),
+          '503': S100_ERROR_RESPONSE(
+            'The plugin is stopped, or no data is loaded at all (no GRIB, UTCEF or harmonic data). Fixed messages: no internal detail.',
+          ),
         },
       },
     },
@@ -835,12 +842,30 @@ const s100OpenApi = {
         'x-open-questions': S100_OPEN_QUESTIONS,
         description:
           'DRAFT: not mounted yet (subproject 6). One HDF5 file for a box and a window: layout=grid (default) holds the gridded sources ' +
-          '(GRIB), one instance per source on its own nodes, cut to the box, no resampling; layout=stations holds the station sources ' +
+          '(GRIB), on their own nodes, cut to the box, no resampling: one instance per source, grid geometry and contiguous column run (a grid ' +
+          'split at +-180 gives two), each carrying the source id; layout=stations holds the station sources ' +
           '(UTCEF, legacy stations with a flood/ebb axis), one instance per dataset. `/coverage` says which of the two a caller needs. ' +
           'A value is written only where the instance source answers (as /vector decides), else FILL. Speed knots, direction degrees true toward. ' +
-          'One depth per file.',
+          'One depth per file: a window that spans several depths of a dataset is refused unless `depth` selects one.',
         parameters: [
           ...S100_FILE_PARAMS,
+          S100_SOURCE_PARAM(
+            '"merged" (default): priority ownership as /vector decides it, nodes owned by another source are FILL. ' +
+              'Or a current source `id` from /coverage (quantity current), as the layout accepts it: layout=grid the id of a GRIB dataset (install id, ' +
+              '`orphan:grib:<file>` or `grib:<file>`), layout=stations the id of a UTCEF or harmonic dataset (install id, `orphan:utcef:<file>`, `utcef:<file>` or ' +
+              '`legacy:harmonic`); file = dataset-relative path. That dataset alone, wherever it has values (higher-priority sources are not consulted). ' +
+              'A grid dataset listed once per depth is one id: select a depth with `depth`.',
+          ),
+          {
+            name: 'depth',
+            in: 'query',
+            required: false,
+            schema: { type: 'number', minimum: 0 },
+            description:
+              'Depth in metres below the surface (0 = surface), optional: select the depth of a /coverage entry (layout=grid). Only the slots of ' +
+              'that depth are used, for the window and its bracketing times. Required to get a dataset whose slots have several depths over a window ' +
+              'that spans them (otherwise refused).',
+          },
           {
             name: 'layout',
             in: 'query',
@@ -848,7 +873,7 @@ const s100OpenApi = {
             description: 'grid: dataCodingFormat 2; stations: dataCodingFormat 1.',
           },
         ],
-        responses: S100_FILE_RESPONSES('S-111'),
+        responses: S100_FILE_RESPONSES('S-111', 'Bad bbox, time, step, source, layout or res.'),
       },
     },
     '/s104': {
@@ -861,6 +886,11 @@ const s100OpenApi = {
           'highest-priority datum group, `/coverage` lists the others). Heights in metres above the datum. Mixed datums are refused.',
         parameters: [
           ...S100_FILE_PARAMS.filter((p) => p.name !== 'step'),
+          S100_SOURCE_PARAM(
+            '"merged" (default): the highest-priority datum group, as /vector decides ownership. ' +
+              'Or the `id` of an eligible water-level source from /coverage (an entry with quantity waterLevel and `s104Eligible` true; ' +
+              '`files[]` groups them by vertical datum, one datum per file). Ids of current sources and depth selection apply to /s111 only.',
+          ),
           {
             name: 'layout',
             in: 'query',
@@ -868,7 +898,7 @@ const s100OpenApi = {
             description: 'Grid only.',
           },
         ],
-        responses: S100_FILE_RESPONSES('S-104'),
+        responses: S100_FILE_RESPONSES('S-104', 'Bad bbox, time, source, layout or res.'),
       },
     },
   },
@@ -890,11 +920,17 @@ const s100OpenApi = {
           steps: { type: 'integer', description: 'Largest step count of one instance, set when it is over the step cap.' },
           suggestion: {
             type: 'object',
-            description: 'S100Suggestion. Absent keys: nothing smaller of that kind fits.',
+            description:
+              'What would fit, in the units of the query parameters (the HTTP body of a 413: `{ error, values, budget, suggestion }`). ' +
+              'The endpoint converts from the ms fields of the in-process `S100Suggestion` (`end` epoch ms, `stepMs`). ' +
+              'Absent keys: nothing smaller of that kind fits.',
             properties: {
               stride: { type: 'integer', description: 'res: the smallest power-of-two stride that fits.' },
-              end: { type: 'integer', description: 'Latest end that fits, epoch ms (start unchanged).' },
-              stepMs: { type: 'integer', description: 'layout=stations: smallest power-of-two multiple of the step that fits, ms.' },
+              end: { type: 'string', format: 'date-time', description: 'Latest end that fits (start unchanged).' },
+              step: {
+                type: 'string',
+                description: 'layout=stations: smallest power-of-two multiple of the step that fits, ISO 8601 duration (e.g. PT1H).',
+              },
             },
           },
         },
@@ -959,8 +995,17 @@ const s100OpenApi = {
           'etag',
         ],
         properties: {
-          id: { type: 'string', description: 'Install id, orphan:grib:<file>, orphan:utcef:<file> or legacy:harmonic.' },
-          rank: { type: 'integer', description: '0-based position in sources[] (priority order).' },
+          id: {
+            type: 'string',
+            description:
+              'The dataset id. A current source id is usable as `source=` of /s111; a waterLevel source id (s104Eligible true) as `source=` of /s104. A manifest install id, `orphan:grib:<file>`, `orphan:utcef:<file>`, ' +
+              '`grib:<file>` or `utcef:<file>` (files no stack entry owns; file = dataset-relative path), or `legacy:harmonic` (legacy ' +
+              'harmonic stations when the stack has no harmonic entry). /s111 accepts the GRIB ids with layout=grid and the UTCEF / harmonic ids with layout=stations. A grid dataset with several depths appears once per depth with the same id.',
+          },
+          rank: {
+            type: 'integer',
+            description: '0-based position in sources[] (priority order); per entry, also where an id repeats (one entry per depth).',
+          },
           kind: { type: 'string', enum: ['gribForecast', 'harmonicPrediction'] },
           quantity: { type: 'string', enum: ['current', 'waterLevel'] },
           dataDynamicity: { type: 'integer', enum: [5, 2], description: '5 = forecast, 2 = astronomical prediction.' },
@@ -992,7 +1037,9 @@ const s100OpenApi = {
           lastUpdated: { type: 'string', format: 'date-time', nullable: true },
           etag: {
             type: 'string',
-            description: 'Quoted strong ETag of this dataset version (dataset id, manifest version, file sizes and mtimes).',
+            description:
+              'Quoted strong ETag of this entry: dataset id, manifest version, file sizes and mtimes, and extent, resolution, depth and time ' +
+              'as served. Does not depend on the box (nodesInBox is not part of it).',
           },
           datum: {
             type: 'string',
@@ -1048,7 +1095,8 @@ const s100OpenApi = {
           etag: {
             type: 'string',
             description:
-              'Quoted strong ETag of this answer: the ordered (id, etag) list, the source-type order, the station reach, the box and the quantity.',
+              'Quoted strong ETag of this answer: every source entry (with its ETag and nodesInBox), the source-type order, the station reach, the box, ' +
+              'the quantity, the budget and a schema version. Whenever the body changes, it changes.',
           },
           budget: {
             type: 'object',
@@ -1229,6 +1277,18 @@ const openApiSpec = {
       put: {
         summary: 'Include (enabled: true) or exclude (enabled: false) a manifest install from the automatic update sweep',
         parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }],
+        requestBody: {
+          required: true,
+          content: {
+            'application/json': {
+              schema: {
+                type: 'object',
+                required: ['enabled'],
+                properties: { enabled: { type: 'boolean', description: 'false = excluded from the sweep, true = included.' } },
+              },
+            },
+          },
+        },
         responses: { '200': { description: 'OK' }, '400': { description: 'Invalid body' }, '404': { description: 'Unknown dataset id' } },
       },
     },
@@ -1236,6 +1296,20 @@ const openApiSpec = {
       get: { summary: 'Auto-download interval and last sweep', responses: { '200': { description: 'OK' } } },
       put: {
         summary: 'Set the auto-download interval in hours (0 = off)',
+        requestBody: {
+          required: true,
+          content: {
+            'application/json': {
+              schema: {
+                type: 'object',
+                required: ['intervalHours'],
+                properties: {
+                  intervalHours: { type: 'integer', enum: [...AUTO_DOWNLOAD_CHOICES], description: 'Hours between sweeps; 0 = off.' },
+                },
+              },
+            },
+          },
+        },
         responses: { '200': { description: 'OK' }, '400': { description: 'Invalid interval' } },
       },
     },

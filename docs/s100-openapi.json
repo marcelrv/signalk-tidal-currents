@@ -11,6 +11,11 @@
     "Instances with different time steps (GRIB 1 h, UTCEF 30 min), and an instance that is all FILL at times where another has data: does the reader combine them?",
     "Root bounds of a file whose box crosses +-180: west > east (as /coverage reports it) or east + 360? Today the writer states -180..180."
   ],
+  "servers": [
+    {
+      "url": "/plugins/signalk-tidal-currents"
+    }
+  ],
   "paths": {
     "/coverage": {
       "get": {
@@ -22,7 +27,7 @@
           "Instances with different time steps (GRIB 1 h, UTCEF 30 min), and an instance that is all FILL at times where another has data: does the reader combine them?",
           "Root bounds of a file whose box crosses +-180: west > east (as /coverage reports it) or east + 360? Today the writer states -180..180."
         ],
-        "description": "Metadata only: nothing is sampled. One `sources[]` entry per dataset that reaches the box, in the user priority order (`rank` is the position), with extent, native resolution, time range and steps, depth, `nodesInBox`, version and ETag. `files[]` says how the sources split into files: S-111 by layout (grid, stations) and depth, S-104 by vertical datum; a source that cannot be served (`s104Eligible: false`) is in no file. Data coding format: 2 = regular grid, 1 = fixed stations. Reflects changes at once (download, delete, priority). The ETag is in the body (`etag`); there is no HTTP ETag or 304 on this route. Also available in process: `getCoverage(bbox, { quantity })` on the `currentsApi` handle, with the same JSON. Registered on `/plugins/signalk-tidal-currents` only, not on `/signalk/v2/api/currents`. With data loaded, a box without sources answers 200 with empty `files` and `sources`.\n\nWater level (S-104) is schema only for now: no source supplies it yet. Vertical datum vocabulary (router-data#45), with the S-100 code each maps to (PROVISIONAL, router-data#29): `msl` = 3, `lat` = 23, `mllw` = 12; `model_native`, `chs_cd`, `igld85`, `lwd` have no code yet (null, not eligible). `datum_method`: `raw`, `model_mdt`, `model_mean`, `provider_field`, `official_grid`, `tide_model_grid`. A source is S-104 eligible only when its datum has a code, is not `model_native` and the method is not `raw` (model level is refused until router-data#28). A missing datum is never defaulted.",
+        "description": "Metadata only: nothing is sampled. One `sources[]` entry per dataset that has data inside the box (a dataset with nothing in the box is not listed), in the user priority order (`rank` is the position), with the dataset's full extent, native resolution, time range and steps (ISO 8601 durations), depth, `nodesInBox`, version and ETag. A grid dataset whose slots have different depths is listed once per depth (same `id`, own `depth`, `time` (only the slots of that depth) and `nodesInBox`, filed in the matching `files[]` group): select a depth with the `depth` parameter of /s111; the time window alone does not select it. `files[]` says how the sources split into files: S-111 by layout (grid, stations) and depth, S-104 by vertical datum; a source that cannot be served (`s104Eligible: false`) is in no file. Data coding format: 2 = regular grid, 1 = fixed stations. Reflects changes at once (download, delete, priority). The ETag is in the body (`etag`); there is no HTTP ETag or 304 on this route. Also available in process: `getCoverage(bbox, { quantity })` on the `currentsApi` handle, with the same JSON. Registered on `/plugins/signalk-tidal-currents` only, not on `/signalk/v2/api/currents`. With data loaded, a box without sources answers 200 with empty `files` and `sources`.\n\nWater level (S-104) is schema only for now: no source supplies it yet. Vertical datum vocabulary (router-data#45), with the S-100 code each maps to (PROVISIONAL, router-data#29): `msl` = 3, `lat` = 23, `mllw` = 12; `model_native`, `chs_cd`, `igld85`, `lwd` have no code yet (null, not eligible). `datum_method`: `raw`, `model_mdt`, `model_mean`, `provider_field`, `official_grid`, `tide_model_grid`. A source is S-104 eligible only when its datum has a code, is not `model_native` and the method is not `raw` (model level is refused until router-data#28). A missing datum is never defaulted.",
         "parameters": [
           {
             "name": "bbox",
@@ -67,8 +72,18 @@
               }
             }
           },
+          "500": {
+            "description": "The coverage could not be computed. Fixed message `coverage unavailable`: no internal detail.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
           "503": {
-            "description": "The plugin is stopped, or no data is loaded at all (no GRIB, UTCEF or harmonic data).",
+            "description": "The plugin is stopped, or no data is loaded at all (no GRIB, UTCEF or harmonic data). Fixed messages: no internal detail.",
             "content": {
               "application/json": {
                 "schema": {
@@ -90,7 +105,7 @@
           "Instances with different time steps (GRIB 1 h, UTCEF 30 min), and an instance that is all FILL at times where another has data: does the reader combine them?",
           "Root bounds of a file whose box crosses +-180: west > east (as /coverage reports it) or east + 360? Today the writer states -180..180."
         ],
-        "description": "DRAFT: not mounted yet (subproject 6). One HDF5 file for a box and a window: layout=grid (default) holds the gridded sources (GRIB), one instance per source on its own nodes, cut to the box, no resampling; layout=stations holds the station sources (UTCEF, legacy stations with a flood/ebb axis), one instance per dataset. `/coverage` says which of the two a caller needs. A value is written only where the instance source answers (as /vector decides), else FILL. Speed knots, direction degrees true toward. One depth per file.",
+        "description": "DRAFT: not mounted yet (subproject 6). One HDF5 file for a box and a window: layout=grid (default) holds the gridded sources (GRIB), on their own nodes, cut to the box, no resampling: one instance per source, grid geometry and contiguous column run (a grid split at +-180 gives two), each carrying the source id; layout=stations holds the station sources (UTCEF, legacy stations with a flood/ebb axis), one instance per dataset. `/coverage` says which of the two a caller needs. A value is written only where the instance source answers (as /vector decides), else FILL. Speed knots, direction degrees true toward. One depth per file: a window that spans several depths of a dataset is refused unless `depth` selects one.",
         "parameters": [
           {
             "name": "bbox",
@@ -123,19 +138,11 @@
             "name": "step",
             "in": "query",
             "schema": {
-              "type": "integer",
-              "minimum": 1000
-            },
-            "description": "layout=stations only: step between times in milliseconds (a whole number of seconds, default 1800000). Grid files use the source own valid times and have no step."
-          },
-          {
-            "name": "source",
-            "in": "query",
-            "schema": {
               "type": "string",
-              "default": "merged"
+              "example": "PT30M",
+              "default": "PT30M"
             },
-            "description": "\"merged\" (default): priority ownership as /vector decides it, nodes owned by another source are FILL. Or a dataset id from /coverage: that dataset alone, wherever it has values (higher-priority sources are not consulted)."
+            "description": "layout=stations only: step between times as an ISO 8601 duration, a whole number of seconds (e.g. PT30M, PT1H; default PT30M). Copy one from /coverage `time.defaultStep` or `time.steps`. Grid files use the source own valid times and have no step."
           },
           {
             "name": "res",
@@ -146,6 +153,25 @@
               "default": 1
             },
             "description": "Opt-in thinning by a whole node stride (every res-th node of the source grid from its index 0). Never resamples."
+          },
+          {
+            "name": "source",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "default": "merged"
+            },
+            "description": "\"merged\" (default): priority ownership as /vector decides it, nodes owned by another source are FILL. Or a current source `id` from /coverage (quantity current), as the layout accepts it: layout=grid the id of a GRIB dataset (install id, `orphan:grib:<file>` or `grib:<file>`), layout=stations the id of a UTCEF or harmonic dataset (install id, `orphan:utcef:<file>`, `utcef:<file>` or `legacy:harmonic`); file = dataset-relative path. That dataset alone, wherever it has values (higher-priority sources are not consulted). A grid dataset listed once per depth is one id: select a depth with `depth`."
+          },
+          {
+            "name": "depth",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "number",
+              "minimum": 0
+            },
+            "description": "Depth in metres below the surface (0 = surface), optional: select the depth of a /coverage entry (layout=grid). Only the slots of that depth are used, for the window and its bracketing times. Required to get a dataset whose slots have several depths over a window that spans them (otherwise refused)."
           },
           {
             "name": "layout",
@@ -275,15 +301,6 @@
             "description": "Last time, inclusive. Default follows from start."
           },
           {
-            "name": "source",
-            "in": "query",
-            "schema": {
-              "type": "string",
-              "default": "merged"
-            },
-            "description": "\"merged\" (default): priority ownership as /vector decides it, nodes owned by another source are FILL. Or a dataset id from /coverage: that dataset alone, wherever it has values (higher-priority sources are not consulted)."
-          },
-          {
             "name": "res",
             "in": "query",
             "schema": {
@@ -292,6 +309,15 @@
               "default": 1
             },
             "description": "Opt-in thinning by a whole node stride (every res-th node of the source grid from its index 0). Never resamples."
+          },
+          {
+            "name": "source",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "default": "merged"
+            },
+            "description": "\"merged\" (default): the highest-priority datum group, as /vector decides ownership. Or the `id` of an eligible water-level source from /coverage (an entry with quantity waterLevel and `s104Eligible` true; `files[]` groups them by vertical datum, one datum per file). Ids of current sources and depth selection apply to /s111 only."
           },
           {
             "name": "layout",
@@ -330,7 +356,7 @@
             "description": "If-None-Match matched the ETag; no body."
           },
           "400": {
-            "description": "Bad bbox, time, step, source, layout or res.",
+            "description": "Bad bbox, time, source, layout or res.",
             "content": {
               "application/json": {
                 "schema": {
@@ -421,19 +447,20 @@
           },
           "suggestion": {
             "type": "object",
-            "description": "S100Suggestion. Absent keys: nothing smaller of that kind fits.",
+            "description": "What would fit, in the units of the query parameters (the HTTP body of a 413: `{ error, values, budget, suggestion }`). The endpoint converts from the ms fields of the in-process `S100Suggestion` (`end` epoch ms, `stepMs`). Absent keys: nothing smaller of that kind fits.",
             "properties": {
               "stride": {
                 "type": "integer",
                 "description": "res: the smallest power-of-two stride that fits."
               },
               "end": {
-                "type": "integer",
-                "description": "Latest end that fits, epoch ms (start unchanged)."
+                "type": "string",
+                "format": "date-time",
+                "description": "Latest end that fits (start unchanged)."
               },
-              "stepMs": {
-                "type": "integer",
-                "description": "layout=stations: smallest power-of-two multiple of the step that fits, ms."
+              "step": {
+                "type": "string",
+                "description": "layout=stations: smallest power-of-two multiple of the step that fits, ISO 8601 duration (e.g. PT1H)."
               }
             }
           }
@@ -574,11 +601,11 @@
         "properties": {
           "id": {
             "type": "string",
-            "description": "Install id, orphan:grib:<file>, orphan:utcef:<file> or legacy:harmonic."
+            "description": "The dataset id. A current source id is usable as `source=` of /s111; a waterLevel source id (s104Eligible true) as `source=` of /s104. A manifest install id, `orphan:grib:<file>`, `orphan:utcef:<file>`, `grib:<file>` or `utcef:<file>` (files no stack entry owns; file = dataset-relative path), or `legacy:harmonic` (legacy harmonic stations when the stack has no harmonic entry). /s111 accepts the GRIB ids with layout=grid and the UTCEF / harmonic ids with layout=stations. A grid dataset with several depths appears once per depth with the same id."
           },
           "rank": {
             "type": "integer",
-            "description": "0-based position in sources[] (priority order)."
+            "description": "0-based position in sources[] (priority order); per entry, also where an id repeats (one entry per depth)."
           },
           "kind": {
             "type": "string",
@@ -669,7 +696,7 @@
           },
           "etag": {
             "type": "string",
-            "description": "Quoted strong ETag of this dataset version (dataset id, manifest version, file sizes and mtimes)."
+            "description": "Quoted strong ETag of this entry: dataset id, manifest version, file sizes and mtimes, and extent, resolution, depth and time as served. Does not depend on the box (nodesInBox is not part of it)."
           },
           "datum": {
             "type": "string",
@@ -798,7 +825,7 @@
           },
           "etag": {
             "type": "string",
-            "description": "Quoted strong ETag of this answer: the ordered (id, etag) list, the source-type order, the station reach, the box and the quantity."
+            "description": "Quoted strong ETag of this answer: every source entry (with its ETag and nodesInBox), the source-type order, the station reach, the box, the quantity, the budget and a schema version. Whenever the body changes, it changes."
           },
           "budget": {
             "type": "object",

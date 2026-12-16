@@ -17,6 +17,12 @@
  * format is a container attribute in S-100 Part 10c).
  */
 
+/**
+ * Dataset id of the legacy (OpenCPN/XTide) harmonic stations when the stack has no harmonic entry: the one id
+ * `/coverage` lists and the station sampler labels (and accepts as `source=`) them with.
+ */
+export const LEGACY_HARMONIC_ID = 'legacy:harmonic';
+
 /** S-100 Part 10c `dataDynamicity` values used here. */
 export const S100Dynamicity = {
   /** Harmonic prediction (UTCEF, legacy stations). */

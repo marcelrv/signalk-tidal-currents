@@ -250,7 +250,7 @@ export function createCurrentsApi(state: ApiState, isRunning: () => boolean): Cu
       if (!isRunning()) return notRunning();
       const b = bbox ?? ({} as Partial<typeof bbox>);
       return invoke(
-        handleCoverage,
+        (st, req, res) => handleCoverage(st, req, res, isRunning),
         state,
         {},
         definedOnly({ bbox: `${b.west},${b.south},${b.east},${b.north}`, quantity: opts?.quantity }),

@@ -22,6 +22,8 @@
  *   [start, end], plus the bracketing slots (the last slot at or before
  *   `start`, the first at or after `end`) when the window overlaps the
  *   series, so a window between two slots still gets times that cover it.
+ *   With `depth` set, a series' slots are first filtered to that depth, then
+ *   windowed and bracketed (so one depth's times never pull in another depth's).
  *   There is no `step` parameter and no time interpolation here (that is for
  *   the endpoint to add later); values are read straight from the slot, never interpolated
  *   (at a slot time `/vector` returns exactly that slot where both of its
@@ -47,15 +49,13 @@
  *   plan (it can only repeat them).
  */
 
-import * as path from 'node:path';
-
 import type { ApiState } from './api.js';
 import { BboxWrap, createResolveCtxForBox } from './bbox.js';
 import type { Grib2Grid } from './grib2.js';
-import { GridSeries, TimeDependence, bracketIndex, gribSeriesDefinedAt } from './gribcurrents.js';
+import { GridSeries, TimeDependence, bracketIndex, gribSeriesDefinedAt, gribSubsetSeries } from './gribcurrents.js';
 import { KNOTS_TO_MS } from './predict.js';
 import { CtxLayer, claimAt, stationReachKm } from './resolve.js';
-import { S100Dynamicity, S100Instance, S100_MAX_STEPS, S111Data, S111InstanceValues } from './s100Types.js';
+import { LEGACY_HARMONIC_ID, S100Dynamicity, S100Instance, S100_MAX_STEPS, S111Data, S111InstanceValues } from './s100Types.js';
 
 /** Default value budget: nodes x steps summed over all instances (about 32 MB of raw float32 pairs). Dirk's largest request (#19): about 3.5 x 3.5 degrees, 96 h, at the source's own steps. */
 export const S100_DEFAULT_BUDGET = 4_000_000;
@@ -124,6 +124,14 @@ export interface S100SampleRequest {
   source?: 'merged' | string;
   /** Keep every stride-th node of the source grid from its index 0 (positive integer, default 1). */
   stride?: number;
+  /**
+   * Depth selector (metres below the surface, 0 = surface; compared at 1e-6 m). Absent: every slot takes part and a
+   * window that mixes depths is refused. Set: each series' slots are filtered to that depth BEFORE the window and
+   * its bracketing slots are planned, for merged and explicit sources alike (budget and suggestions use the filtered
+   * slots). Ownership is unchanged (`claimAt` decides who answers at each slot time); a series without a slot at
+   * that depth contributes nothing.
+   */
+  depth?: number;
 }
 
 export interface S100SampleCounters {
@@ -171,19 +179,28 @@ interface Plan {
   slotIdx: number[];
 }
 
-/** Slots in [start, end] plus the bracketing ones (last at or before start, first at or after end) where the window overlaps the series. */
-function windowSlots(series: GridSeries, start: number, end: number): number[] {
-  const slots = series.slots;
-  const n = slots.length;
-  if (n === 0 || start > slots[n - 1].time || end < slots[0].time) return [];
+/** A depth rounded to 1e-6 m: decimal scale noise (0.30000000000000004 vs 0.3) is one depth. */
+const depthKey = (d: number): number => Math.round(d * 1e6) / 1e6;
+
+/**
+ * Indexes into `series.slots` in [start, end] plus the bracketing ones (last at or before start, first at or after
+ * end) where the window overlaps the series. With `depth`, only the slots of that depth are considered at all (so
+ * bracketing never reaches a slot of another depth).
+ */
+function windowSlots(series: GridSeries, start: number, end: number, depth?: number): number[] {
+  const all = series.slots;
+  const idx: number[] = [];
+  for (let i = 0; i < all.length; i++) if (depth === undefined || depthKey(all[i].depth) === depth) idx.push(i);
+  const n = idx.length;
+  if (n === 0 || start > all[idx[n - 1]].time || end < all[idx[0]].time) return [];
   let lo = -1;
   let hi = n;
   for (let i = 0; i < n; i++) {
-    if (slots[i].time <= start) lo = i;
-    if (slots[i].time >= end && hi === n) hi = i;
+    if (all[idx[i]].time <= start) lo = i;
+    if (all[idx[i]].time >= end && hi === n) hi = i;
   }
   const out: number[] = [];
-  for (let i = Math.max(lo, 0); i < n && i <= Math.min(hi, n - 1); i++) out.push(i);
+  for (let i = Math.max(lo, 0); i < n && i <= Math.min(hi, n - 1); i++) out.push(idx[i]);
   return out;
 }
 
@@ -247,7 +264,24 @@ export function gridNodesInBox(g: GridSeries['grid'], box: BboxWrap, stride = 1)
   return rows * columnRuns(g, box, stride).reduce((a, run) => a + run.length, 0);
 }
 
-function plansFor(layers: readonly CtxLayer[], box: BboxWrap, stride: number, start: number, end: number): Plan[] {
+/**
+ * Does the series define a value at some node the sampler plans for this grid in the box (the same rows and columns
+ * as `gridNodesInBox`, tested with the sampler's own sea test)? Stops at the first defined node. A land-only or
+ * never-defined box answers false, which is exactly when sampling it finds no values.
+ */
+export function gridHasDefinedNodeInBox(series: GridSeries, box: BboxWrap, stride = 1): boolean {
+  const g = series.grid;
+  const rows = rowIndexes(g, box, stride);
+  if (rows.length === 0) return false;
+  const runs = columnRuns(g, box, stride);
+  for (const j of rows) {
+    const lat = g.lat0 + j * g.dj;
+    for (const run of runs) for (const c of run) if (gribSeriesDefinedAt(series, lat, c.lon)) return true;
+  }
+  return false;
+}
+
+function plansFor(layers: readonly CtxLayer[], box: BboxWrap, stride: number, start: number, end: number, depth?: number): Plan[] {
   const plans: Plan[] = [];
   const seen = new Set<GridSeries>();
   /** Files of the stack layers seen so far, per grid geometry (the grid object is shared per geometry). */
@@ -266,7 +300,7 @@ function plansFor(layers: readonly CtxLayer[], box: BboxWrap, stride: number, st
         if (!set) stackFiles.set(series.grid, (set = new Set()));
         for (const f of series.files) set.add(f);
       }
-      const slotIdx = windowSlots(series, start, end);
+      const slotIdx = windowSlots(series, start, end, depth);
       if (slotIdx.length === 0) continue;
       const g = series.grid;
       const rowIdx = rowIndexes(g, box, stride);
@@ -296,11 +330,20 @@ const fits = (plans: readonly Plan[], budget: number): boolean => {
 };
 const valuesOf = (plans: readonly Plan[]): number => plans.reduce((a, p) => a + nodesOf(p) * p.slotIdx.length, 0);
 
-function suggest(layers: readonly CtxLayer[], box: BboxWrap, stride: number, start: number, end: number, budget: number, plans: Plan[]) {
+function suggest(
+  layers: readonly CtxLayer[],
+  box: BboxWrap,
+  stride: number,
+  start: number,
+  end: number,
+  budget: number,
+  plans: Plan[],
+  depth?: number,
+) {
   const suggestion: S100Suggestion = {};
   for (let p = 1; p <= 1 << 20; p *= 2) {
     if (p <= stride) continue;
-    const ps = plansFor(layers, box, p, start, end);
+    const ps = plansFor(layers, box, p, start, end, depth);
     if (valuesOf(ps) === 0) break; // a coarser stride only has fewer nodes
     if (fits(ps, budget)) {
       suggestion.stride = p;
@@ -311,7 +354,7 @@ function suggest(layers: readonly CtxLayer[], box: BboxWrap, stride: number, sta
   // (bracketing slots included, via plansFor) never decreases with the end, so binary search.
   // Known limitation: this suggested shorter end is a planned-work bound (slot times of the planned series). In rare
   // overlapping-grid cases the retry with it can still yield no values; to be handled with the /s111 endpoint (subproject 6).
-  const cand = [...new Set(plans.flatMap((pl) => pl.series.slots.map((sl) => sl.time)))]
+  const cand = [...new Set(plans.flatMap((pl) => pl.slotIdx.map((i) => pl.series.slots[i].time)))]
     .filter((t) => t >= start && t <= end)
     .sort((a, b) => a - b);
   let lo = 0;
@@ -319,7 +362,7 @@ function suggest(layers: readonly CtxLayer[], box: BboxWrap, stride: number, sta
   let best = -1;
   while (lo <= hi) {
     const mid = (lo + hi) >> 1;
-    if (fits(plansFor(layers, box, stride, start, cand[mid]), budget)) {
+    if (fits(plansFor(layers, box, stride, start, cand[mid], depth), budget)) {
       best = mid;
       lo = mid + 1;
     } else hi = mid - 1;
@@ -359,6 +402,9 @@ export async function sampleS111Grid(state: ApiState, req: S100SampleRequest, op
   if (Math.abs(start) > MAX_EPOCH_MS || Math.abs(end) > MAX_EPOCH_MS)
     throw new S100RequestError('start and end must be representable times');
   if (!Number.isFinite(budget) || budget < 1) throw new S100RequestError('budget must be positive');
+  if (req.depth !== undefined && (!Number.isFinite(req.depth) || req.depth < 0))
+    throw new S100RequestError('depth must be a number >= 0 (metres below the surface)');
+  const wantDepth = req.depth === undefined ? undefined : depthKey(req.depth);
   if (opts.signal?.aborted) throw abortError();
 
   const ctx = createResolveCtxForBox(state, stationReachKm(state), box);
@@ -366,19 +412,36 @@ export async function sampleS111Grid(state: ApiState, req: S100SampleRequest, op
   const explicit = source !== 'merged';
   if (explicit) {
     const named = ctx.snapshot.find((l) => l.datasetId === source);
-    if (!named) throw new S100RequestError(`unknown source '${source}'`);
-    if (named.type !== 'grib2') throw new S100RequestError(`source '${source}' is not a GRIB dataset (only GRIB is sampled here)`);
-    layers = ctx.layers.filter((l) => l.type === 'grib2' && l.datasetId === source);
+    if (named) {
+      if (named.type !== 'grib2') throw new S100RequestError(`source '${source}' is not a GRIB dataset (only GRIB is sampled here)`);
+      layers = ctx.layers.filter((l) => l.type === 'grib2' && l.datasetId === source);
+    } else if (source.startsWith('grib:') && source.length > 5) {
+      // An unstacked file, as `/coverage` lists it: `grib:<dataset-relative file>`. Served as its own layer over just that file.
+      const file = source.slice(5);
+      if (!ctx.grib || !ctx.fullLayers.some((l) => l.type === 'grib2' && !l.stack) || !ctx.grib.series.some((s) => s.files.includes(file)))
+        throw new S100RequestError(`unknown source '${source}'`);
+      const fallback = ctx.layers.find((l) => l.type === 'grib2' && !l.stack);
+      layers = fallback
+        ? [{ ...fallback, datasetId: source, files: new Set([file]), series: gribSubsetSeries(ctx.grib, new Set([file])) }]
+        : [];
+    } else if (source.startsWith('utcef:') || source === LEGACY_HARMONIC_ID) {
+      throw new S100RequestError(`source '${source}' is not a GRIB dataset (only GRIB is sampled here)`);
+    } else throw new S100RequestError(`unknown source '${source}'`);
     if (layers.length === 0) throw new S100RequestError(`source '${source}' has no data in the requested box`);
   } else if (!ctx.layers.some((l) => l.type === 'grib2')) {
     throw new S100RequestError('no GRIB data in the requested box');
   }
 
-  const plans = plansFor(layers, box, stride, start, end);
-  if (plans.length === 0) throw new S100RequestError('no GRIB nodes and times inside the requested box and window');
+  const plans = plansFor(layers, box, stride, start, end, wantDepth);
+  if (plans.length === 0)
+    throw new S100RequestError(
+      wantDepth === undefined
+        ? 'no GRIB nodes and times inside the requested box and window'
+        : `no GRIB nodes and times at depth ${wantDepth} m inside the requested box and window`,
+    );
   const total = valuesOf(plans);
   if (total > budget || stepsOf(plans) > S100_MAX_STEPS)
-    throw new S100BudgetError(total, budget, suggest(layers, box, stride, start, end, budget, plans), stepsOf(plans));
+    throw new S100BudgetError(total, budget, suggest(layers, box, stride, start, end, budget, plans, wantDepth), stepsOf(plans));
 
   const counters: S100SampleCounters = opts.counters ?? { claims: 0, layerProbes: 0, samples: 0, nodes: 0, values: 0, claimPasses: 0 };
   Object.assign(counters, { claims: 0, layerProbes: 0, samples: 0, nodes: 0, values: 0, claimPasses: 0 });
@@ -439,7 +502,7 @@ export async function sampleS111Grid(state: ApiState, req: S100SampleRequest, op
     const labelFor = (file: string): string => {
       for (const l of ctx.snapshot)
         if (l.stack && l.type === 'grib2' && l.datasetId !== undefined && l.files?.has(file)) return l.datasetId;
-      return `grib:${path.basename(file)}`;
+      return `grib:${file}`;
     };
     const ownFor = async (t: number): Promise<Uint8Array> => {
       const key = rangeKeyAt(t);
@@ -519,7 +582,7 @@ export async function sampleS111Grid(state: ApiState, req: S100SampleRequest, op
           await turn(false);
         }
       }
-      if (slotAny) planDepths.add(Math.round(slot.depth * 1e6) / 1e6); // decimal scale noise (0.30000000000000004 vs 0.3) is one depth
+      if (slotAny) planDepths.add(depthKey(slot.depth)); // decimal scale noise (0.30000000000000004 vs 0.3) is one depth
       times.push(t);
       speeds.push(sp);
       directions.push(di);
@@ -549,7 +612,7 @@ export async function sampleS111Grid(state: ApiState, req: S100SampleRequest, op
   // One depth per file (S-111 root attribute): a subsurface field is not written as surface, mixed depths are refused.
   if (depths.size > 1)
     throw new S100RequestError(
-      `the requested box and window mix current depths (${[...depths].sort((a, b) => a - b).join(', ')} m); request a window or source with a single depth`,
+      `the requested box and window mix current depths (${[...depths].sort((a, b) => a - b).join(', ')} m); pass depth=<m> (a depth of the /coverage entry) to select one`,
     );
   const [depth] = depths;
   return {

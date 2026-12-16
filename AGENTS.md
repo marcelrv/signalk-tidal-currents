@@ -123,14 +123,17 @@ harmonic currents — see `specs/utcef-specification.md` in `router-data`).
   from one handler (`handleCoverage` stub in `api.ts` does
   `await import('./s100Coverage.js')`, so nothing S-100 loads, or stays in
   memory, until the first request; a test pins this with a loader hook).
-  Metadata only: `sources[]` per dataset reaching the box in the resolver's
-  layer order (stack id, or `grib:<file>` / `utcef:<file>` for unstacked
-  files, `legacy:harmonic` for the legacy stations), `files[]` = how they split
-  into S-111 (layout, depth) and S-104 (vertical datum) files, ETags (per
-  source: id + manifest version from `ApiState.datasetVersions()` + file
-  size/mtime; top level adds source-type order, `stationReachKm`, box,
-  quantity; no cache, so they follow a download, delete or priority change at
-  once). `nodesInBox` uses `gridNodesInBox` (s100Sample.ts, same row/column
+  Metadata only: `sources[]` per dataset with data INSIDE the box (nothing in the box = not listed, not filed)
+  in the resolver's layer order, each describing its whole dataset (full extent, times, finest resolution;
+  only `nodesInBox` depends on the box). Ids are the samplers' `source=` vocabulary, each sampler accepting its own kind:
+  `sampleS111Grid` the stack ids of GRIB datasets and `grib:<file>`; `sampleS111Stations` the stack ids of UTCEF /
+  harmonic datasets, `utcef:<file>` and `legacy:harmonic` (`LEGACY_HARMONIC_ID`, s100Types.ts; file = dataset-relative
+  path). A GRIB dataset with several depths is listed once PER DEPTH (same id, own depth/time/nodes; select a depth
+  with the sampler's `depth` = the entry's `depth.depth`, the time window never selects it). `files[]` = how they split into S-111 (layout, depth) and S-104 (vertical datum). ETags (per source:
+  id + manifest version from `ApiState.datasetVersions()` + file size/mtime + the served extent/resolution/depth/
+  time; top level hashes the whole body inputs incl. `COVERAGE_SCHEMA`, budget and step cap; no cache, so they
+  follow a download, delete or priority change at once). The 500 and 503 bodies are fixed messages (causes are
+  logged); `HarmonicsData.loadedFiles` records the HARMONIC/IDX pair so a request never walks the directory. `nodesInBox` uses `gridNodesInBox` (s100Sample.ts, same row/column
   selection as the plans) and `ranksIn` (stations). Water level is schema
   only: `waterLevelEligibility` is the pure rule (datum vocabulary of
   router-data#45; codes provisional, router-data#29), `buildCoverage` takes
@@ -139,7 +142,7 @@ harmonic currents — see `specs/utcef-specification.md` in `router-data`).
   exported `s100OpenApi` in `index.ts`; `npm run openapi:dump` writes it to
   `docs/s100-openapi.json`.
 - `src/s100Sample.ts` — `sampleS111Grid(state, {box, start, end, source?,
-stride?}, {budget?, yieldMs?, signal?, now?, counters?})` → `S111Data`, GRIB
+stride?, depth?}, {budget?, yieldMs?, signal?, now?, counters?})` → `S111Data`, GRIB
   only (UTCEF/stations = 4b). Not imported by `index.ts`/`api.ts`, no module
   cache. One instance per (layer, grid geometry) reaching the box, on the
   source's OWN nodes (no resampling; `stride` = every n-th node from grid index
@@ -148,7 +151,9 @@ stride?}, {budget?, yieldMs?, signal?, now?, counters?})` → `S111Data`, GRIB
   (hourly slots, request 01:10–01:50 → 01:00 and 02:00; the budget counts them
   too), values straight from the slot (u/v m/s → knots, direction TOWARD), never
   interpolated. `S111Data.depth` is set when the contributing slots are
-  subsurface (type 160, one depth; mixed depths → `S100RequestError`). Ownership per (node,
+  subsurface (type 160, one depth; mixed depths → `S100RequestError` telling the caller to pass `depth=<m>`). `depth`
+  (m below the surface, 1e-6 compare) filters each series' slots to that depth BEFORE windowing/bracketing
+  (merged and explicit sources, budget and suggestions too); ownership is unchanged (`claimAt` on the full series). Ownership per (node,
   time) = `claimAt` (its optional `TimeDependence` out-flag) answers with this
   layer/series, else NaN; claims run once per range key (which GRIB series are
   in range) for all sea nodes, only flagged coastline nodes are re-claimed per

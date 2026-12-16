@@ -10,16 +10,18 @@
 import { strict as assert } from 'node:assert';
 import { spawnSync } from 'node:child_process';
 import * as fs from 'node:fs';
+import fsCjs from 'node:fs';
 import * as module from 'node:module';
+import { syncBuiltinESMExports } from 'node:module';
 import * as path from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
-import { ApiState, DatasetVersion, registerS100Routes } from '../dist/api.js';
-import { BboxWrap, parseBboxWrap } from '../dist/bbox.js';
+import { ApiState, DatasetVersion, handleCoverage, registerS100Routes, stationReachKm } from '../dist/api.js';
+import { BboxWrap, createResolveCtxForBox, parseBboxWrap } from '../dist/bbox.js';
 import { CoverageDto, CoverageSourceDto, CurrentsApiError, CurrentsApiV1, createCurrentsApi } from '../dist/currentsApi.js';
 import { createGribSource } from '../dist/gribcurrents.js';
-import { loadHarmonicsDir } from '../dist/harmonics.js';
+import { findHarmonicFiles, loadHarmonicsDir } from '../dist/harmonics.js';
 import { pluginConstructor, s100OpenApi } from '../dist/index.js';
 import { isVectorCapable } from '../dist/predict.js';
 import {
@@ -31,9 +33,10 @@ import {
   unionArcs,
   waterLevelEligibility,
 } from '../dist/s100Coverage.js';
-import { sampleS111Grid } from '../dist/s100Sample.js';
+import { S100RequestError, sampleS111Grid } from '../dist/s100Sample.js';
 import { S100SampleCounters } from '../dist/s100Sample.js';
 import { S100StationCounters, sampleS111Stations } from '../dist/s100SampleStations.js';
+import { LEGACY_HARMONIC_ID } from '../dist/s100Types.js';
 import { createUtcefSource } from '../dist/utcef.js';
 import { encodeGrib2File } from './grib2-testutil.js';
 import { HOUR, ROOT, T0, UtcefStationSpec, gribDirOf, uvFields, writeUtcefDir } from './grid-testutil.js';
@@ -119,6 +122,8 @@ const sourceOf = (c: CoverageDto, id: string): CoverageSourceDto => {
   return s;
 };
 
+const SHA_A = 'a'.repeat(64);
+const SHA_B = 'b'.repeat(64);
 const W = '4.5,52.5,6,54'; // around the 4.9..5.5 x 52.9..53.5 fixtures
 const A = (hours = [0, 1, 2]) => series(52.9, 4.9, 0.1, 7, hours);
 const THREE = (): Record<string, Fields> => ({ 'a.grb2': A(), 'b.grb2': A(), 'c.grb2': A() });
@@ -203,6 +208,7 @@ test('coverage: datasets outside the box are left out; a crossing box keeps sour
 });
 
 test('coverage: unionArcs picks the smallest arc, whatever the frame', () => {
+  assert.equal(unionArcs([]), null, 'no arcs: nothing to span, not the whole world');
   assert.deepEqual(unionArcs([{ start: 170, width: 20 }]), { west: 170, east: -170 });
   assert.deepEqual(
     unionArcs([
@@ -242,7 +248,7 @@ test('coverage: unionArcs picks the smallest arc, whatever the frame', () => {
 
 test('coverage: GRIB source details - resolution, times, mixed steps, extent, version', async () => {
   const versions = new Map<string, DatasetVersion>([
-    ['A', { cycle: '2026-01-10T00:00:00Z', downloadedAt: '2026-01-10T05:30:00Z', sha256: 'abc' }],
+    ['A', { cycle: '2026-01-10T00:00:00Z', downloadedAt: '2026-01-10T05:30:00Z', sha256: SHA_A }],
   ]);
   const state = stateOf({
     grib: { 'a.grb2': A([0, 1, 2, 5, 8]), 'b.grb2': A([0, 1, 2]) },
@@ -267,7 +273,7 @@ test('coverage: GRIB source details - resolution, times, mixed steps, extent, ve
   assert.deepEqual(a.time.steps, ['PT1H', 'PT3H'], 'distinct intervals of the mixed 1 h / 3 h series');
   assert.equal(a.time.defaultStep, undefined);
   assert.equal(a.depth, null, 'surface');
-  assert.deepEqual(a.version, { cycle: '2026-01-10T00:00:00Z', downloadedAt: '2026-01-10T05:30:00Z', sha256: 'abc' });
+  assert.deepEqual(a.version, { cycle: '2026-01-10T00:00:00Z', downloadedAt: '2026-01-10T05:30:00Z', sha256: SHA_A });
   assert.equal(a.lastUpdated, '2026-01-10T05:30:00.000Z');
   assert.match(a.etag, /^"s-[0-9a-f]{16}"$/);
   const b = sourceOf(c, 'orphan:grib:b.grb2');
@@ -301,7 +307,7 @@ test('coverage: nodesInBox equals what the sampler plans (plain, partial and cro
   }
 });
 
-test('coverage: depth - surface is null, a subsurface level is heightOrDepth below datum 3, mixed depths report the shallowest', async () => {
+test('coverage: depth - surface is null, a subsurface level is heightOrDepth below datum 3, mixed depths are listed once per depth', async () => {
   const state = stateOf({
     grib: { 'a.grb2': A(), 'd10.grb2': atDepth(A(), 10), 'm.grb2': [...atDepth(A([0, 1]), 20), ...atDepth(A([2, 3]), 5)] },
     stack: [
@@ -313,10 +319,55 @@ test('coverage: depth - surface is null, a subsurface level is heightOrDepth bel
   const c = await cover(state, W);
   assert.equal(sourceOf(c, 'A').depth, null);
   assert.deepEqual(sourceOf(c, 'D10').depth, { kind: 'heightOrDepth', depth: 10, verticalDatum: 3 });
-  assert.deepEqual(sourceOf(c, 'MIX').depth, { kind: 'heightOrDepth', depth: 5, verticalDatum: 3 });
+  // MIX: hours 0-1 at 20 m, hours 2-3 at 5 m: one entry per depth (shallowest first), each with its own times and
+  // filed under its own depth; rank is the position in sources[].
+  const mix = c.sources.filter((x) => x.id === 'MIX');
+  assert.deepEqual(
+    mix.map((x) => x.depth),
+    [
+      { kind: 'heightOrDepth', depth: 5, verticalDatum: 3 },
+      { kind: 'heightOrDepth', depth: 20, verticalDatum: 3 },
+    ],
+  );
+  assert.deepEqual(
+    mix.map((x) => [x.time.start, x.time.end, x.time.count, x.time.steps]),
+    [
+      [new Date(T0 + 2 * HOUR).toISOString(), new Date(T0 + 3 * HOUR).toISOString(), 2, ['PT1H']],
+      [new Date(T0).toISOString(), new Date(T0 + HOUR).toISOString(), 2, ['PT1H']],
+    ],
+  );
+  assert.deepEqual(
+    c.sources.map((x) => x.rank),
+    [0, 1, 2, 3],
+  );
+  assert.notEqual(mix[0].etag, mix[1].etag);
+  assert.equal(mix[0].nodesInBox, sourceOf(c, 'A').nodesInBox);
+  const depthOf = (id: string, m: number) => c.files.find((f) => f.product === 'S-111' && f.depth?.depth === m && f.sources.includes(id));
+  assert.ok(depthOf('MIX', 5) && depthOf('MIX', 20) && depthOf('D10', 10));
+  assert.equal(c.files.filter((f) => f.sources.includes('MIX')).length, 2, 'filed once per depth, never under a single one');
+  // The sampler refuses a window that mixes depths without `depth`; with it, every per-depth entry samples over its own window.
+  const shallow = await sampleS111Grid(state, { box: box(W), start: T0 + 2 * HOUR, end: T0 + 3 * HOUR, source: 'MIX' });
+  assert.deepEqual(shallow.depth, { kind: 'heightOrDepth', depth: 5, verticalDatum: 3 });
+  const deep = await sampleS111Grid(state, { box: box(W), start: T0, end: T0 + HOUR, source: 'MIX' });
+  assert.deepEqual(deep.depth, { kind: 'heightOrDepth', depth: 20, verticalDatum: 3 });
+  await assert.rejects(sampleS111Grid(state, { box: box(W), start: T0, end: T0 + 3 * HOUR, source: 'MIX' }), /mix current depths.*depth=/);
+  for (const e of c.sources.filter((x) => x.depth)) {
+    const out = await sampleS111Grid(state, {
+      box: box(W),
+      start: Date.parse(e.time.start!),
+      end: Date.parse(e.time.end!),
+      source: e.id,
+      depth: (e.depth as { depth: number }).depth,
+    });
+    assert.deepEqual(out.depth, e.depth, `${e.id} at its depth`);
+    assert.equal(out.instances[0].times.length, e.time.count);
+  }
+  // Even over a window spanning both depths, `depth` picks one.
+  const only = await sampleS111Grid(state, { box: box(W), start: T0, end: T0 + 3 * HOUR, source: 'MIX', depth: 5 });
+  assert.deepEqual(only.depth, { kind: 'heightOrDepth', depth: 5, verticalDatum: 3 });
 });
 
-test('coverage: UTCEF stations - layout, extent, stations in the box, default step; stack layers reaching a box with none inside', async () => {
+test('coverage: UTCEF stations - layout, extent, stations in the box, default step; a dataset reaching a box with none inside is not listed', async () => {
   const state = stateOf({
     utcef: {
       'a.utcef': [
@@ -341,9 +392,9 @@ test('coverage: UTCEF stations - layout, extent, stations in the box, default st
   const counters: S100StationCounters = { predictions: 0, claims: 0, stations: 0, steps: 0, values: 0 };
   await sampleS111Stations(state, { box: box('4.8,52.8,5.6,53.6'), start: T0, end: T0 + HOUR }, { counters });
   assert.equal(counters.stations, u.nodesInBox);
-  // Close to a station but with none inside: the dataset reaches the box (station reach), nodesInBox is 0.
+  // Close to a station but with none inside: the dataset reaches the box (station reach) yet has nothing in it: not listed, in no file.
   const near = await cover(state, '5.001,53.001,5.002,53.002');
-  assert.equal(sourceOf(near, 'UA').nodesInBox, 0);
+  assert.deepEqual([near.sources, near.files], [[], []]);
   assert.deepEqual(ids(await cover(state, '20,20,21,21')), []);
 });
 
@@ -476,6 +527,20 @@ const wl = (id: string, datum: string | null, datumMethod: string | null): Water
   datumMethod,
 });
 
+test('coverage: a water-level source ETag does not depend on the box (nodesInBox), the top-level one does', () => {
+  const state = stateOf({ grib: { 'a.grb2': A() }, stack: stackOf('a') });
+  const one = buildCoverage(state, box(W), {
+    quantity: 'waterLevel',
+    waterLevelSources: [{ ...wl('wl', 'msl', 'official_grid'), nodesInBox: 49 }],
+  });
+  const two = buildCoverage(state, box('4.5,52.5,5.2,53.2'), {
+    quantity: 'waterLevel',
+    waterLevelSources: [{ ...wl('wl', 'msl', 'official_grid'), nodesInBox: 16 }],
+  });
+  assert.equal(one.sources[0].etag, two.sources[0].etag);
+  assert.notEqual(one.etag, two.etag);
+});
+
 test('coverage: water-level sources carry the eligibility fields, ineligible ones are in no file, quantity filters', async () => {
   const state = stateOf({ grib: { 'a.grb2': A() }, stack: stackOf('a') });
   const waterLevelSources = [
@@ -556,10 +621,10 @@ test('coverage: ETags are stable and change at once with a file, a removed datas
   assert.equal(sourceOf(grown, 'A').time.count, 4);
 
   // The manifest version changes (a re-download of the same bytes).
-  versions.set('A', { sha256: 'one' });
+  versions.set('A', { sha256: SHA_A });
   const v1 = await cover(state, W);
   assert.notEqual(v1.etag, grown.etag);
-  versions.set('A', { sha256: 'two' });
+  versions.set('A', { sha256: SHA_B });
   assert.notEqual((await cover(state, W)).etag, v1.etag);
 
   // A priority change (stack order) and a source-type order change.
@@ -589,7 +654,7 @@ test('coverage: ETags are stable and change at once with a file, a removed datas
   assert.notEqual(removed.etag, before.etag);
 });
 
-test('plugin: /coverage follows a priority change, a delete and a new download at once (no 5 s window)', async () => {
+test('plugin: /coverage follows a priority change, a new file (data-changed path) and a delete at once (no 5 s window)', async () => {
   const dataDir = fs.mkdtempSync(path.join(ROOT, 'plugin-'));
   const g = gribDirOf({ 'a.grb2': A(), 'b.grb2': A() });
   for (const f of ['a.grb2', 'b.grb2']) fs.copyFileSync(path.join(g, f), path.join(dataDir, f));
@@ -629,6 +694,15 @@ test('plugin: /coverage follows a priority change, a delete and a new download a
     const typeOrder = await call('PUT /priority', { body: { order: ['utcef', 'harmonic', 'grib2'] } });
     assert.equal(typeOrder.code, 200);
     assert.notEqual((await get()).etag, pre.etag, 'the source-type order');
+    // A new file lands (a download finishing): nothing re-stats for 60 s on its own, the data-changed hook (here via the
+    // manager's idempotent delete of a file that is not there) reloads and re-ranks at once.
+    fs.copyFileSync(path.join(g, 'a.grb2'), path.join(dataDir, 'c.grb2'));
+    assert.equal((await call('DELETE /datasets/:id', { params: { id: 'orphan:grib:missing.grb2' } })).code, 200);
+    const grown = await get();
+    assert.deepEqual(ids(grown).sort(), ['orphan:grib:a.grb2', 'orphan:grib:b.grb2', 'orphan:grib:c.grb2']);
+    assert.notEqual(grown.etag, pre.etag);
+    assert.equal((await call('DELETE /datasets/:id', { params: { id: 'orphan:grib:c.grb2' } })).code, 200);
+    assert.deepEqual(ids(await get()).sort(), ['orphan:grib:a.grb2', 'orphan:grib:b.grb2']);
     // A delete through the manager.
     const before = await get();
     assert.equal((await call('DELETE /datasets/:id', { params: { id: 'orphan:grib:b.grb2' } })).code, 200);
@@ -698,7 +772,7 @@ test('getCoverage and GET /coverage answer with the same JSON; the handle reject
   const noData = createCurrentsApi({ data: null, error: 'no data here' }, () => true) as CurrentsApiV1;
   const nd = await rejection(noData.getCoverage!({ west: 4, south: 52, east: 6, north: 54 }));
   assert.equal(nd.status, 503);
-  assert.deepEqual(nd.body, { error: 'no data here' });
+  assert.deepEqual(nd.body, { error: 'no current data loaded' }, 'a fixed public message, not the startup error');
   running = false;
   assert.equal((await rejection(api.getCoverage!({ west: 4, south: 52, east: 6, north: 54 }))).status, 503);
 });
@@ -737,7 +811,7 @@ test('coverage: bad parameters are 400, no data is 503, an empty box is a 200 wi
   const none = httpCoverage({ data: null, error: 'stopped' });
   const r = await none({ bbox: '4,52,6,54' });
   assert.equal(r.code, 503);
-  assert.deepEqual(r.body, { error: 'stopped' });
+  assert.deepEqual(r.body, { error: 'no current data loaded' }, 'a fixed public message, not state.error');
   assert.equal((await none({ bbox: 'garbage' })).code, 503, 'no data wins over a bad box, as /grid');
   // UTCEF source with no stations and no GRIB: still no data.
   const emptyUtcef: ApiState = { data: null, error: null, utcef: createUtcefSource(writeUtcefDir({}), 0) };
@@ -992,21 +1066,28 @@ test('openapi: /s111 and /s104 are drafts with the agreed parameters and respons
   }
   assert.ok(spec.paths['/s111'].get.parameters.some((x: any) => x.name === 'step'));
   assert.deepEqual(spec.paths['/s104'].get.parameters.find((x: any) => x.name === 'layout').schema.enum, ['grid']);
+  // Each route describes its own source ids; the 400 of /s104 does not mention the step it has no parameter for.
+  const srcDesc = (p: string): string => spec.paths[p].get.parameters.find((x: any) => x.name === 'source').description;
+  assert.match(srcDesc('/s111'), /legacy:harmonic/);
+  assert.doesNotMatch(srcDesc('/s104'), /legacy:harmonic|orphan:grib/);
+  assert.match(srcDesc('/s104'), /s104Eligible/);
+  assert.doesNotMatch(spec.paths['/s104'].get.responses['400'].description, /step/);
+  assert.match(spec.paths['/s111'].get.responses['400'].description, /step/);
   const cov = spec.paths['/coverage'].get;
-  assert.deepEqual(Object.keys(cov.responses).sort(), ['200', '400', '503'], 'no 304 on /coverage');
+  assert.deepEqual(Object.keys(cov.responses).sort(), ['200', '400', '500', '503'], 'no 304 on /coverage');
   assert.equal(cov['x-status'], 'implemented');
   assert.match(cov.description, /router-data#29/);
   for (const d of ['msl', 'lat', 'mllw', 'model_native', 'chs_cd', 'igld85', 'lwd', 'raw', 'model_mdt', 'tide_model_grid'])
     assert.match(cov.description, new RegExp(d));
   // Budget error body matches S100Suggestion's keys.
-  assert.deepEqual(Object.keys(spec.components.schemas.BudgetError.properties.suggestion.properties).sort(), ['end', 'stepMs', 'stride']);
+  assert.deepEqual(Object.keys(spec.components.schemas.BudgetError.properties.suggestion.properties).sort(), ['end', 'step', 'stride']);
 });
 
 test('openapi: the /coverage response schema accepts the real answers (and rejects a broken one)', async () => {
   const spec = pluginSpec();
   const schema = { $ref: '#/components/schemas/CoverageResponse' };
   const versions = new Map<string, DatasetVersion>([
-    ['A', { cycle: '2026-01-10T00:00:00Z', downloadedAt: '2026-01-10T05:30:00Z', sha256: 'abc' }],
+    ['A', { cycle: '2026-01-10T00:00:00Z', downloadedAt: '2026-01-10T05:30:00Z', sha256: SHA_A }],
   ]);
   const state = stateOf({
     grib: { 'a.grb2': A([0, 1, 4]), 'd.grb2': atDepth(A(), 10), 'x.grb2': series(10, 178, 1, 5, [0, 1]) },
@@ -1058,4 +1139,408 @@ test('openapi: the /coverage response schema accepts the real answers (and rejec
   // The error bodies.
   const err = await httpCoverage(state)({ bbox: 'x' });
   assert.deepEqual(validate(spec, { $ref: '#/components/schemas/Error' }, err.body), []);
+});
+
+// ── 11. Review fixes: ETags, box membership, full metadata, ids, depths, errors ──
+
+/** Moves the files of a flat fixture directory into `sub/` (the loaders read subdirectories: catalog files do). */
+function intoSub(dir: string, name: string): void {
+  fs.mkdirSync(path.join(dir, 'sub'), { recursive: true });
+  fs.renameSync(path.join(dir, name), path.join(dir, 'sub', name));
+}
+
+test('coverage: a rewritten file moves the source ETag whenever the body moves, with a real re-stat interval', async () => {
+  const dir = gribDirOf({ 'a.grb2': A([0, 1, 2]) });
+  const file = path.join(dir, 'a.grb2');
+  // A whole-second mtime every filesystem represents exactly, so restoring it round-trips.
+  const fixed = new Date(Math.floor(T0 / 1000) * 1000);
+  fs.utimesSync(file, fixed, fixed);
+  const state: ApiState = {
+    data: null,
+    error: null,
+    preferGrib: true,
+    grib: createGribSource(dir, 60_000),
+    datasetRank: () => stackOf('a'),
+  };
+  const first = await cover(state, W);
+  const stat = fs.statSync(file);
+  // Same size, other valid times (and a changed mtime, which is what lets the loader see it).
+  fs.writeFileSync(file, encodeGrib2File(A([0, 1, 5])));
+  // The loader reloads only when size or mtime changed (it keys its file cache on them), so a restored mtime would
+  // never reload: the rewrite gets the next whole second (exactly representable, no fractional-ms round-trip).
+  const bumped = new Date(fixed.getTime() + 1000);
+  fs.utimesSync(file, bumped, bumped);
+  const after = fs.statSync(file);
+  assert.equal(after.size, stat.size, 'the premise: same size');
+  assert.equal(after.mtimeMs, bumped.getTime(), 'the premise: the mtime is exactly the one set');
+  const lag = await cover(state, W);
+  assert.equal(sourceOf(lag, 'A').time.end, sourceOf(first, 'A').time.end, 'the loaded data lags the file until the next re-stat');
+  state.grib!.invalidate();
+  const second = await cover(state, W);
+  assert.equal(sourceOf(second, 'A').time.end, new Date(T0 + 5 * HOUR).toISOString(), 'the body follows the reload');
+  assert.notEqual(sourceOf(second, 'A').etag, sourceOf(first, 'A').etag, 'body change => source ETag change');
+  assert.notEqual(second.etag, first.etag);
+  // Same disk stats (the mtime bump is already in `lag`): only the reload (the loaded time metadata) moves the ETags.
+  assert.notEqual(sourceOf(second, 'A').etag, sourceOf(lag, 'A').etag, 'the reload alone moves the source ETag');
+  assert.notEqual(second.etag, lag.etag, 'the reload alone moves the top-level ETag');
+});
+
+test('coverage: a dataset with nothing inside the box is neither listed nor filed (same 10 degree bucket, box off the grid)', async () => {
+  const state = stateOf({ grib: { 'a.grb2': A() }, stack: stackOf('a') });
+  const off = '8,56,9,57'; // the same 10 x 10 degree bucket as the grid at 4.9..5.5 / 52.9..53.5, no node inside
+  const ctx = createResolveCtxForBox(state, stationReachKm(state), box(off));
+  assert.ok(
+    ctx.layers.some((l) => l.type === 'grib2'),
+    'the premise: the resolver pre-filter still reaches the layer',
+  );
+  const c = await httpCoverage(state)({ bbox: off });
+  assert.equal(c.code, 200);
+  assert.deepEqual([c.body.sources, c.body.files], [[], []]);
+  // So a /s111 for it would fail anyway: no sampled instance either.
+  await assert.rejects(sampleS111Grid(state, { box: box(off), start: T0, end: T0 + HOUR }), S100RequestError);
+  // An unstacked file: same.
+  const bare = await httpCoverage(stateOf({ grib: { 'a.grb2': A() } }))({ bbox: off });
+  assert.deepEqual([bare.body.sources, bare.body.files], [[], []]);
+});
+
+test('coverage: extent, times, resolution and depth describe the whole dataset, not the part near the box', async () => {
+  const far = (hours: number[]) => series(40, 20, 0.5, 5, hours); // 20..22E, 40..42N
+  const state = stateOf({
+    grib: { 'near.grb2': A([0, 1, 2]), 'far.grb2': far([0, 1, 2, 3, 4]) },
+    stack: [{ id: 'D', type: 'grib2', files: ['near.grb2', 'far.grb2'] }],
+  });
+  const c = await cover(state, W);
+  assert.deepEqual(ids(c), ['D']);
+  const d = sourceOf(c, 'D');
+  assert.deepEqual(d.extent, { west: 4.9, south: 40, east: 22, north: 53.5 }, 'the union of both grids');
+  assert.equal(d.time.count, 5, 'both grids times');
+  assert.equal(d.time.end, new Date(T0 + 4 * HOUR).toISOString());
+  assert.deepEqual(d.resolution, { dLon: 0.1, dLat: 0.1 }, 'the finest of the two');
+  assert.equal(d.nodesInBox, 49, 'only the near grid has nodes in the box');
+  // The same answer for a box over the far grid, apart from nodesInBox, and the same source ETag.
+  const f = sourceOf(await cover(state, '19,39,23,43'), 'D');
+  assert.deepEqual({ ...f, nodesInBox: 0, rank: 0 }, { ...d, nodesInBox: 0, rank: 0 });
+  assert.equal(f.nodesInBox, 25);
+});
+
+test('coverage: every id /coverage returns is accepted as source= by its sampler, and merged instances carry the same ids', async () => {
+  // No stack: the files are split back by file, with their dataset-relative path in the id.
+  const gdir = gribDirOf({ 'a.grb2': A(), 'b.grb2': series(52.9, 5.05, 0.1, 7, [0, 1, 2]) });
+  intoSub(gdir, 'b.grb2');
+  const udir = writeUtcefDir({ 'u.utcef': [['U1', 53.0, 5.0]], 'v.utcef': [['V1', 53.4, 5.4]] });
+  intoSub(udir, 'v.utcef');
+  const state: ApiState = {
+    data: legacyData,
+    error: null,
+    preferGrib: true,
+    grib: createGribSource(gdir, 0),
+    utcef: createUtcefSource(udir, 0),
+  };
+  const c = await cover(state, W);
+  assert.deepEqual(
+    new Set(ids(c)),
+    new Set(['grib:a.grb2', 'grib:sub/b.grb2', 'utcef:u.utcef', 'utcef:sub/v.utcef', LEGACY_HARMONIC_ID]),
+    'full dataset-relative paths, one legacy id',
+  );
+  assert.equal(LEGACY_HARMONIC_ID, 'legacy:harmonic');
+  const gridIds = c.sources.filter((x) => x.layout === 'grid').map((x) => x.id);
+  const stationIds = c.sources.filter((x) => x.layout === 'stations').map((x) => x.id);
+  const win = { start: T0, end: T0 + HOUR };
+  for (const id of gridIds) {
+    const d = await sampleS111Grid(state, { box: box(W), ...win, source: id });
+    assert.ok(d.instances.length > 0 && d.instances.every((i) => i.datasetId === id), id);
+    const counters: S100SampleCounters = { claims: 0, layerProbes: 0, samples: 0, nodes: 0, values: 0, claimPasses: 0 };
+    await sampleS111Grid(state, { box: box(W), start: T0, end: T0 + 2 * HOUR, source: id }, { counters });
+    assert.equal(counters.nodes, sourceOf(c, id).nodesInBox, `${id}: nodesInBox equals the plan of its own file`);
+  }
+  for (const id of stationIds) {
+    const d = await sampleS111Stations(state, { box: box(W), ...win, source: id });
+    assert.deepEqual(
+      d.instances.map((i) => i.datasetId),
+      [id],
+      id,
+    );
+  }
+  // Merged: the instances are labelled with coverage ids.
+  const mergedGrid = await sampleS111Grid(state, { box: box(W), start: T0, end: T0 + 2 * HOUR });
+  assert.deepEqual(new Set(mergedGrid.instances.map((i) => i.datasetId)), new Set(gridIds));
+  // (Stations first, else the GRIB grids shadow every station of the box.)
+  const mergedStations = await sampleS111Stations({ ...state, sourcePriority: ['utcef', 'harmonic', 'grib2'] }, { box: box(W), ...win });
+  for (const i of mergedStations.instances) assert.ok(stationIds.includes(i.datasetId), i.datasetId);
+  assert.ok(mergedStations.instances.some((i) => i.datasetId === 'utcef:u.utcef'));
+  // The wrong layout and unknown ids are refused, naming the id.
+  await assert.rejects(sampleS111Grid(state, { box: box(W), ...win, source: 'utcef:u.utcef' }), /not a GRIB dataset/);
+  await assert.rejects(sampleS111Grid(state, { box: box(W), ...win, source: LEGACY_HARMONIC_ID }), /not a GRIB dataset/);
+  await assert.rejects(sampleS111Grid(state, { box: box(W), ...win, source: 'grib:nope.grb2' }), /unknown source/);
+  await assert.rejects(sampleS111Grid(state, { box: box(W), ...win, source: 'grib:b.grb2' }), /unknown source/, 'basename is not an id');
+  await assert.rejects(sampleS111Stations(state, { box: box(W), ...win, source: 'grib:a.grb2' }), /GRIB dataset/);
+  await assert.rejects(sampleS111Stations(state, { box: box(W), ...win, source: 'utcef:nope.utcef' }), /unknown source/);
+  await assert.rejects(
+    sampleS111Stations(state, { box: box(W), ...win, source: 'legacy:harmonics' }),
+    /unknown source/,
+    'the old spelling is gone',
+  );
+  // With a stack that has a harmonic entry the legacy source is that entry's id, and the legacy constant still works.
+  const stacked = stateOf({ legacy: true, stack: [{ id: 'H', type: 'harmonic', files: [] }] });
+  for (const src of ['H', LEGACY_HARMONIC_ID]) {
+    const d = await sampleS111Stations(stacked, { box: box('5,53,5.5,53.5'), ...win, source: src });
+    assert.deepEqual(
+      d.instances.map((i) => i.datasetId),
+      [src],
+    );
+  }
+  const mergedLegacy = await sampleS111Stations(stateOf({ legacy: true }), { box: box('5,53,5.5,53.5'), ...win });
+  assert.deepEqual(
+    mergedLegacy.instances.map((i) => i.datasetId),
+    [LEGACY_HARMONIC_ID],
+    'the one spelling, merged too',
+  );
+});
+
+test('coverage: nodesInBox equals the sampler for a multi-geometry dataset and for the datasets split out of a fallback layer', async () => {
+  const multi = stateOf({
+    grib: { 'm1.grb2': A(), 'm2.grb2': series(52.9, 5.05, 0.1, 7, [0, 1, 2]), 'm3.grb2': series(10, 178, 1, 5, [0, 1]) },
+    stack: [{ id: 'M', type: 'grib2', files: ['m1.grb2', 'm2.grb2', 'm3.grb2'] }],
+  });
+  for (const b of [W, '5,53,5.3,53.2', '4.95,52.95,5.05,53.05', '177,10,-177,14', '4,10,6,54']) {
+    const counters: S100SampleCounters = { claims: 0, layerProbes: 0, samples: 0, nodes: 0, values: 0, claimPasses: 0 };
+    const c = await cover(multi, b);
+    let planned = 0;
+    try {
+      await sampleS111Grid(multi, { box: box(b), start: T0, end: T0 + 2 * HOUR, source: 'M' }, { counters });
+      planned = counters.nodes;
+    } catch (e) {
+      assert.ok(e instanceof S100RequestError);
+    }
+    assert.equal(c.sources.length ? sourceOf(c, 'M').nodesInBox : 0, planned, `M in ${b}`);
+  }
+  // Fallback split: no stack, one file per dataset, two geometries that overlap.
+  const bare = stateOf({
+    grib: { 'a.grb2': A(), 'b.grb2': series(52.9, 5.05, 0.1, 7, [0, 1, 2]), 'x.grb2': series(10, 178, 1, 5, [0, 1]) },
+  });
+  for (const b of [W, '5,53,5.3,53.2', '5.2,53,5.8,53.4', '177,10,-177,14']) {
+    const c = await cover(bare, b);
+    for (const src of c.sources) {
+      const counters: S100SampleCounters = { claims: 0, layerProbes: 0, samples: 0, nodes: 0, values: 0, claimPasses: 0 };
+      await sampleS111Grid(bare, { box: box(b), start: T0, end: T0 + 2 * HOUR, source: src.id }, { counters });
+      assert.equal(src.nodesInBox, counters.nodes, `${src.id} in ${b}`);
+    }
+  }
+});
+
+test('coverage: a plugin getCoverage rechecks the running flag after the lazy import', async () => {
+  const state = stateOf({ grib: { 'a.grb2': A() }, stack: stackOf('a') });
+  let running = true;
+  const api = createCurrentsApi(state, () => running) as CurrentsApiV1;
+  const pending = api.getCoverage!({ west: 4.5, south: 52.5, east: 6, north: 54 });
+  running = false; // stopped while the module import is pending (the import always yields once)
+  await assert.rejects(pending, (e: unknown) => e instanceof CurrentsApiError && e.status === 503 && /not running/.test(e.message));
+  running = true;
+  assert.equal((await api.getCoverage!({ west: 4.5, south: 52.5, east: 6, north: 54 })).sources.length, 1);
+});
+
+test('coverage: an internal failure is a fixed 500, the cause is logged, and a failing answer is never an unhandled rejection', async () => {
+  const state = stateOf({ grib: { 'a.grb2': A() }, stack: stackOf('a') });
+  const warnings: string[] = [];
+  const warn = console.warn;
+  console.warn = (...a: unknown[]) => void warnings.push(a.join(' '));
+  const unhandled: unknown[] = [];
+  const onUnhandled = (e: unknown) => void unhandled.push(e);
+  process.on('unhandledRejection', onUnhandled);
+  try {
+    const boom = {
+      params: {},
+      get query(): never {
+        throw new Error('boom at /home/secret/path');
+      },
+    };
+    // The handle: a fixed body.
+    const sent: Captured[] = [];
+    let code = 200;
+    const res = {
+      status(c: number) {
+        code = c;
+        return res;
+      },
+      json(body: unknown) {
+        sent.push({ code, body });
+      },
+    };
+    await handleCoverage(state, boom as never, res);
+    assert.deepEqual(sent, [{ code: 500, body: { error: 'coverage unavailable' } }]);
+    // The route with a response that throws when answered (already sent / socket gone).
+    const routes = new Map<string, (req: any, res: any) => void>();
+    registerS100Routes({ get: (p, h) => routes.set(p, h) }, state);
+    const dead = {
+      status() {
+        return dead;
+      },
+      json() {
+        throw new Error('ERR_HTTP_HEADERS_SENT /home/secret/path');
+      },
+    };
+    routes.get('/coverage')!(boom, dead);
+    for (let i = 0; i < 5; i++) await new Promise((r) => setImmediate(r));
+    assert.deepEqual(unhandled, []);
+    assert.ok(
+      warnings.some((w) => /could not answer/.test(w) && /ERR_HTTP_HEADERS_SENT/.test(w)),
+      warnings.join('\n'),
+    );
+    assert.ok(
+      warnings.some((w) => /boom at/.test(w)),
+      'the cause of the 500 is logged',
+    );
+  } finally {
+    process.off('unhandledRejection', onUnhandled);
+    console.warn = warn;
+  }
+});
+
+test('coverage: manifest version fields are passed through only in their expected shape', async () => {
+  const versions = new Map<string, DatasetVersion>([
+    ['A', { cycle: 5 as never, downloadedAt: 'last tuesday', sha256: 'not hex' }],
+    ['B', { cycle: '2026-01-10T00:00:00Z', downloadedAt: { x: 1 } as never, sha256: SHA_A }],
+  ]);
+  const state = stateOf({ grib: { 'a.grb2': A(), 'b.grb2': A() }, stack: stackOf('a', 'b'), extra: { datasetVersions: () => versions } });
+  const c = await cover(state, W);
+  assert.equal(sourceOf(c, 'A').version, undefined);
+  assert.match(sourceOf(c, 'A').lastUpdated!, /^\d{4}-/, 'falls back to the file time');
+  assert.deepEqual(sourceOf(c, 'B').version, { cycle: '2026-01-10T00:00:00Z', sha256: SHA_A });
+});
+
+test('coverage: the legacy source stats the pair recorded at load time, no directory walk per request', async () => {
+  const dir = fs.mkdtempSync(path.join(ROOT, 'legacy-'));
+  for (const f of ['HARMONIC', 'HARMONIC.IDX']) fs.copyFileSync(path.join(FIXTURES, f), path.join(dir, f));
+  const data = loadHarmonicsDir(dir);
+  const pair = findHarmonicFiles(dir)!;
+  assert.deepEqual(data.loadedFiles, { harmonic: pair.harmonic, idx: pair.idx });
+  const state: ApiState = { data, error: null, preferGrib: true };
+  const readdir = fsCjs.readdirSync;
+  let walks = 0;
+  (fsCjs as any).readdirSync = (...a: unknown[]) => {
+    walks++;
+    return (readdir as any)(...a);
+  };
+  syncBuiltinESMExports();
+  let before: CoverageDto;
+  let after: CoverageDto;
+  try {
+    before = await cover(state, '5,53,5.5,53.5');
+    const st = fs.statSync(pair.harmonic);
+    fs.utimesSync(pair.harmonic, st.atime, new Date(st.mtimeMs + 5000));
+    after = await cover(state, '5,53,5.5,53.5');
+  } finally {
+    (fsCjs as any).readdirSync = readdir;
+    syncBuiltinESMExports();
+  }
+  assert.equal(walks, 0, 'no readdir while answering');
+  assert.deepEqual(ids(before), [LEGACY_HARMONIC_ID]);
+  assert.notEqual(
+    sourceOf(after, LEGACY_HARMONIC_ID).etag,
+    sourceOf(before, LEGACY_HARMONIC_ID).etag,
+    'the recorded files are what is stat-ed',
+  );
+  // Hand-built data without the record: no files, still answers.
+  assert.deepEqual(ids(await cover({ ...state, data: { ...data, loadedFiles: undefined } }, '5,53,5.5,53.5')), [LEGACY_HARMONIC_ID]);
+});
+
+test('coverage: a relative data dir still stats the recorded legacy files (lastUpdated, ETag follow the file)', async () => {
+  // Inside the checkout: a path relative to the cwd is not possible across drives (Windows).
+  const dir = fs.mkdtempSync(path.join(process.cwd(), '.tmp-cov-'));
+  try {
+    for (const f of ['HARMONIC', 'HARMONIC.IDX']) fs.copyFileSync(path.join(FIXTURES, f), path.join(dir, f));
+    const rel = path.relative(process.cwd(), dir);
+    assert.ok(!path.isAbsolute(rel), 'the premise: a relative dir');
+    const data = loadHarmonicsDir(rel);
+    assert.ok(path.isAbsolute(data.loadedFiles!.harmonic) && path.isAbsolute(data.loadedFiles!.idx));
+    const state: ApiState = { data, error: null, preferGrib: true };
+    const before = sourceOf(await cover(state, '5,53,5.5,53.5'), LEGACY_HARMONIC_ID);
+    assert.notEqual(before.lastUpdated, null, 'the files are found');
+    const harmonic = data.loadedFiles!.harmonic;
+    const st = fs.statSync(harmonic);
+    fs.utimesSync(harmonic, st.atime, new Date(Math.floor(st.mtimeMs / 1000) * 1000 + 5000));
+    const after = sourceOf(await cover(state, '5,53,5.5,53.5'), LEGACY_HARMONIC_ID);
+    assert.notEqual(after.etag, before.etag, 'a change of the file moves the ETag');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('openapi: ids, per-depth entries, ISO step, the 413 body, servers and the manager request bodies are documented', () => {
+  const spec = pluginSpec();
+  const cov = spec.paths['/coverage'].get;
+  assert.match(cov.description, /once per depth/);
+  const idDesc: string = spec.components.schemas.CoverageSource.properties.id.description;
+  for (const form of ['orphan:grib:<file>', 'orphan:utcef:<file>', 'grib:<file>', 'utcef:<file>', 'legacy:harmonic'])
+    assert.ok(idDesc.includes(form), form);
+  const source = spec.paths['/s111'].get.parameters.find((x: any) => x.name === 'source');
+  for (const form of ['grib:<file>', 'utcef:<file>', 'legacy:harmonic']) assert.ok(source.description.includes(form), form);
+  const step = spec.paths['/s111'].get.parameters.find((x: any) => x.name === 'step');
+  assert.equal(step.schema.type, 'string');
+  assert.match(step.description, /ISO 8601/);
+  const sug = spec.components.schemas.BudgetError.properties.suggestion;
+  assert.equal(sug.properties.end.format, 'date-time');
+  assert.equal(sug.properties.step.type, 'string');
+  assert.equal(sug.properties.stride.type, 'integer');
+  assert.match(sug.description, /S100Suggestion/);
+  // servers: on the standalone S-100 document only.
+  assert.deepEqual(s100OpenApi.servers, [{ url: '/plugins/signalk-tidal-currents' }]);
+  assert.equal(spec.servers, undefined);
+  for (const item of Object.values<any>(s100OpenApi.paths)) assert.equal(item.servers, undefined);
+  // The manager PUTs declare their bodies.
+  const au = spec.paths['/datasets/{id}/auto-update'].put.requestBody.content['application/json'].schema;
+  assert.deepEqual([au.required, au.properties.enabled.type], [['enabled'], 'boolean']);
+  const ad = spec.paths['/settings/auto-download'].put.requestBody.content['application/json'].schema;
+  assert.deepEqual(ad.required, ['intervalHours']);
+  assert.ok(ad.properties.intervalHours.enum.includes(0), 'off is a valid interval');
+  // The dumped file is in sync.
+  const dumped = JSON.parse(fs.readFileSync(path.join(HERE, '..', 'docs', 's100-openapi.json'), 'utf8'));
+  assert.deepEqual(dumped, JSON.parse(JSON.stringify(s100OpenApi)));
+});
+
+// ── 12. Listing needs a value that can exist in the box; unstacked files are described from their own file ──
+
+test('coverage: a box over land-only nodes lists nothing (as the sampler finds nothing); a box over sea lists the dataset', async () => {
+  // The first three rows and columns are land (never defined) in every slot.
+  const land = (n: number, hours: number[]): Fields =>
+    hours.flatMap((h) =>
+      uvFields(52.9, 4.9, 0.1, n, {
+        u: Array.from({ length: n * n }, (_, k) => (Math.floor(k / n) <= 2 && k % n <= 2 ? NaN : 0.4)),
+        v: Array.from({ length: n * n }, (_, k) => (Math.floor(k / n) <= 2 && k % n <= 2 ? NaN : 0.2)),
+        forecastHours: h,
+      }),
+    );
+  for (const stack of [stackOf('a'), undefined]) {
+    const state = stateOf({ grib: { 'a.grb2': land(7, [0, 1, 2]) }, ...(stack ? { stack } : {}) });
+    const onLand = '4.85,52.85,5.05,53.05';
+    const r = await httpCoverage(state)({ bbox: onLand });
+    assert.equal(r.code, 200);
+    assert.deepEqual([r.body.sources, r.body.files], [[], []]);
+    await assert.rejects(sampleS111Grid(state, { box: box(onLand), start: T0, end: T0 + HOUR }), S100RequestError);
+    const sea = await cover(state, '5.2,53.2,5.4,53.4');
+    assert.equal(sea.sources.length, 1);
+    assert.ok(sea.sources[0].nodesInBox > 0);
+    // A box with both: listed, with the planned node count (land nodes included).
+    const both = await cover(state, '4.85,52.85,5.4,53.4');
+    assert.equal(both.sources.length, 1);
+  }
+});
+
+test('coverage: unstacked files that share valid times are each listed with their own id, and each id samples', async () => {
+  // Both files are valid at T0, T0+1h, T0+2h; b is an older cycle (reference time one hour earlier).
+  const state = stateOf({
+    grib: {
+      'a.grb2': A([0, 1, 2]),
+      'b.grb2': [1, 2, 3].flatMap((h) => uvFields(52.9, 4.9, 0.1, 7, { u: 0.4, v: 0.2, forecastHours: h, refTime: T0 - HOUR })),
+    },
+  });
+  const c = await cover(state, W);
+  assert.deepEqual(ids(c).sort(), ['grib:a.grb2', 'grib:b.grb2']);
+  for (const id of ['grib:a.grb2', 'grib:b.grb2']) {
+    const s = sourceOf(c, id);
+    assert.equal(s.time.count, 3);
+    const res = await sampleS111Grid(state, { box: box(W), start: T0, end: T0 + 2 * HOUR, source: id });
+    assert.equal(res.instances.length, 1);
+    assert.equal(res.instances[0].grid!.columns * res.instances[0].grid!.rows, s.nodesInBox);
+  }
 });

@@ -89,6 +89,8 @@ export interface HarmonicsData {
   records: Map<string, HarmonicStation>;
   stations: IdxStation[];
   sourceDir: string;
+  /** The HARMONIC / IDX pair this was loaded from (absent on hand-built data); lets a caller stat them without walking the directory. */
+  loadedFiles?: { harmonic: string; idx: string };
 }
 
 export function slugify(name: string): string {
@@ -489,5 +491,11 @@ export function loadHarmonicsDir(dir: string): HarmonicsData {
   const idxText = fs.readFileSync(files.idx, 'latin1');
   const { constituents, records } = parseHarmonicFile(harmonicText);
   const stations = parseIdxFile(idxText);
-  return { constituents, records, stations, sourceDir: dir };
+  return {
+    constituents,
+    records,
+    stations,
+    sourceDir: dir,
+    loadedFiles: { harmonic: path.resolve(files.harmonic), idx: path.resolve(files.idx) },
+  };
 }

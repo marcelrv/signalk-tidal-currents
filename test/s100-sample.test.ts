@@ -805,3 +805,54 @@ test('depth: a shadowed instance at another depth does not count', async () => {
   );
   assert.equal(out.depth, undefined);
 });
+
+test('depth selector: interleaved 5 m / 20 m / 5 m slots are rejected without depth, selected with it', async () => {
+  const mk = (h: number, m: number, u0: number) => atDepth(series(52.9, 4.9, 0.1, 7, [h], ramp(7, u0, 0.03), ramp(7, -0.1, 0.02)), m);
+  const files = { 'a.grb2': [...mk(0, 5, 0.2), ...mk(1, 20, 0.6), ...mk(2, 5, 0.3)] };
+  const state = stateOf(files, [{ id: 'A', files: ['a.grb2'] }]);
+  const win = { box: W, start: T0, end: T0 + 2 * HOUR };
+  for (const source of [undefined, 'A']) {
+    await assert.rejects(
+      sampleS111Grid(state, { ...win, source }),
+      (e: unknown) => e instanceof S100RequestError && /mix current depths/.test(e.message) && /depth=/.test(e.message),
+    );
+    const shallow = await sampleS111Grid(state, { ...win, source, depth: 5 });
+    assert.deepEqual(shallow.depth, { kind: 'heightOrDepth', depth: 5, verticalDatum: 3 });
+    assert.deepEqual(shallow.instances[0].times, [T0, T0 + 2 * HOUR]);
+    const deep = await sampleS111Grid(state, { ...win, source, depth: 20 });
+    assert.deepEqual(deep.depth, { kind: 'heightOrDepth', depth: 20, verticalDatum: 3 });
+    assert.deepEqual(deep.instances[0].times, [T0 + HOUR]);
+  }
+  // Values at the selected depth are the slot values: the 20 m slot at hour 1 against a window of that hour alone.
+  const alone = await sampleS111Grid(stateOf({ 'a.grb2': mk(1, 20, 0.6) }), { box: W, start: T0 + HOUR, end: T0 + HOUR });
+  const picked = await sampleS111Grid(state, { box: W, start: T0, end: T0 + 2 * HOUR, depth: 20 });
+  assert.deepEqual(picked.values[0].speeds[0], alone.values[0].speeds[0]);
+  assert.deepEqual(picked.values[0].directions[0], alone.values[0].directions[0]);
+  // A depth nothing has, and a bad depth.
+  await assert.rejects(sampleS111Grid(state, { ...win, depth: 7 }), /at depth 7 m/);
+  await assert.rejects(sampleS111Grid(state, { ...win, depth: -1 }), S100RequestError);
+});
+
+test('depth selector: another geometry at another depth is not pulled in by bracketing', async () => {
+  const files = {
+    'fine.grb2': atDepth(series(52.9, 4.9, 0.1, 7, [0, 2], ramp(7, 0.2, 0.03), ramp(7, -0.1, 0.02)), 5),
+    // Coarser grid at 20 m, with a slot between the 5 m ones.
+    'coarse.grb2': atDepth(series(52.0, 4.0, 0.5, 9, [1], ramp(9, 1, 0.1), ramp(9, 0.5, 0.05)), 20),
+  };
+  const state = stateOf(files, [
+    { id: 'fine', files: ['fine.grb2'] },
+    { id: 'coarse', files: ['coarse.grb2'] },
+  ]);
+  const req = { box: box('4,52,8,56'), start: T0, end: T0 + 2 * HOUR };
+  await assert.rejects(sampleS111Grid(state, req), /mix current depths/);
+  const out = await sampleS111Grid(state, { ...req, depth: 5 });
+  assert.deepEqual(
+    out.instances.map((i) => i.datasetId),
+    ['fine'],
+  );
+  assert.deepEqual(out.depth, { kind: 'heightOrDepth', depth: 5, verticalDatum: 3 });
+  // The budget counts only the selected depth's slots.
+  const counters = newCounters();
+  await sampleS111Grid(state, { ...req, depth: 20 }, { counters });
+  assert.equal(counters.values, counters.nodes * 1);
+});

@@ -449,14 +449,22 @@ export function handleStationTimeline(state: ApiState, req: Req, res: Res): void
  * `GET /coverage` (S-100): a stub that loads `s100Coverage.js` on its first
  * request, so nothing S-100 is imported, parsed or kept in memory for a user
  * who never calls it. The in-process `getCoverage` runs this same function.
- * The handler itself answers every 4xx/5xx, so a rejection here is a bug (500).
+ * The handler itself answers every 4xx/5xx, so a rejection here is a bug (500
+ * with a fixed message; the cause is logged). `stillRunning` (the handle's
+ * `running` flag) is checked again after the lazy import, right before the
+ * handler reads live state: the import is async, the plugin may have stopped.
  */
-export async function handleCoverage(state: ApiState, req: Req, res: Res): Promise<void> {
+export async function handleCoverage(state: ApiState, req: Req, res: Res, stillRunning?: () => boolean): Promise<void> {
   try {
     const { handleCoverageRequest } = await import('./s100Coverage.js');
+    if (stillRunning && !stillRunning()) {
+      res.status(503).json({ error: 'signalk-tidal-currents is not running' });
+      return;
+    }
     handleCoverageRequest(state, req, res);
   } catch (e) {
-    res.status(500).json({ error: e instanceof Error ? e.message : String(e) });
+    console.warn(`[signalk-tidal-currents] /coverage failed: ${e instanceof Error ? (e.stack ?? e.message) : String(e)}`);
+    res.status(500).json({ error: 'coverage unavailable' });
   }
 }
 
@@ -466,7 +474,13 @@ export async function handleCoverage(state: ApiState, req: Req, res: Res): Promi
  * `/signalk/v2/api/currents` mount, which has no access gate.
  */
 export function registerS100Routes(router: RouterLike, state: ApiState): void {
-  router.get('/coverage', (req, res) => void handleCoverage(state, req, res));
+  router.get('/coverage', (req, res) => {
+    // The stub answers every request itself. If even its 500 cannot be sent (response already sent or the socket
+    // gone: `res.status().json()` throws), log it: never an unhandled rejection.
+    handleCoverage(state, req, res).catch((e) => {
+      console.warn(`[signalk-tidal-currents] /coverage: could not answer: ${e instanceof Error ? (e.stack ?? e.message) : String(e)}`);
+    });
+  });
 }
 
 export function registerRoutes(router: RouterLike, state: ApiState): void {

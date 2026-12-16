@@ -12,17 +12,29 @@
  * snapshot by `resolve.ts` as for any request), a few `fs.statSync` calls
  * for the ETags, and the DTOs.
  *
- * One source per dataset (stack entry id) that reaches the box, in the order of the resolver's layers.
- * A type-rank fallback layer (files no stack entry owns, or no stack at all) is
- * split back into datasets by file, as `datasetIdOfClaim` does; a dataset is
- * never listed twice. The legacy harmonic stations are one source, listed
- * when vector-capable stations reach the box.
+ * One source per dataset (stack entry id) that has data inside the box, in the order of the resolver's layers.
+ * A dataset with nothing inside the box (the resolver's pre-filter is coarse: 10 degree buckets, station reach) is
+ * not listed and in no file. A source describes its whole dataset (full extent, all valid times, finest
+ * resolution), not the part near the box; only `nodesInBox` depends on the box.
+ * A type-rank fallback layer (files no stack entry owns, or no stack at all) is split back into datasets by file,
+ * as `datasetIdOfClaim` does; a dataset is never listed twice (but see depth). Ids are the vocabulary of the
+ * samplers' `source=`, each sampler accepting its own kind: `sampleS111Grid` the stack ids of GRIB datasets and
+ * `grib:<file>`; `sampleS111Stations` the stack ids of UTCEF / harmonic datasets, `utcef:<file>` and
+ * `legacy:harmonic` (`LEGACY_HARMONIC_ID`, the legacy stations when the stack has no harmonic entry). File =
+ * dataset-relative path. The legacy stations are one source, listed when vector-capable stations are inside the box.
  *
- * GRIB depth: a dataset's series are deduped per valid time (shallowest depth
- * wins), so one time never mixes depths, but different times of one dataset can
- * still differ. The entry carries the SHALLOWEST depth of its slots (null =
- * surface). The sampler refuses a window that mixes depths, so a client that
- * needs one depth uses `files[]`, which groups by depth.
+ * GRIB depth: a dataset's series are deduped per valid time (shallowest depth wins), so one time never mixes
+ * depths, but different times of one dataset can differ. A dataset with several depths is listed once PER DEPTH:
+ * the same `id`, each entry with its own `depth`, its own `time` range / steps / count (only that depth's slots)
+ * and its own `nodesInBox`, filed in the `files[]` group of its depth; `rank` is the position in `sources[]`.
+ * A caller selects a depth with the sampler's `depth` parameter (that entry's `depth.depth`, 0 = surface): the
+ * sampler then uses only the slots of that depth (windowing and bracketing included). Without `depth` it refuses a
+ * window that mixes depths; the time window alone never selects a depth.
+ *
+ * ETags: per source = id + manifest version + file stats + the data-dependent fields of the entry (extent,
+ * resolution, depth, time), so the loaded data and the files on disk both move it; box-independent. The top-level
+ * one hashes the whole body inputs (all sources with their `nodesInBox`, source-type order, reach, box, quantity,
+ * budget, step cap and `COVERAGE_SCHEMA`).
  */
 
 import * as crypto from 'node:crypto';
@@ -32,12 +44,15 @@ import * as path from 'node:path';
 import type { ApiState, DatasetVersion, Req, Res } from './api.js';
 import { BboxWrap, createResolveCtxForBox, normalizeLon, parseBboxWrap } from './bbox.js';
 import type { CoverageBboxDto, CoverageDepthDto, CoverageDto, CoverageFileDto, CoverageSourceDto } from './currentsApi.js';
-import type { GridSeries } from './gribcurrents.js';
-import { findHarmonicFiles } from './harmonics.js';
+import { GridSeries, gribSubsetSeries } from './gribcurrents.js';
 import { isVectorCapable } from './predict.js';
-import { ResolveCtx, stationReachKm } from './resolve.js';
-import { S100_DEFAULT_BUDGET, S100_MAX_STEPS, gridNodesInBox } from './s100Sample.js';
+import { CtxLayer, ResolveCtx, stationReachKm } from './resolve.js';
+import { S100_DEFAULT_BUDGET, S100_MAX_STEPS, gridHasDefinedNodeInBox, gridNodesInBox } from './s100Sample.js';
 import { S100_DEFAULT_STEP_MS, ranksIn } from './s100SampleStations.js';
+import { LEGACY_HARMONIC_ID } from './s100Types.js';
+
+/** Version of the `/coverage` body shape; part of the top-level ETag so an upgrade that changes the body changes it. */
+export const COVERAGE_SCHEMA = 1;
 
 export type CoverageQuantity = 'current' | 'waterLevel';
 
@@ -154,9 +169,10 @@ export function isoDuration(ms: number): string {
 /**
  * Smallest arc of longitudes that covers all the given arcs (`start` in degrees, any frame; `width` >= 0),
  * as `west` in [-180, 180) and `east` in (-180, 180]; `west > east` when it crosses +-180. The circle minus its
- * largest uncovered gap; fully covered = -180..180.
+ * largest uncovered gap; fully covered = -180..180; no arcs = null (nothing to span).
  */
-export function unionArcs(arcs: ReadonlyArray<{ start: number; width: number }>): { west: number; east: number } {
+export function unionArcs(arcs: ReadonlyArray<{ start: number; width: number }>): { west: number; east: number } | null {
+  if (arcs.length === 0) return null;
   if (arcs.some((a) => a.width >= 360)) return { west: -180, east: 180 };
   const iv: Array<[number, number]> = [];
   for (const a of arcs) {
@@ -234,24 +250,39 @@ interface Ident {
   version: DatasetVersion | undefined;
 }
 
+/** Expected shapes of the manifest fields: a timestamp that parses, a hex sha256. Anything else is not passed through. */
+const isTimestamp = (v: unknown): v is string => typeof v === 'string' && v.length <= 64 && Number.isFinite(Date.parse(v));
+const isSha256 = (v: unknown): v is string => typeof v === 'string' && /^[0-9a-f]{64}$/i.test(v);
+
 function versionDto(v: DatasetVersion | undefined): CoverageSourceDto['version'] {
   if (!v) return undefined;
   const out: NonNullable<CoverageSourceDto['version']> = {};
-  if (v.cycle !== undefined) out.cycle = v.cycle;
-  if (v.downloadedAt !== undefined) out.downloadedAt = v.downloadedAt;
-  if (v.sha256 !== undefined) out.sha256 = v.sha256;
+  if (isTimestamp(v.cycle)) out.cycle = v.cycle;
+  if (isTimestamp(v.downloadedAt)) out.downloadedAt = v.downloadedAt;
+  if (isSha256(v.sha256)) out.sha256 = v.sha256;
   return Object.keys(out).length > 0 ? out : undefined;
 }
 
-/** Dataset id + manifest version fields (when known) + size and mtime of each file. Orphans use the file stats only. */
-function sourceEtag(i: Ident): string {
-  const v = i.version;
-  const parts = [i.id, v?.cycle ?? '', v?.downloadedAt ?? '', v?.sha256 ?? '', ...[...i.files].sort().map((f) => statSig(i.dir, f))];
+/**
+ * Dataset id + manifest version fields (when known) + size and mtime of each file + what the answer says about the
+ * data (extent, resolution, depth, time: the loaded data can lag the files on disk until the next re-stat, so the
+ * file stats alone do not tell when the body changes). Box-independent: `nodesInBox` is not part of it.
+ */
+function sourceEtag(i: Ident, dto: Omit<CoverageSourceDto, 'rank' | 'etag'>): string {
+  const v = versionDto(i.version);
+  const parts = [
+    i.id,
+    v?.cycle ?? '',
+    v?.downloadedAt ?? '',
+    v?.sha256 ?? '',
+    ...[...i.files].sort().map((f) => statSig(i.dir, f)),
+    JSON.stringify([dto.kind, dto.layout, dto.extent, dto.resolution, dto.depth ?? null, dto.time]),
+  ];
   return `"s-${sha(parts.join('\n'))}"`;
 }
 
 function lastUpdated(i: Ident): string | null {
-  const t = i.version?.downloadedAt !== undefined ? Date.parse(i.version.downloadedAt) : NaN;
+  const t = isTimestamp(i.version?.downloadedAt) ? Date.parse(i.version.downloadedAt) : NaN;
   if (Number.isFinite(t)) return new Date(t).toISOString();
   const m = mtimeMax(i.dir, i.files);
   return m === null ? null : new Date(m).toISOString();
@@ -282,23 +313,33 @@ interface StationStats {
   files: Set<string>;
 }
 
-function currentSources(state: ApiState, ctx: ResolveCtx, box: BboxWrap): Array<{ dto: Omit<CoverageSourceDto, 'rank'>; ident: Ident }> {
+type SourceOut = { dto: Omit<CoverageSourceDto, 'rank'>; ident: Ident };
+
+/** One series of a grid dataset with the slots of one depth. */
+interface GridPiece {
+  series: GridSeries;
+  slots: Slots;
+}
+
+function currentSources(state: ApiState, ctx: ResolveCtx, box: BboxWrap): SourceOut[] {
   const versions = state.datasetVersions?.();
-  const out: Array<{ dto: Omit<CoverageSourceDto, 'rank'>; ident: Ident }> = [];
+  const out: SourceOut[] = [];
   const seen = new Set<string>();
   const stackIndex = new Map<string, number>();
   ctx.snapshot.forEach((l, i) => l.datasetId !== undefined && !stackIndex.has(l.datasetId) && stackIndex.set(l.datasetId, i));
 
-  /** Dataset of a file of `type`: the first stack entry (priority order) that owns it, else a label from the file name (as the samplers do). */
+  /** Dataset of a file of `type`: the first stack entry (priority order) that owns it, else `grib:<file>` / `utcef:<file>` (the samplers' label, and their `source=`). */
   const datasetOfFile = (type: 'grib2' | 'utcef', file: string | undefined): string => {
     const owner = ctx.snapshot.find(
       (l) => l.stack && l.type === type && l.datasetId !== undefined && file !== undefined && l.files?.has(file),
     );
     if (owner) return owner.datasetId!;
-    return type === 'grib2' ? `grib:${path.basename(file ?? 'unknown')}` : `utcef:${file ?? 'unknown'}`;
+    return type === 'grib2' ? `grib:${file ?? 'unknown'}` : `utcef:${file ?? 'unknown'}`;
   };
 
   // GRIB: a stack layer is its dataset; a fallback layer's series are split by the file of each slot.
+  // The pruned `ctx.layers` only decide membership and order; what a dataset says about itself (extent, times,
+  // resolution, depths) comes from the same layer of `ctx.fullLayers`, so it does not depend on the box.
   const gribDrafts = new Map<string, Draft>();
   const gribOrder: string[] = [];
   const draftOf = (id: string): Draft => {
@@ -309,6 +350,8 @@ function currentSources(state: ApiState, ctx: ResolveCtx, box: BboxWrap): Array<
     }
     return d;
   };
+  const fullOf = (layer: CtxLayer): CtxLayer =>
+    ctx.fullLayers.find((f) => f.type === 'grib2' && f.stack === layer.stack && f.datasetId === layer.datasetId) ?? layer;
 
   // UTCEF: one pass over the stations (request-scoped), grouped by dataset.
   let utcefStats: Map<string, StationStats> | null = null;
@@ -338,57 +381,59 @@ function currentSources(state: ApiState, ctx: ResolveCtx, box: BboxWrap): Array<
     id: string,
     stats: Pick<StationStats, 'arcs' | 'south' | 'north' | 'inBox'>,
     ident: Ident,
-  ): Omit<CoverageSourceDto, 'rank'> => {
-    const { west, east } = unionArcs(stats.arcs);
-    return {
+  ): SourceOut['dto'] | null => {
+    const span = unionArcs(stats.arcs);
+    if (!span || stats.inBox === 0) return null; // no stations, or none in the box: not listed
+    const dto: Omit<CoverageSourceDto, 'rank' | 'etag'> = {
       id,
       kind: 'harmonicPrediction',
       quantity: 'current',
       dataDynamicity: 2,
       layout: 'stations',
       dataCodingFormat: 1,
-      extent: { west, south: round6(stats.south), east, north: round6(stats.north) },
+      extent: { west: span.west, south: round6(stats.south), east: span.east, north: round6(stats.north) },
       resolution: null, // TODO(router-data#29): UTCEF metadata.grid gives a resolution
       depth: null,
       time: { start: null, end: null, steps: [isoDuration(S100_DEFAULT_STEP_MS)], defaultStep: isoDuration(S100_DEFAULT_STEP_MS) },
       nodesInBox: stats.inBox,
       ...(versionDto(ident.version) ? { version: versionDto(ident.version) } : {}),
       lastUpdated: lastUpdated(ident),
-      etag: sourceEtag(ident),
     };
+    return { ...dto, etag: sourceEtag(ident, dto) };
   };
 
   const order: Array<() => void> = [];
+  const subsetOf = new Map<string, GridSeries[]>();
   for (const layer of ctx.layers) {
     if (layer.type === 'grib2') {
-      for (const series of layer.series ?? []) {
+      const full = fullOf(layer);
+      for (const series of full.series ?? []) {
         if (layer.datasetId !== undefined) {
           const d = draftOf(layer.datasetId);
           d.parts.push({ series, slots: series.slots });
           for (const f of layer.files ?? series.files) d.files.add(f);
           continue;
         }
-        const byId = new Map<string, Slots>();
-        for (const slot of series.slots) {
-          const id = datasetOfFile('grib2', slot.file);
-          let list = byId.get(id);
-          if (!list) byId.set(id, (list = []));
-          list.push(slot);
-        }
-        for (const [id, slots] of byId) {
-          // A stack dataset is described by its own stack layer (its series have the same geometry as this one);
-          // adding the fallback copy would count its nodes and times twice.
+        // Unstacked files: each is its own dataset, described from its own subset exactly as `source=grib:<file>`
+        // samples it (a file whose valid times another unstacked file shadows in the merged series still counts).
+        // A file a stack dataset owns is described by that stack layer instead (it would be counted twice).
+        for (const file of series.files) {
+          const id = datasetOfFile('grib2', file);
           if (stackIndex.has(id)) continue;
+          let subset = subsetOf.get(file);
+          if (!subset) subsetOf.set(file, (subset = gribSubsetSeries(ctx.grib!, new Set([file]))));
+          const own = subset.find((s) => s.grid === series.grid);
+          if (!own) continue;
           const d = draftOf(id);
-          d.parts.push({ series, slots });
-          for (const slot of slots) d.files.add(slot.file);
+          d.parts.push({ series: own, slots: own.slots });
+          d.files.add(file);
         }
       }
       // Position: where the first piece of each new GRIB dataset was found, in layer order.
       for (const id of gribOrder) {
         if (seen.has(id)) continue;
         seen.add(id);
-        order.push(() => out.push(gribSource(gribDrafts.get(id)!)));
+        order.push(() => out.push(...gribSources(gribDrafts.get(id)!)));
       }
     } else if (layer.type === 'utcef') {
       if (!ctx.utcef || !ctx.utcefIndex) continue;
@@ -408,12 +453,13 @@ function currentSources(state: ApiState, ctx: ResolveCtx, box: BboxWrap): Array<
         order.push(() => {
           const files = layer.datasetId !== undefined && layer.files ? new Set<string>(layer.files) : s.files;
           const ident: Ident = { id, dir: ctx.utcef!.dir, files: [...files], version: versions?.get(id) };
-          out.push({ dto: stationsDto(id, s, ident), ident });
+          const dto = stationsDto(id, s, ident);
+          if (dto) out.push({ dto, ident });
         });
       }
     } else if (ctx.harmonics && ctx.legacyIndex) {
       // Legacy harmonic stations (one source: the legacy data has no per-file provenance).
-      const id = layer.datasetId ?? ctx.snapshot.find((l) => l.stack && l.type === 'harmonic')?.datasetId ?? 'legacy:harmonic';
+      const id = layer.datasetId ?? ctx.snapshot.find((l) => l.stack && l.type === 'harmonic')?.datasetId ?? LEGACY_HARMONIC_ID;
       if (seen.has(id)) continue;
       seen.add(id);
       order.push(() => {
@@ -423,67 +469,91 @@ function currentSources(state: ApiState, ctx: ResolveCtx, box: BboxWrap): Array<
         const south = capable.reduce((a, s) => Math.min(a, s.latitude), 90);
         const north = capable.reduce((a, s) => Math.max(a, s.latitude), -90);
         const inBox = ranksIn(index, box).filter((r) => isVectorCapable(index.items[r])).length;
-        const pair = findHarmonicFiles(ctx.harmonics!.sourceDir);
+        // The pair the data was loaded from (recorded at load time): two stats, no directory walk.
+        const loaded = ctx.harmonics!.loadedFiles;
         const ident: Ident = {
           id,
           dir: ctx.harmonics!.sourceDir,
-          files: pair ? [pair.harmonic, pair.idx] : [],
+          files: loaded ? [loaded.harmonic, loaded.idx] : [],
           version: versions?.get(id),
         };
-        out.push({ dto: stationsDto(id, { arcs, south, north, inBox }, ident), ident });
+        const dto = stationsDto(id, { arcs, south, north, inBox }, ident);
+        if (dto) out.push({ dto, ident });
       });
     }
   }
-  const gribSource = (d: Draft): { dto: Omit<CoverageSourceDto, 'rank'>; ident: Ident } => {
+
+  /**
+   * One entry per depth of a grid dataset (the shallowest first; a dataset at one depth is one entry). Each entry
+   * describes only the slots of its depth: its times, extent and resolution come from the series that have such a slot.
+   * A caller selects a depth with the sampler's `depth` parameter.
+   */
+  const gribSources = (d: Draft): SourceOut[] => {
     const ident: Ident = { id: d.id, dir: ctx.grib!.dir, files: [...d.files], version: versions?.get(d.id) };
-    const parts = d.parts.filter((p) => p.slots.length > 0);
-    const arcs: Array<{ start: number; width: number }> = [];
-    let south = 90;
-    let north = -90;
-    let nodes = 0;
-    let finest: GridSeries['grid'] | undefined;
-    let depth: number | null = null;
-    const times = new Set<number>();
-    for (const { series, slots } of parts) {
-      const g = series.grid;
-      const lonSpan = (g.ni - 1) * g.di;
-      arcs.push({ start: g.lon0, width: g.globalLon || lonSpan >= 360 - g.di / 2 ? 360 : lonSpan });
-      south = Math.min(south, g.lat0);
-      north = Math.max(north, g.lat0 + (g.nj - 1) * g.dj);
-      nodes += gridNodesInBox(g, box);
-      if (!finest || g.di * g.dj < finest.di * finest.dj) finest = g;
+    const byDepth = new Map<number, GridPiece[]>();
+    for (const { series, slots } of d.parts) {
+      const here = new Map<number, Slots>();
       for (const s of slots) {
-        times.add(s.time);
-        const dep = Math.round(s.depth * 1e6) / 1e6;
-        if (depth === null || dep < depth) depth = dep;
+        const dep = Math.max(0, Math.round(s.depth * 1e6) / 1e6);
+        let list = here.get(dep);
+        if (!list) here.set(dep, (list = []));
+        list.push(s);
+      }
+      for (const [dep, list] of here) {
+        let pieces = byDepth.get(dep);
+        if (!pieces) byDepth.set(dep, (pieces = []));
+        pieces.push({ series, slots: list });
       }
     }
-    const sorted = [...times].sort((a, b) => a - b);
-    const { west, east } = unionArcs(arcs);
-    return {
-      dto: {
+    const result: SourceOut[] = [];
+    for (const dep of [...byDepth.keys()].sort((a, b) => a - b)) {
+      const parts = byDepth.get(dep)!;
+      const arcs: Array<{ start: number; width: number }> = [];
+      let south = 90;
+      let north = -90;
+      let nodes = 0;
+      let defined = false;
+      let finest: GridSeries['grid'] | undefined;
+      const times = new Set<number>();
+      for (const { series, slots } of parts) {
+        const g = series.grid;
+        const lonSpan = (g.ni - 1) * g.di;
+        arcs.push({ start: g.lon0, width: g.globalLon || lonSpan >= 360 - g.di / 2 ? 360 : lonSpan });
+        south = Math.min(south, g.lat0);
+        north = Math.max(north, g.lat0 + (g.nj - 1) * g.dj);
+        const here = gridNodesInBox(g, box);
+        nodes += here;
+        // Listed only if a value can exist in the box (the sampler's own sea test), not just a node.
+        if (here > 0 && !defined) defined = gridHasDefinedNodeInBox(slots === series.slots ? series : { ...series, slots }, box);
+        if (!finest || g.di * g.dj < finest.di * finest.dj) finest = g;
+        for (const s of slots) times.add(s.time);
+      }
+      const span = unionArcs(arcs);
+      if (!span || nodes === 0 || !defined) continue; // nothing (or only land) in the box: not listed
+      const sorted = [...times].sort((a, b) => a - b);
+      const dto: Omit<CoverageSourceDto, 'rank' | 'etag'> = {
         id: d.id,
         kind: 'gribForecast',
         quantity: 'current',
         dataDynamicity: 5,
         layout: 'grid',
         dataCodingFormat: 2,
-        extent: { west, south: round6(south), east, north: round6(north) },
+        extent: { west: span.west, south: round6(south), east: span.east, north: round6(north) },
         resolution: finest ? { dLon: round6(finest.di), dLat: round6(finest.dj) } : null,
-        depth: currentDepth(depth),
+        depth: currentDepth(dep),
         time: {
-          start: sorted.length ? new Date(sorted[0]).toISOString() : null,
-          end: sorted.length ? new Date(sorted[sorted.length - 1]).toISOString() : null,
+          start: new Date(sorted[0]).toISOString(),
+          end: new Date(sorted[sorted.length - 1]).toISOString(),
           steps: stepsOf(parts.map((p) => p.slots.map((s) => s.time))).map(isoDuration),
           count: sorted.length,
         },
         nodesInBox: nodes,
         ...(versionDto(ident.version) ? { version: versionDto(ident.version) } : {}),
         lastUpdated: lastUpdated(ident),
-        etag: sourceEtag(ident),
-      },
-      ident,
-    };
+      };
+      result.push({ dto: { ...dto, etag: sourceEtag(ident, dto) }, ident });
+    }
+    return result;
   };
   for (const make of order) make();
   return out;
@@ -552,7 +622,8 @@ export function buildCoverage(state: ApiState, box: BboxWrap, opts: CoverageOpti
         dataDynamicity: 5,
         layout: 'grid',
         dataCodingFormat: 2,
-        etag: etag ?? `"s-${sha(JSON.stringify(w))}"`,
+        // Box-independent like the current sources: `nodesInBox` is left out (the top-level ETag covers the entries).
+        etag: etag ?? `"s-${sha(JSON.stringify({ ...w, nodesInBox: undefined }))}"`,
         datum,
         datumMethod,
         s100VerticalDatum: eligibility.s100VerticalDatum,
@@ -564,9 +635,14 @@ export function buildCoverage(state: ApiState, box: BboxWrap, opts: CoverageOpti
   const ranked: CoverageSourceDto[] = sources.map((s, rank) => ({ ...s, rank }));
   const typeOrder = state.sourcePriority ?? (state.preferGrib === false ? ['utcef', 'harmonic', 'grib2'] : ['grib2', 'utcef', 'harmonic']);
   const bbox = bboxDto(box);
+  // Hashes the whole source list (each entry carries its own ETag, rank and nodesInBox), so the body cannot change
+  // with the same ETag; the schema version, budget and step cap cover a plugin upgrade.
   const etag = `"c-${sha(
     JSON.stringify([
-      ranked.map((s) => [s.id, s.etag]),
+      COVERAGE_SCHEMA,
+      S100_DEFAULT_BUDGET,
+      S100_MAX_STEPS,
+      ranked,
       typeOrder,
       reach,
       [bbox.west, bbox.south, bbox.east, bbox.north],
@@ -586,7 +662,8 @@ export function buildCoverage(state: ApiState, box: BboxWrap, opts: CoverageOpti
 export function handleCoverageRequest(state: ApiState, req: Req, res: Res): void {
   const utcef = state.utcef?.get() ?? null;
   if (!state.data && !state.grib?.get() && !(utcef && utcef.currentStations.length > 0)) {
-    res.status(503).json({ error: state.error ?? 'no current data loaded (harmonics, UTCEF or GRIB2)' });
+    // A fixed public message: `state.error` can carry file paths. The plugin status already reports it server-side.
+    res.status(503).json({ error: 'no current data loaded' });
     return;
   }
   const box = parseBboxWrap(req.query.bbox);

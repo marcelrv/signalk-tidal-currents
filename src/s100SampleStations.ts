@@ -55,7 +55,7 @@ import {
   MAX_EPOCH_MS,
   abortError,
 } from './s100Sample.js';
-import { S100Dynamicity, S100Instance, S111Data, S111InstanceValues } from './s100Types.js';
+import { LEGACY_HARMONIC_ID, S100Dynamicity, S100Instance, S111Data, S111InstanceValues } from './s100Types.js';
 import { UtcefCurrentStation, utcefSampleAt } from './utcef.js';
 import type { IdxStation } from './harmonics.js';
 
@@ -154,10 +154,18 @@ export async function sampleS111Stations(state: ApiState, req: S100StationReques
   let legacyOnly = false;
   if (explicit) {
     const named = ctx.snapshot.find((l) => l.datasetId === source);
-    if (!named) throw new S100RequestError(`unknown source '${source}'`);
-    if (named.type === 'grib2') throw new S100RequestError(`source '${source}' is a GRIB dataset: it is served as layout=grid`);
-    if (named.type === 'utcef') utcefFilter = named.files;
-    else legacyOnly = true;
+    if (named) {
+      if (named.type === 'grib2') throw new S100RequestError(`source '${source}' is a GRIB dataset: it is served as layout=grid`);
+      if (named.type === 'utcef') utcefFilter = named.files;
+      else legacyOnly = true;
+    } else if (source === LEGACY_HARMONIC_ID) {
+      legacyOnly = true; // the legacy stations when the stack has no harmonic entry (the id `/coverage` lists)
+    } else if (source.startsWith('utcef:') && source.length > 6 && ctx.utcef?.currentStations.some((st) => st.file === source.slice(6))) {
+      // An unstacked UTCEF file, as `/coverage` lists it: `utcef:<dataset-relative file>`.
+      utcefFilter = new Set([source.slice(6)]);
+    } else if (source.startsWith('grib:')) {
+      throw new S100RequestError(`source '${source}' is a GRIB dataset: it is served as layout=grid`);
+    } else throw new S100RequestError(`unknown source '${source}'`);
   }
 
   // Dataset of a UTCEF file: the first stack entry (priority order) that owns it, else a label from the file name.
@@ -200,7 +208,7 @@ export async function sampleS111Stations(state: ApiState, req: S100StationReques
     const index = ctx.legacyIndex!.index;
     const ranks = ranksIn(index, box).filter((r) => isVectorCapable(index.items[r]));
     if (ranks.length > 0) {
-      const datasetId = explicit ? source : (ctx.snapshot.find((l) => l.stack && l.type === 'harmonic')?.datasetId ?? 'legacy:harmonics');
+      const datasetId = explicit ? source : (ctx.snapshot.find((l) => l.stack && l.type === 'harmonic')?.datasetId ?? LEGACY_HARMONIC_ID);
       groups.push({ datasetId, kind: 'station', ranks, items: index.items });
     }
   }
