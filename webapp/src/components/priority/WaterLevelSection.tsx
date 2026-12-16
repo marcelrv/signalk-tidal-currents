@@ -1,7 +1,7 @@
-import { useMemo } from 'react';
+import { useMemo, useState } from 'react';
 
 import { DatasetEntry } from '../../api/types';
-import { useAppStore } from '../../store/useAppStore';
+import { READ_ONLY_HINT, useAppStore, useReadOnly } from '../../store/useAppStore';
 import { rowForDataset, rowsForSources } from '../../lib/sources';
 import { formatBytes } from '../../lib/format';
 import { isSeparationDataset, isKnownSourceType, waterLevelDatasets } from '../../lib/waterLevel';
@@ -18,6 +18,9 @@ export function WaterLevelSection({ onSelected }: { onSelected?: () => void }) {
   const datasets = useAppStore((s) => s.datasets);
   const catalog = useAppStore((s) => s.catalog);
   const select = useAppStore((s) => s.select);
+  const startDownload = useAppStore((s) => s.startDownload);
+  const readOnly = useReadOnly();
+  const [repairError, setRepairError] = useState<string | null>(null);
 
   const rows = useMemo(() => rowsForSources((catalog?.document?.sources ?? []).filter((s) => isKnownSourceType(s.type))), [catalog]);
   const installs = useMemo(() => waterLevelDatasets(datasets).filter((d) => !d.id.startsWith('orphan:')), [datasets]);
@@ -28,7 +31,8 @@ export function WaterLevelSection({ onSelected }: { onSelected?: () => void }) {
   // Tracked grids no water-level install lists any more (a failed cascade, a catalog change): still on disk, so removable here.
   const unusedGrids = useMemo(() => {
     const used = new Set(installs.flatMap((d) => d.datumDeps ?? []));
-    return [...grids.values()].filter((g) => !g.id.startsWith('orphan:') && !used.has(g.id));
+    // `inUse` is the backend's own answer (datumDeps or catalog resolution); the local set only covers an older server.
+    return [...grids.values()].filter((g) => !g.id.startsWith('orphan:') && (g.inUse === undefined ? !used.has(g.id) : !g.inUse));
   }, [installs, grids]);
 
   if (installs.length === 0 && orphans.length === 0 && unusedGrids.length === 0) return null;
@@ -51,6 +55,10 @@ export function WaterLevelSection({ onSelected }: { onSelected?: () => void }) {
             const name = row?.name ?? d.name;
             const tag = companionTag(d);
             // A grid that is stale or whose file is gone is said so: the water level may not convert until it is refreshed.
+            const gridBroken = (d.datumDeps ?? []).some((id) => {
+              const g = grids.get(id);
+              return !g || g.status === 'error';
+            });
             const deps = (d.datumDeps ?? []).map((id) => {
               const g = grids.get(id);
               if (!g) return `${id} (missing)`;
@@ -79,11 +87,32 @@ export function WaterLevelSection({ onSelected }: { onSelected?: () => void }) {
                   </span>
                   {deps.length > 0 && <span className="truncate text-[11px] text-muted opacity-80">Datum grid: {deps.join(', ')}</span>}
                 </button>
+                {gridBroken && (
+                  <button
+                    type="button"
+                    disabled={readOnly}
+                    title={readOnly ? READ_ONLY_HINT : 'Download this water level again; its datum grid is fetched with it'}
+                    onClick={() => {
+                      setRepairError(null);
+                      startDownload(d.catalogSourceId ?? '', d.regionId ? { region_id: d.regionId } : undefined, { refresh: true }).catch(
+                        (e: unknown) => setRepairError(e instanceof Error ? e.message : String(e)),
+                      );
+                    }}
+                    className="min-h-11 shrink-0 rounded-full px-3 text-sm font-medium text-accent disabled:opacity-50"
+                  >
+                    Repair
+                  </button>
+                )}
                 <DeleteDatasetButton id={d.id} name={name} sizeBytes={d.sizeBytes} />
               </li>
             );
           })}
         </ul>
+      )}
+      {repairError && (
+        <p role="alert" className="text-xs text-danger">
+          {repairError}
+        </p>
       )}
       {unusedGrids.length > 0 && (
         <>

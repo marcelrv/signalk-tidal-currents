@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 
+import { ApiError } from '../../api/client';
 import { useAppStore } from '../../store/useAppStore';
 import { formatBytes } from '../../lib/format';
 import { Modal } from '../shared/Modal';
@@ -47,7 +48,20 @@ export function SmartCleanupPanel({ onClose }: { onClose: () => void }) {
     setDeleting(true);
     setDeleteError(null);
     try {
-      for (const id of new Set(selectedCandidates.map((c) => c.id))) await deleteDataset(id);
+      // Currents first: deleting the last install of a region takes its companion water level (and then
+      // the grids nobody uses) along, and declines nothing. Anything a response lists as removed is
+      // skipped, and a 404 means it is already gone.
+      const rank = (type: string) => (type === 'grib2-datum-separation' ? 2 : type === 'grib2-waterlevel' ? 1 : 0);
+      const ordered = [...new Map(selectedCandidates.map((c) => [c.id, c])).values()].sort((a, b) => rank(a.type) - rank(b.type));
+      const gone = new Set<string>();
+      for (const c of ordered) {
+        if (gone.has(c.id)) continue;
+        try {
+          for (const r of await deleteDataset(c.id)) gone.add(r);
+        } catch (e) {
+          if (!(e instanceof ApiError && e.status === 404)) throw e;
+        }
+      }
       await Promise.all([fetchStorage(), fetchCleanupCandidates(maxDistanceNm)]);
       setSelected(new Set());
     } catch (e) {

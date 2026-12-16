@@ -61,7 +61,8 @@ export interface AppState {
   datasets: DatasetEntry[];
   datasetsLoading: boolean;
   fetchDatasets: () => Promise<void>;
-  deleteDataset: (id: string) => Promise<void>;
+  /** Resolves to the ids the backend removed along with it (a water-level companion, an unused grid). */
+  deleteDataset: (id: string) => Promise<string[]>;
   setAutoUpdate: (id: string, enabled: boolean) => Promise<void>;
 
   storage: StorageStats | null;
@@ -291,6 +292,7 @@ export const useAppStore = create<AppState>((set, get) => {
         if (failed && failed.length > 0) parts.push(`Could not remove: ${names(failed)}`);
         if (parts.length > 0) get().setNotice(parts.join('. '));
       }
+      return removed ?? [];
     },
     setAutoUpdate: async (id, enabled) => {
       await write(() => api.setAutoUpdate(id, enabled));

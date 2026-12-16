@@ -155,6 +155,8 @@ export interface DatasetEntry {
   datumDeps?: string[];
   /** Per-file installs (a datum grid): the catalog file name a refresh re-selects. */
   filename?: string;
+  /** Datum grids: a water-level install still needs it (decided by the backend, same rule as its delete refusal). */
+  inUse?: boolean;
   /** Water-level installs: the linked currents source and region. */
   companionOf?: { sourceId: string; regionId: string };
 }
