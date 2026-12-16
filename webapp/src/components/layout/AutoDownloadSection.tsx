@@ -1,7 +1,8 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 
 import { AutoDownloadInterval, AutoDownloadSettings } from '../../api/types';
 import { timeAgo, timeUntil } from '../../lib/format';
+import { countEligibleForInstalled } from '../../lib/waterLevel';
 import { READ_ONLY_HINT, useAppStore, useReadOnly } from '../../store/useAppStore';
 
 const LABELS: Record<AutoDownloadInterval, string> = {
@@ -42,7 +43,11 @@ export function AutoDownloadSection() {
   const settings = useAppStore((s) => s.autoDownload);
   const fetchAutoDownload = useAppStore((s) => s.fetchAutoDownload);
   const setAutoDownload = useAppStore((s) => s.setAutoDownload);
+  const setIncludeWaterLevel = useAppStore((s) => s.setIncludeWaterLevel);
+  const catalog = useAppStore((s) => s.catalog);
+  const datasets = useAppStore((s) => s.datasets);
   const readOnly = useReadOnly();
+  const eligibleCount = useMemo(() => countEligibleForInstalled(catalog?.document?.sources ?? [], datasets), [catalog, datasets]);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -71,28 +76,59 @@ export function AutoDownloadSection() {
     }
   };
 
+  const onToggleWaterLevel = async (value: boolean) => {
+    setSaving(true);
+    setError(null);
+    try {
+      await setIncludeWaterLevel(value);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setSaving(false);
+    }
+  };
+
   return (
-    <section aria-label="Auto-download" className="flex items-center justify-between gap-3 rounded-xl border border-border px-3 py-2">
-      <div className="min-w-0 text-sm">
-        <label htmlFor="auto-download-interval" className="font-medium">
-          Auto-download
-        </label>
-        <div className={`text-xs ${error ? 'text-danger' : 'text-muted'}`}>{error ?? (settings ? feedback(settings) : '…')}</div>
+    <section aria-label="Auto-download" className="flex flex-col gap-2 rounded-xl border border-border px-3 py-2">
+      <div className="flex items-center justify-between gap-3">
+        <div className="min-w-0 text-sm">
+          <label htmlFor="auto-download-interval" className="font-medium">
+            Auto-download
+          </label>
+          <div className={`text-xs ${error ? 'text-danger' : 'text-muted'}`}>{error ?? (settings ? feedback(settings) : '…')}</div>
+        </div>
+        <select
+          id="auto-download-interval"
+          value={settings?.intervalHours ?? 0}
+          disabled={!settings || saving || readOnly}
+          title={readOnly ? READ_ONLY_HINT : undefined}
+          onChange={(e) => void onChange(Number(e.target.value) as AutoDownloadInterval)}
+          className="min-h-11 shrink-0 rounded-full bg-surface-2 px-3 text-sm font-medium text-accent disabled:opacity-50"
+        >
+          {choices.map((h) => (
+            <option key={h} value={h}>
+              {LABELS[h] ?? `Every ${h} h`}
+            </option>
+          ))}
+        </select>
       </div>
-      <select
-        id="auto-download-interval"
-        value={settings?.intervalHours ?? 0}
-        disabled={!settings || saving || readOnly}
-        title={readOnly ? READ_ONLY_HINT : undefined}
-        onChange={(e) => void onChange(Number(e.target.value) as AutoDownloadInterval)}
-        className="min-h-11 shrink-0 rounded-full bg-surface-2 px-3 text-sm font-medium text-accent disabled:opacity-50"
-      >
-        {choices.map((h) => (
-          <option key={h} value={h}>
-            {LABELS[h] ?? `Every ${h} h`}
-          </option>
-        ))}
-      </select>
+      <label className={`flex items-start gap-2.5 ${readOnly ? '' : 'cursor-pointer'}`} title={readOnly ? READ_ONLY_HINT : undefined}>
+        <input
+          type="checkbox"
+          checked={settings?.includeWaterLevel ?? false}
+          disabled={!settings || saving || readOnly}
+          onChange={(e) => void onToggleWaterLevel(e.target.checked)}
+          className="mt-0.5 h-5 w-5 shrink-0 accent-accent disabled:opacity-50"
+        />
+        <span className="min-w-0 text-sm">
+          <span className="font-medium">Include water-level data for selected regions (S-104)</span>
+          <span className="block text-xs text-muted">
+            {eligibleCount > 0
+              ? `${eligibleCount} eligible water-level file${eligibleCount === 1 ? '' : 's'} published for your installed currents regions.`
+              : 'No eligible water-level files are published for your installed regions yet.'}
+          </span>
+        </span>
+      </label>
     </section>
   );
 }

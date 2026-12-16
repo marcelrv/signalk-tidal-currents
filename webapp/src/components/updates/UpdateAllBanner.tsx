@@ -2,6 +2,7 @@ import { useMemo, useState } from 'react';
 
 import { useAppStore } from '../../store/useAppStore';
 import {
+  downloadSelector,
   estimatedSizeBytes,
   hasUnknownSizeRisk,
   rowForDataset,
@@ -59,11 +60,8 @@ export function UpdateAllBanner() {
       // selector) must not hide that the rest still started, and must not
       // silently vanish the way a bare try/finally with no catch would.
       const results = await Promise.allSettled(
-        updatable.map(({ dataset }) =>
-          startDownload(
-            dataset.catalogSourceId!,
-            dataset.regionId ? { region_id: dataset.regionId, type: dataset.fileType, variant: dataset.variant } : undefined,
-          ),
+        updatable.map(({ dataset, source }) =>
+          startDownload(dataset.catalogSourceId!, downloadSelector(source!, dataset.regionId, dataset.fileType, dataset.variant)),
         ),
       );
       const failures = results.filter((r): r is PromiseRejectedResult => r.status === 'rejected');

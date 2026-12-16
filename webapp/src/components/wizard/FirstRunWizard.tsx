@@ -4,6 +4,7 @@ import { READ_ONLY_HINT, useAppStore, useReadOnly } from '../../store/useAppStor
 import { coveringRows, groupByTier } from '../../lib/wizard';
 import { datasetForRow, downloadKeyFor, isRowInstalled, rowsForSources, SourceRow } from '../../lib/sources';
 import { formatBytes } from '../../lib/format';
+import { isCurrentsType } from '../../lib/waterLevel';
 import { DatasetEntry } from '../../api/types';
 import { Modal } from '../shared/Modal';
 import { WizardSourceCard } from './WizardSourceCard';
@@ -43,7 +44,8 @@ export function FirstRunWizard() {
 
   const candidates = useMemo(() => {
     if (!position || !catalog?.document) return [];
-    const all = rowsForSources(catalog.document.sources);
+    // Currents only: the wizard never offers water-level (or anything of a type it doesn't know).
+    const all = rowsForSources(catalog.document.sources.filter((s) => isCurrentsType(s.type)));
     return coveringRows(all, position.latitude, position.longitude);
   }, [position, catalog]);
 

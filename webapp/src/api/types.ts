@@ -48,13 +48,39 @@ export interface TemplateCatalogFile {
   cycle_hours: string[];
 }
 
-export type CatalogFile = StaticCatalogFile | TemplateCatalogFile;
+/** Backend verdict on whether a water-level file can be used as S-104 (GET /catalog adds it to every `grib2-waterlevel` file). */
+export interface S104Eligibility {
+  eligible: boolean;
+  /** Vertical datum id, e.g. 'lat', 'mllw', 'msl', 'model_native'. */
+  datum: string;
+  method: string;
+  s100VerticalDatum: number | null;
+  /** Set when the file is only usable after a datum conversion (to `toDatum`). */
+  via?: { toDatum: string };
+  /** Why the file is not eligible (shown as a tooltip). */
+  reason?: string;
+}
+
+/** A water-level file: a template file linked to a region of a currents source. */
+export interface WaterLevelCatalogFile extends TemplateCatalogFile {
+  currents_region_id: string;
+  vertical_datum?: string;
+  datum_method?: string;
+  datum_conversions?: Array<{ to_datum: string; source_id: string; region_id: string }>;
+  s104?: S104Eligibility;
+}
+
+export type CatalogFile = StaticCatalogFile | TemplateCatalogFile | WaterLevelCatalogFile;
 
 export function isTemplateFile(f: CatalogFile): f is TemplateCatalogFile {
   return typeof (f as TemplateCatalogFile).url_template === 'string';
 }
 
-export type CatalogSourceType = 'harmonic' | 'grib2' | 'utcef';
+/** Source types the catalog can carry. The backend strips `grib2-datum-separation` from /catalog; the UI ignores any other unknown type. */
+export type CatalogSourceType = 'harmonic' | 'grib2' | 'utcef' | 'grib2-waterlevel';
+
+/** Installed-dataset types: the catalog types plus the datum-separation grids that water-level installs depend on. */
+export type DatasetType = CatalogSourceType | 'grib2-datum-separation';
 
 export interface CatalogSource {
   id: string;
@@ -68,6 +94,13 @@ export interface CatalogSource {
   region: CatalogRegion;
   update_check: UpdateCheck;
   files: CatalogFile[];
+  /** Water-level sources only. */
+  quantity?: string;
+  units?: string;
+  /** Water-level sources only: the currents source this one is linked to (per file: `currents_region_id`). */
+  currents_source_id?: string;
+  vertical_datum?: string;
+  datum_method?: string;
 }
 
 export interface CatalogDocument {
@@ -92,7 +125,7 @@ export interface CatalogState {
 export interface DatasetEntry {
   id: string;
   catalogSourceId: string | null;
-  type: CatalogSourceType;
+  type: DatasetType;
   name: string;
   files: string[];
   sizeBytes: number;
@@ -116,6 +149,12 @@ export interface DatasetEntry {
   licenseUrl?: string;
   citationRequired?: string;
   copyright?: string;
+  /** Who installed it (absent = 'user'): a companion is a water-level file fetched with its currents region, a dependency a datum-separation grid. */
+  origin?: 'user' | 'companion' | 'dependency';
+  /** Water-level installs: install ids of the datum-separation grids they use. */
+  datumDeps?: string[];
+  /** Water-level installs: the linked currents source and region. */
+  companionOf?: { sourceId: string; regionId: string };
 }
 
 export interface StorageStats {
@@ -130,7 +169,7 @@ export interface CleanupCandidate {
   id: string;
   catalogSourceId: string | null;
   name: string;
-  type: CatalogSourceType;
+  type: DatasetType;
   sizeBytes: number;
   distanceNm: number | null;
   downloadedAt: string | null;
@@ -177,6 +216,10 @@ export interface AutoDownloadSettings {
   lastSweep: AutoDownloadSweep | null;
   nextCheckAt: string | null;
   running: boolean;
+  /** Also download water-level (S-104) files for the installed currents regions. */
+  includeWaterLevel: boolean;
+  /** Water-level install ids the user deleted while they were companions (not brought back). */
+  declined: string[];
 }
 
 export interface PriorityResponse {

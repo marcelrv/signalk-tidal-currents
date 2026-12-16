@@ -6,10 +6,10 @@ import { Theme } from './ThemeProvider';
  * which don't resolve var(...) the way a `style` property would).
  *
  * `type*` are DEDICATED to distinguishing the 3 catalog source types
- * (harmonic/grib2/utcef) on the map — kept separate from success/warn/danger
+ * (harmonic/grib2/utcef, plus water level) on the map — kept separate from success/warn/danger
  * (which encode STATUS on the same map) so the two visual channels don't
  * collide. In red mode true distinct hues aren't possible (PRD §4: shades of
- * red/black/white only), so the 3 type colors there are 3 different
+ * red/black/white only), so the type colors there are different
  * LIGHTNESS levels instead — still distinguishable, just not by hue.
  */
 export interface ThemePalette {
@@ -21,6 +21,7 @@ export interface ThemePalette {
   typeHarmonic: string;
   typeGrib2: string;
   typeUtcef: string;
+  typeWaterLevel: string;
 }
 
 export const THEME_COLORS: Record<Theme, ThemePalette> = {
@@ -33,6 +34,7 @@ export const THEME_COLORS: Record<Theme, ThemePalette> = {
     typeHarmonic: '#7c3aed',
     typeGrib2: '#1d4ed8',
     typeUtcef: '#0f766e',
+    typeWaterLevel: '#be185d',
   },
   dark: {
     success: '#4ade80',
@@ -43,6 +45,7 @@ export const THEME_COLORS: Record<Theme, ThemePalette> = {
     typeHarmonic: '#c4b5fd',
     typeGrib2: '#60a5fa',
     typeUtcef: '#5eead4',
+    typeWaterLevel: '#f9a8d4',
   },
   red: {
     success: '#ff4040',
@@ -54,5 +57,6 @@ export const THEME_COLORS: Record<Theme, ThemePalette> = {
     typeHarmonic: '#ffb3b3',
     typeGrib2: '#ff3333',
     typeUtcef: '#800000',
+    typeWaterLevel: '#ff8080',
   },
 };

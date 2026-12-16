@@ -62,7 +62,7 @@ export const api = {
   refreshCatalog: () => request<CatalogState>('/catalog/refresh', { method: 'POST' }),
 
   getDatasets: () => request<DatasetEntry[]>('/datasets'),
-  deleteDataset: (id: string) => request<{ ok: true }>(`/datasets/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  deleteDataset: (id: string) => request<{ ok: true; removed?: string[] }>(`/datasets/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   setAutoUpdate: (id: string, enabled: boolean) =>
     request<{ ok: true; autoUpdate: boolean }>(`/datasets/${encodeURIComponent(id)}/auto-update`, {
       method: 'PUT',
@@ -70,8 +70,9 @@ export const api = {
     }),
 
   getAutoDownload: () => request<AutoDownloadSettings>('/settings/auto-download'),
-  setAutoDownload: (intervalHours: AutoDownloadInterval) =>
-    request<AutoDownloadSettings>('/settings/auto-download', { method: 'PUT', body: JSON.stringify({ intervalHours }) }),
+  /** PUT with only the fields given (the backend needs at least one). */
+  setAutoDownload: (patch: { intervalHours?: AutoDownloadInterval; includeWaterLevel?: boolean }) =>
+    request<AutoDownloadSettings>('/settings/auto-download', { method: 'PUT', body: JSON.stringify(patch) }),
 
   getStorage: () => request<StorageStats>('/storage'),
   getCleanupCandidates: (maxDistanceNm?: number) =>

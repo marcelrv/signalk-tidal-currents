@@ -4,7 +4,14 @@ import { READ_ONLY_HINT, useAppStore, useReadOnly } from '../../store/useAppStor
 import { usePolling } from '../../hooks/usePolling';
 import { useDownloadProgress } from '../../hooks/useDownloadProgress';
 import { CatalogSource } from '../../api/types';
-import { DisplayStatus, downloadKeyFor, hasUnknownSizeRisk, totalSizeBytes, wouldExceedDiskThreshold } from '../../lib/sources';
+import {
+  DisplayStatus,
+  downloadKeyFor,
+  downloadSelector,
+  hasUnknownSizeRisk,
+  totalSizeBytes,
+  wouldExceedDiskThreshold,
+} from '../../lib/sources';
 import { formatBytes } from '../../lib/format';
 import { Modal } from '../shared/Modal';
 import { Icon } from '../shared/Icon';
@@ -31,7 +38,10 @@ export function DownloadButton({
   const pollDownload = useAppStore((s) => s.pollDownload);
   const downloads = useAppStore((s) => s.downloads);
   const storage = useAppStore((s) => s.storage);
-  const jobId = useAppStore((s) => s.jobIdBySource[downloadKeyFor(source.id, regionId, fileType, variant)]) ?? null;
+  // A water-level region posts only { sourceId, region_id } — the same selector keys the job.
+  const selector = downloadSelector(source, regionId, fileType, variant);
+  const jobId =
+    useAppStore((s) => s.jobIdBySource[downloadKeyFor(source.id, selector?.region_id, selector?.type, selector?.variant)]) ?? null;
   const [confirmingOverfull, setConfirmingOverfull] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const job = jobId ? downloads[jobId] : undefined;
@@ -48,7 +58,7 @@ export function DownloadButton({
   const begin = async () => {
     setError(null);
     try {
-      await startDownload(source.id, regionId ? { region_id: regionId, type: fileType, variant } : undefined);
+      await startDownload(source.id, selector);
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     }

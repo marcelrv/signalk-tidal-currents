@@ -1,8 +1,7 @@
 import { DatasetEntry } from '../../api/types';
 import { SourceRow, estimatedSizeBytes } from '../../lib/sources';
 import { formatBytes } from '../../lib/format';
-
-const TYPE_BADGE: Record<SourceRow['source']['type'], string> = { utcef: 'UTCEF', grib2: 'GRIB2', harmonic: 'Harmonic' };
+import { TYPE_BADGE } from '../../lib/waterLevel';
 
 export function WizardSourceCard({
   row,

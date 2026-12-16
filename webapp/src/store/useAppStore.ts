@@ -71,6 +71,12 @@ export interface AppState {
   autoDownload: AutoDownloadSettings | null;
   fetchAutoDownload: () => Promise<void>;
   setAutoDownload: (intervalHours: AutoDownloadInterval) => Promise<void>;
+  /** Water-level companion downloads on/off (PUT with only that field). */
+  setIncludeWaterLevel: (includeWaterLevel: boolean) => Promise<void>;
+
+  /** Brief message about side effects (e.g. other installs a delete removed); cleared by a timer or `setNotice(null)`. */
+  notice: string | null;
+  setNotice: (notice: string | null) => void;
 
   cleanupCandidates: CleanupCandidate[];
   cleanupVesselPosition: { lat: number; lon: number } | null;
@@ -146,6 +152,7 @@ export const useAppStore = create<AppState>((set, get) => {
     }
   }
 
+  let noticeTimer: ReturnType<typeof setTimeout> | null = null;
   let accessRetry: ReturnType<typeof setTimeout> | null = null;
   // fetchAccess can overlap (write() refusal, window focus, retry timer):
   // only the most recently STARTED call may set access.
@@ -258,8 +265,10 @@ export const useAppStore = create<AppState>((set, get) => {
       // Refresh on failure too: a failed delete usually means the list was
       // stale, and keeping the stale row invites retrying the same delete.
       const refresh = () => Promise.all([get().fetchDatasets(), get().fetchStorage(), get().fetchPriority()]);
+      const namesBefore = new Map(get().datasets.map((d) => [d.id, d.name]));
+      let removed: string[] | undefined;
       try {
-        await write(() => api.deleteDataset(id));
+        removed = (await write(() => api.deleteDataset(id))).removed;
       } catch (e) {
         // The DELETE error is what the dialog must show — a failing refresh
         // must not replace it.
@@ -267,6 +276,10 @@ export const useAppStore = create<AppState>((set, get) => {
         throw e;
       }
       await refresh();
+      // A water-level companion or an unused datum grid can go with it: say so.
+      if (removed && removed.length > 0) {
+        get().setNotice(`Also removed: ${removed.map((r) => namesBefore.get(r) ?? r).join(', ')}`);
+      }
     },
     setAutoUpdate: async (id, enabled) => {
       await write(() => api.setAutoUpdate(id, enabled));
@@ -285,8 +298,19 @@ export const useAppStore = create<AppState>((set, get) => {
       if (autoDownload) set({ autoDownload });
     },
     setAutoDownload: async (intervalHours) => {
-      const autoDownload = await write(() => api.setAutoDownload(intervalHours));
+      const autoDownload = await write(() => api.setAutoDownload({ intervalHours }));
       set({ autoDownload });
+    },
+    setIncludeWaterLevel: async (includeWaterLevel) => {
+      const autoDownload = await write(() => api.setAutoDownload({ includeWaterLevel }));
+      set({ autoDownload });
+    },
+
+    notice: null,
+    setNotice: (notice) => {
+      if (noticeTimer) clearTimeout(noticeTimer);
+      noticeTimer = notice ? setTimeout(() => set({ notice: null }), 8000) : null;
+      set({ notice });
     },
 
     cleanupCandidates: [],

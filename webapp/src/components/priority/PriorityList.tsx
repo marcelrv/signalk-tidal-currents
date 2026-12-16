@@ -2,6 +2,7 @@ import { useState } from 'react';
 
 import { useAppStore, useReadOnly } from '../../store/useAppStore';
 import { SourceType } from '../../api/types';
+import { isCurrentsType } from '../../lib/waterLevel';
 import { Icon } from '../shared/Icon';
 
 const LABEL: Record<SourceType, string> = { grib2: 'GRIB2', utcef: 'UTCEF', harmonic: 'Harmonic' };
@@ -38,7 +39,7 @@ export function PriorityList() {
         </p>
       )}
       <ol className="flex flex-col gap-1.5">
-        {priority.map((type, i) => (
+        {priority.filter(isCurrentsType).map((type, i) => (
           <li key={type} className="flex items-center gap-2 rounded-xl border border-border bg-surface px-3 py-1">
             <span className="w-5 shrink-0 text-center text-xs font-semibold text-muted tabular-nums">{i + 1}</span>
             <span className="flex-1 text-sm font-medium">{LABEL[type]}</span>

@@ -10,6 +10,7 @@ import { DownloadButton } from '../downloads/DownloadButton';
 import { DeleteDatasetButton } from '../shared/DeleteDatasetButton';
 import { AttributionPanel } from '../attribution/AttributionPanel';
 import { DatasetFiles } from './DatasetFiles';
+import { WaterLevelInfo } from './WaterLevelInfo';
 
 /** Dataset detail — opened by selecting a row from the list or map. */
 export function SourceDetailModal() {
@@ -35,6 +36,7 @@ export function SourceDetailModal() {
           {dataset && <DeleteDatasetButton id={dataset.id} name={row.name} sizeBytes={dataset.sizeBytes} />}
           <DownloadButton source={row.source} regionId={row.regionId} fileType={row.fileType} variant={row.variant} status={status} />
         </div>
+        {row.source.type === 'grib2-waterlevel' && <WaterLevelInfo row={row} rows={rows} onOpen={select} />}
         {dataset && <DatasetFiles dataset={dataset} />}
         <p className="text-sm text-muted">{row.regionName}</p>
         <div className="flex flex-wrap gap-1">

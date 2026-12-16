@@ -2,12 +2,11 @@ import { useAppStore } from '../../store/useAppStore';
 import { DatasetEntry } from '../../api/types';
 import { SourceRow, displayStatus, estimatedSizeBytes } from '../../lib/sources';
 import { formatBytes } from '../../lib/format';
+import { TYPE_BADGE } from '../../lib/waterLevel';
 import { StatusDot } from '../shared/StatusBadge';
 import { ExpiryCountdown } from '../shared/ExpiryCountdown';
 import { DeleteDatasetButton } from '../shared/DeleteDatasetButton';
 import { DownloadButton } from '../downloads/DownloadButton';
-
-const TYPE_BADGE: Record<SourceRow['source']['type'], string> = { utcef: 'UTCEF', grib2: 'GRIB2', harmonic: 'Harmonic' };
 
 /**
  * Dense two-line row: status dot + name on top, a single muted meta line
