@@ -339,3 +339,16 @@ test('a static file with a negative size_bytes is dropped with a warning; zero s
   );
   assert.equal(cur.document.sources[0].files.length, 0);
 });
+
+test('a water-level file with empty or missing forecast_hours is dropped (a refresh would commit no files)', () => {
+  const raw: any = rawCatalogFixture('catalog-1.1.0-waterlevel.json');
+  const files = raw.sources.find((x: any) => x.id === 'cur-wl').files;
+  files.find((f: any) => f.region_id === 'A').forecast_hours = [];
+  delete files.find((f: any) => f.region_id === 'C').forecast_hours;
+  const { document, warnings } = validateCatalogDocument(raw);
+  assert.deepEqual(
+    document.sources.find((x) => x.id === 'cur-wl')!.files.map((f: any) => f.region_id),
+    ['B'],
+  );
+  assert.ok(warnings.some((w) => /empty forecast_hours/.test(w)));
+});

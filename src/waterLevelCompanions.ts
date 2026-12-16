@@ -63,12 +63,12 @@ export function separationInstallId(sourceId: string, filename: string): string 
 
 /** The would-be install id of the template file a `POST /downloads` selector picks, or null when it does not pick exactly one. */
 export function selectedTemplateInstallId(source: CatalogSource, selector: FileSelector): string | null {
-  if (!selector.region_id) return null;
+  // No region: the engine takes the only template file of the source (and refuses when there are several).
   const matches = source.files
     .filter(isTemplateFile)
     .filter(
       (f) =>
-        f.region_id === selector.region_id &&
+        (selector.region_id === undefined || f.region_id === selector.region_id) &&
         (!selector.type || f.type === selector.type) &&
         (selector.variant === undefined || f.variant === selector.variant),
     );
@@ -178,8 +178,35 @@ export function planCompanions(manifest: InstallManifest, doc: CatalogDocument, 
       }
     }
   }
-  // A water-level file the user installed by hand (or whose grid was removed):
-  // it must be usable, so its grid comes too.
+  planMissingGridsInto(manifest, doc, addGrid);
+  return items;
+}
+
+/**
+ * The grids that EXISTING water-level installs (any origin) still lack. Pure,
+ * and independent of the water-level switch: a water level the user has must
+ * be usable, so a skipped or failed grid is repaired even with the switch off.
+ */
+export function planMissingGrids(manifest: InstallManifest, doc: CatalogDocument): CompanionItem[] {
+  const items: CompanionItem[] = [];
+  planMissingGridsInto(manifest, doc, (via, forId) => {
+    const gridId = separationInstallId(via.gridSourceId, via.gridFilename);
+    if (manifest.installs.some((i) => i.id === gridId)) return;
+    const existing = items.find((i) => i.sourceId === via.gridSourceId && i.selector.filename === via.gridFilename);
+    if (existing) {
+      if (!existing.forInstallIds.includes(forId)) existing.forInstallIds.push(forId);
+      return;
+    }
+    items.push({ sourceId: via.gridSourceId, selector: { filename: via.gridFilename }, origin: 'dependency', forInstallIds: [forId] });
+  });
+  return items;
+}
+
+function planMissingGridsInto(
+  manifest: InstallManifest,
+  doc: CatalogDocument,
+  addGrid: (via: NonNullable<CompanionEligibility['via']>, forId: string) => void,
+): void {
   for (const w of manifest.installs) {
     if (w.type !== 'grib2-waterlevel') continue;
     const found = catalogFileOf(doc, w);
@@ -187,7 +214,6 @@ export function planCompanions(manifest: InstallManifest, doc: CatalogDocument, 
     const e = companionEligibility(found.source, found.file, doc);
     if (e.via) addGrid(e.via, w.id);
   }
-  return items;
 }
 
 export interface CascadePlan {
@@ -252,6 +278,8 @@ export interface CompanionDeps {
   dataDir: string;
   /** The plugin-wide disk budget; absent = a private one per call. */
   diskBudget?: DiskBudget;
+  /** Live settings, re-read just before each start (a stale plan must not restart what the user just declined). */
+  autoDownload?: { waterLevel(): { declined: string[] } };
 }
 
 /**
@@ -300,13 +328,17 @@ export async function startCompanionItems(
   const todo = items.filter((i) => !deps.downloads.hasInFlight(i.sourceId, i.selector));
   if (todo.length === 0) return [];
   const gate = await (deps.diskBudget ?? createDiskBudget(deps.dataDir)).open();
-  const installs = readManifest(deps.manifestPath).installs;
-  const known = new Set(installs.map((i) => i.id));
   const started: string[] = [];
   for (const item of todo) {
     // The switch may have been turned off while the disk was scanned.
     if (!stillWanted()) break;
     if (deps.downloads.hasInFlight(item.sourceId, item.selector)) continue; // something else started it while the disk was scanned
+    // Installed and declined state are read live: the plan (and the disk scan) may predate a delete.
+    const installs = readManifest(deps.manifestPath).installs;
+    const known = new Set(installs.map((i) => i.id));
+    const plannedId = plannedInstallId(item, doc);
+    if (known.has(plannedId)) continue;
+    if (item.origin === 'companion' && deps.autoDownload?.waterLevel().declined.includes(plannedId)) continue;
     if (item.origin === 'dependency' && !item.forInstallIds.some((f) => known.has(f) || started.includes(f))) continue;
     const estimate = companionSizeEstimate(item, installs, doc);
     if (!gate.fits(estimate)) continue;

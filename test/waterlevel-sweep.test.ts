@@ -271,3 +271,79 @@ test('refresh starts of the sweep carry refresh:true so a deleted install is not
   await runAutoUpdateSweep(s.deps());
   assert.equal((s.started[0] as any).refresh, true);
 });
+
+const wlB = (): ManifestInstall => ({
+  id: 'cur-wl:B:forecast',
+  catalogSourceId: 'cur-wl',
+  type: 'grib2-waterlevel',
+  files: ['waterlevel/B/f.grb2'],
+  size_bytes: 1,
+  downloaded_at: FRESH(),
+  cycle: FRESH(),
+  regionId: 'B',
+  fileType: 'forecast',
+});
+
+test('a grid missing for an EXISTING water-level install is planned with the switch off or unset; nothing else is', async () => {
+  for (const settings of [undefined, { includeWaterLevel: false, declined: [] as string[] }]) {
+    const s = setup([wlB(), cur('A')]);
+    const r = await runAutoUpdateSweep(s.deps(settings));
+    assert.deepEqual(r.started, ['sep-grids:B_native_to_lat.grb2']);
+    assert.deepEqual(s.started, [
+      { sourceId: 'sep-grids', selector: { filename: 'B_native_to_lat.grb2' }, origin: 'dependency', refresh: undefined },
+    ]);
+  }
+});
+
+test('a grid refresh reserves and checks the CURRENT catalog size, not the installed copy', async () => {
+  const doc = waterLevelCatalog();
+  const grid: ManifestInstall = {
+    id: 'sep-grids:B_native_to_lat.grb2',
+    catalogSourceId: 'sep-grids',
+    type: 'grib2-datum-separation',
+    files: ['waterlevel/datum/B_native_to_lat.grb2'],
+    sha256: 'f'.repeat(64), // differs from the catalog: update available
+    size_bytes: 1,
+    downloaded_at: FRESH(),
+    filename: 'B_native_to_lat.grb2',
+    origin: 'dependency',
+  };
+  const s = setup([wlB(), grid], doc);
+  const fitsAsked: number[] = [];
+  const held: number[] = [];
+  const diskBudget = {
+    open: async () => ({ fits: (b: number) => (fitsAsked.push(b), true), hold: (_id: string, b: number) => void held.push(b) }),
+  };
+  const r = await runAutoUpdateSweep({ ...s.deps(ON), diskBudget });
+  assert.deepEqual(r.started, [grid.id]);
+  assert.deepEqual(fitsAsked, [2048]);
+  assert.deepEqual(held, [2048]);
+});
+
+test('a companion declined (or installed) after the plan was made is not started', async () => {
+  const declinedLater = setup([cur('A')]);
+  let reads = 0;
+  const r1 = await runAutoUpdateSweep({
+    ...declinedLater.deps(ON),
+    waterLevel: () => ({ includeWaterLevel: true, declined: reads++ === 0 ? [] : ['cur-wl:A:forecast'] }),
+  });
+  assert.deepEqual(r1.started, []);
+  assert.deepEqual(declinedLater.started, []);
+
+  const installedLater = setup([cur('A')]);
+  reads = 0;
+  const r2 = await runAutoUpdateSweep({
+    ...installedLater.deps(ON),
+    waterLevel: () => {
+      if (reads++ === 1) {
+        writeManifestAtomic(installedLater.manifestPath, {
+          manifest_version: 1,
+          installs: [cur('A'), { ...wlB(), id: 'cur-wl:A:forecast', regionId: 'A', files: ['waterlevel/A/f.grb2'] }],
+        });
+      }
+      return { includeWaterLevel: true, declined: [] };
+    },
+  });
+  assert.deepEqual(r2.started, []);
+  assert.deepEqual(installedLater.started, []);
+});

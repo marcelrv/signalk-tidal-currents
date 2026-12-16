@@ -21,11 +21,12 @@ import * as fs from 'fs';
 import * as path from 'path';
 
 import { CatalogClient } from './catalog.js';
+import { CatalogDocument, StaticCatalogFile, isTemplateFile } from './catalogTypes.js';
 import { computeInstallStatus } from './datasetStatus.js';
 import { DownloadEngine, FileSelector } from './downloads.js';
 import { ManifestInstall, readManifest } from './manifest.js';
 import { DiskBudget, createDiskBudget } from './storage.js';
-import { CompanionItem, companionSizeEstimate, plannedInstallId, planCompanions } from './waterLevelCompanions.js';
+import { CompanionItem, companionSizeEstimate, plannedInstallId, planCompanions, planMissingGrids } from './waterLevelCompanions.js';
 
 export interface AutoUpdateDeps {
   catalog: CatalogClient;
@@ -50,6 +51,15 @@ export interface AutoUpdateResult {
 /** The selector that re-selects the catalog file an install was made from (`filename` only for per-file static installs). */
 function selectorOf(install: ManifestInstall): FileSelector {
   return { region_id: install.regionId, type: install.fileType, variant: install.variant, filename: install.filename };
+}
+
+/** A grid is refreshed to the file the catalog lists now (its size may differ from the installed copy); anything else keeps the install's size. */
+function refreshSize(install: ManifestInstall, doc: CatalogDocument | null): number {
+  if (install.type !== 'grib2-datum-separation' || install.filename === undefined) return install.size_bytes;
+  const file = doc?.sources
+    .find((s) => s.id === install.catalogSourceId)
+    ?.files.find((f): f is StaticCatalogFile => !isTemplateFile(f) && f.filename === install.filename);
+  return file && Number.isFinite(file.size_bytes) ? file.size_bytes : install.size_bytes;
 }
 
 function filesExist(install: ManifestInstall, dataDir: string): boolean {
@@ -77,8 +87,12 @@ export async function runAutoUpdateSweep(deps: AutoUpdateDeps, isCancelled: () =
   // boolean read, no extra work otherwise. They go through the same disk and
   // in-flight checks as a refresh.
   const wlSettings = deps.waterLevel?.();
-  const companions: CompanionItem[] =
-    wlSettings?.includeWaterLevel && catalogDoc ? planCompanions(manifest, catalogDoc, wlSettings.declined) : [];
+  // Missing grids of water-level files that already exist are repaired either way (nothing to plan without any).
+  const companions: CompanionItem[] = !catalogDoc
+    ? []
+    : wlSettings?.includeWaterLevel
+      ? planCompanions(manifest, catalogDoc, wlSettings.declined)
+      : planMissingGrids(manifest, catalogDoc);
   if (candidates.length === 0 && companions.length === 0) return result;
 
   const gate = await (deps.diskBudget ?? createDiskBudget(deps.dataDir)).open();
@@ -93,13 +107,14 @@ export async function runAutoUpdateSweep(deps: AutoUpdateDeps, isCancelled: () =
       result.skippedInFlight.push(install.id);
       continue;
     }
-    if (!fits(install.size_bytes)) {
+    const need = refreshSize(install, catalogDoc);
+    if (!fits(need)) {
       result.skippedDiskFull.push(install.id);
       continue;
     }
     try {
       const job = deps.downloads.start(install.catalogSourceId, selectorOf(install), { refresh: true });
-      gate.hold(job.id, install.size_bytes);
+      gate.hold(job.id, need);
       result.started.push(install.id);
     } catch {
       // Source removed from the catalog since install, or some other
@@ -113,8 +128,13 @@ export async function runAutoUpdateSweep(deps: AutoUpdateDeps, isCancelled: () =
   for (const item of companions) {
     if (isCancelled()) break;
     // The switch may have gone off while the disk was scanned or earlier starts ran.
-    if (!deps.waterLevel?.().includeWaterLevel) break;
+    // Grid repairs for water levels that exist do not depend on it.
+    const live = deps.waterLevel?.();
+    if (wlSettings?.includeWaterLevel && !live?.includeWaterLevel) break;
     const id = plannedInstallId(item, catalogDoc!);
+    // Installed and declined state, live: the plan predates the disk scan and earlier starts.
+    if (readManifest(deps.manifestPath).installs.some((i) => i.id === id)) continue;
+    if (item.origin === 'companion' && live?.declined.includes(id)) continue;
     // A grid is only useful next to its water-level file: skip it when that
     // file was skipped or failed to start in this pass (it is planned again
     // with the file). A file already in flight starts its own grid when done.

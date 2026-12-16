@@ -266,6 +266,10 @@ function validateWaterLevelFile(raw: any, source: any, sourceId: string, warning
     warnings.push(`${where}: url_template ends in "${actual}", expected "${expected}" — dropped`);
     return null;
   }
+  if (!Array.isArray(raw.forecast_hours) || raw.forecast_hours.length === 0) {
+    warnings.push(`${where}: empty forecast_hours — dropped`);
+    return null;
+  }
   const conversions = validateDatumConversions(raw.datum_conversions, where, warnings);
   const file: TemplateCatalogFile = { ...raw, vertical_datum: datum, datum_method: method };
   if (conversions) file.datum_conversions = conversions;

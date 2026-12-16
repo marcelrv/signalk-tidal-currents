@@ -189,8 +189,8 @@ export interface AutoDownloadController {
   update(change: { intervalHours?: AutoDownloadInterval; includeWaterLevel?: boolean }): AutoDownloadStatus;
   /** The current water-level settings, for the sweep and the download hooks (no I/O). */
   waterLevel(): { includeWaterLevel: boolean; declined: string[] };
-  /** Adds `id` to `declined` (a companion the user removed by hand). Best effort: a failed save is logged. */
-  decline(id: string): void;
+  /** Adds `id` to `declined` (a companion the user removed by hand). Returns false (and changes nothing) when it could not be saved. */
+  decline(id: string): boolean;
   /** Removes `id` from `declined` (the user installed it again, or its currents region came back). No-op when absent. */
   undecline(id: string): void;
   /** Runs a sweep if one is due. Resolves when it is done (or immediately when not due / already running). */
@@ -332,9 +332,17 @@ export function createAutoDownloadScheduler(deps: AutoUpdateDeps, opts: AutoDown
     update,
     waterLevel: () => ({ includeWaterLevel: settings.includeWaterLevel, declined: [...settings.declined] }),
     decline(id) {
-      if (settings.declined.includes(id)) return;
+      if (settings.declined.includes(id)) return true;
+      const before = settings;
       settings = { ...settings, declined: [...settings.declined, id] };
-      persist();
+      try {
+        saveAutoDownloadSettingsAtomic(deps.dataDir, settings);
+        return true;
+      } catch (e) {
+        log(`could not save ${AUTO_DOWNLOAD_FILE}: ${e}`);
+        settings = before;
+        return false;
+      }
     },
     undecline(id) {
       if (!settings.declined.includes(id)) return;

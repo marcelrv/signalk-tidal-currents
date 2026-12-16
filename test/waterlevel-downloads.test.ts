@@ -91,7 +91,7 @@ test('a datum-separation grid installs per file as <sourceId>:<filename> under w
     assert.equal(install.id, 'sep-grids:B_native_to_lat.grb2');
     assert.equal(install.filename, 'B_native_to_lat.grb2');
     assert.equal(install.origin, 'dependency');
-    assert.deepEqual(install.files, ['waterlevel/datum/B_native_to_lat.grb2']);
+    assert.deepEqual(install.files, ['waterlevel/datum/sep-grids/B_native_to_lat.grb2']);
     assert.equal(install.sha256, (sep.files[0] as any).sha256);
     assert.ok(fs.existsSync(path.join(root, install.files[0])));
     assert.equal(done.resultInstallId, install.id);
@@ -403,5 +403,115 @@ test('a job records its source type when queued', async () => {
   await withServer(async (baseUrl) => {
     const { engine } = setup(baseUrl);
     assert.equal(engine.start('sep-grids', { filename: 'B_native_to_lat.grb2' }, { refresh: true }).sourceType, 'grib2-datum-separation');
+  });
+});
+
+test('grids of two separation sources with the same filename do not share a file', async () => {
+  await withServer(async (baseUrl) => {
+    const { root, manifestPath, doc, engine } = setup(baseUrl);
+    unhash(doc);
+    const other = JSON.parse(JSON.stringify(doc.sources.find((x) => x.id === 'sep-grids')!));
+    other.id = 'sep-other';
+    delete other.files[0].sha256;
+    doc.sources.push(other);
+    for (const id of ['sep-grids', 'sep-other']) {
+      const job = engine.start(id, { filename: 'B_native_to_lat.grb2' }, { origin: 'user' });
+      assert.equal((await finish(engine, job.id)).state, 'done');
+    }
+    const files = readManifest(manifestPath)
+      .installs.filter((i) => i.type === 'grib2-datum-separation')
+      .flatMap((i) => i.files)
+      .sort();
+    assert.deepEqual(files, ['waterlevel/datum/sep-grids/B_native_to_lat.grb2', 'waterlevel/datum/sep-other/B_native_to_lat.grb2']);
+    for (const f of files) assert.ok(fs.existsSync(path.join(root, f)));
+  });
+});
+
+test('a refresh of a grid recorded under the old flat layout moves it to the per-source folder and removes the old copy', async () => {
+  await withServer(async (baseUrl) => {
+    const s = setup(baseUrl);
+    unhash(s.doc);
+    const old = 'waterlevel/datum/B_native_to_lat.grb2';
+    fs.mkdirSync(path.dirname(path.join(s.root, old)), { recursive: true });
+    fs.writeFileSync(path.join(s.root, old), 'old');
+    writeManifestAtomic(s.manifestPath, {
+      manifest_version: 1,
+      installs: [
+        {
+          id: 'sep-grids:B_native_to_lat.grb2',
+          catalogSourceId: 'sep-grids',
+          type: 'grib2-datum-separation',
+          files: [old],
+          size_bytes: 3,
+          downloaded_at: '2026-01-01T00:00:00Z',
+          filename: 'B_native_to_lat.grb2',
+          origin: 'dependency',
+        },
+      ],
+    });
+    const j = s.engine.start('sep-grids', { filename: 'B_native_to_lat.grb2' }, { refresh: true });
+    assert.equal((await finish(s.engine, j.id)).state, 'done');
+    const [i] = readManifest(s.manifestPath).installs;
+    assert.deepEqual(i.files, ['waterlevel/datum/sep-grids/B_native_to_lat.grb2']);
+    assert.ok(!fs.existsSync(path.join(s.root, old)));
+  });
+});
+
+test('a refresh whose download fails its hash leaves the last good copy and the manifest untouched', async () => {
+  await withServer(async (baseUrl) => {
+    const s = setup(baseUrl); // fixture hash is a placeholder: the served bytes never match it
+    const good = 'waterlevel/datum/sep-grids/B_native_to_lat.grb2';
+    fs.mkdirSync(path.dirname(path.join(s.root, good)), { recursive: true });
+    fs.writeFileSync(path.join(s.root, good), 'GOOD');
+    const install: ManifestInstall = {
+      id: 'sep-grids:B_native_to_lat.grb2',
+      catalogSourceId: 'sep-grids',
+      type: 'grib2-datum-separation',
+      files: [good],
+      size_bytes: 4,
+      downloaded_at: '2026-01-01T00:00:00Z',
+      filename: 'B_native_to_lat.grb2',
+      origin: 'dependency',
+    };
+    writeManifestAtomic(s.manifestPath, { manifest_version: 1, installs: [install] });
+    const j = s.engine.start('sep-grids', { filename: 'B_native_to_lat.grb2' }, { refresh: true });
+    const done = await finish(s.engine, j.id);
+    assert.equal(done.state, 'error');
+    assert.match(done.error ?? '', /sha256 mismatch/);
+    assert.equal(fs.readFileSync(path.join(s.root, good), 'utf8'), 'GOOD');
+    assert.ok(!fs.existsSync(`${path.join(s.root, good)}.part`));
+    assert.deepEqual(readManifest(s.manifestPath).installs, [install]);
+  });
+});
+
+test('a catalog id that would steer the write outside its folder is refused before any file is written', async () => {
+  await withServer(async (baseUrl) => {
+    const s = setup(baseUrl);
+    const src = s.doc.sources.find((x) => x.id === 'cur-wl')!;
+    src.id = 'x/../../../../evil';
+    const j = s.engine.start(src.id, { region_id: 'A' });
+    const done = await finish(s.engine, j.id);
+    assert.equal(done.state, 'error');
+    assert.match(done.error ?? '', /outside waterlevel\//);
+    assert.ok(!fs.existsSync(path.join(s.root, '..', 'evil')));
+  });
+});
+
+test('a template whose hours expand to one URL downloads it once; different URLs stay separate', async () => {
+  await withServer(async (baseUrl, hits) => {
+    const s = setup(baseUrl);
+    const j = s.engine.start('cur-wl', { region_id: 'A' });
+    assert.equal((await finish(s.engine, j.id)).state, 'done');
+    assert.equal(hits.length, 1, hits.join());
+    assert.equal(readManifest(s.manifestPath).installs[0].files.length, 1);
+  });
+  await withServer(async (baseUrl, hits) => {
+    const s = setup(baseUrl);
+    const file = s.doc.sources.find((x) => x.id === 'cur-wl')!.files.find((f: any) => f.region_id === 'A') as any;
+    file.url_template = file.url_template.replace('{HH}/', '{HH}/f{hour:03d}/');
+    const j = s.engine.start('cur-wl', { region_id: 'A' });
+    assert.equal((await finish(s.engine, j.id)).state, 'done');
+    assert.equal(hits.length, file.forecast_hours.length);
+    assert.equal(readManifest(s.manifestPath).installs[0].files.length, file.forecast_hours.length);
   });
 });

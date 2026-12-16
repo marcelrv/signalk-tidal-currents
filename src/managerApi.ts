@@ -353,7 +353,7 @@ function orphanDatasets(mgr: ManagerState): DatasetEntry[] {
       results.push({
         id: `orphan:waterlevel:${f}`,
         catalogSourceId: null,
-        type: /^datum\/[^/]+$/.test(rel) ? 'grib2-datum-separation' : 'grib2-waterlevel',
+        type: rel.startsWith('datum/') ? 'grib2-datum-separation' : 'grib2-waterlevel',
         name: f,
         files: [f],
         sizeBytes,
@@ -550,6 +550,28 @@ export function registerManagerRoutes(
         res.status(400).json({ error: 'refused: install references a path outside the managed directory' });
         return;
       }
+      // A grid a remaining water-level install still needs is not deleted on its own (delete that water level first).
+      if (install.type === 'grib2-datum-separation') {
+        const doc0 = mgr.catalog.get().document;
+        const user = manifest.installs.find((u) => u.type === 'grib2-waterlevel' && waterLevelUsesGrid(u, install.id, doc0));
+        if (user) {
+          res.status(409).json({ error: `refused: ${user.id} still needs this datum grid, remove that water level first` });
+          return;
+        }
+      }
+      // The decline is saved BEFORE anything is removed: a failed save must not leave a deleted
+      // companion that the next sweep quietly reinstalls.
+      const cascade = planCascade(manifest, id, mgr.catalog.get().document);
+      const alreadyDeclined = new Set(mgr.autoDownload.waterLevel().declined);
+      const newlyDeclined: string[] = [];
+      for (const declinedId of cascade.decline) {
+        if (!mgr.autoDownload.decline(declinedId)) {
+          for (const d of newlyDeclined) mgr.autoDownload.undecline(d);
+          res.status(503).json({ error: 'could not save the removal choice, nothing was deleted; try again' });
+          return;
+        }
+        if (!alreadyDeclined.has(declinedId)) newlyDeclined.push(declinedId);
+      }
       const unlinkAll = (files: string[]): string | null => {
         // ENOENT = already gone = deleted. Anything else leaves a file behind.
         for (const t of files) {
@@ -564,6 +586,7 @@ export function registerManagerRoutes(
       const mainFailure = unlinkAll(targets);
       if (mainFailure) {
         // Keep the install tracked: untracking it would hide the files that are still there.
+        for (const d of newlyDeclined) mgr.autoDownload.undecline(d);
         mgr.onDataChanged?.();
         invalidatePublic();
         res.status(500).json({ error: `could not delete ${install.id}: ${mainFailure}` });
@@ -571,7 +594,6 @@ export function registerManagerRoutes(
       }
       // What else goes with it (a region's companion water level, grids nobody
       // uses any more) is decided on the manifest as it was, before the removal.
-      const cascade = planCascade(manifest, id, mgr.catalog.get().document);
       let next = removeInstall(manifest, id);
       const removed: string[] = [];
       const failed: string[] = [];
@@ -598,7 +620,6 @@ export function registerManagerRoutes(
         removed.push(extra.id);
       }
       writeManifestAtomic(mgr.manifestPath, next);
-      for (const declinedId of cascade.decline) mgr.autoDownload.decline(declinedId);
       mgr.onDataChanged?.();
       invalidatePublic();
       res.json({ ok: true, ...(removed.length > 0 ? { removed } : {}), ...(failed.length > 0 ? { failed } : {}) });
@@ -617,17 +638,28 @@ export function registerManagerRoutes(
         res.status(400).json({ error: 'refused: invalid filename' });
         return;
       }
+      // Only the canonical spelling is accepted: `waterlevel/./datum/g.grb2` or `a//b` must not slip past the checks below.
+      if (path.posix.normalize(filename) !== filename) {
+        res.status(400).json({ error: 'refused: non-canonical filename' });
+        return;
+      }
       const target = path.join(mgr.dataDir, filename);
-      // A water-level orphan may only ever be a file under waterlevel/: this tag must not reach the currents data.
-      if (tag === 'waterlevel' && !isWithinManagedDir(target, path.join(mgr.dataDir, WATERLEVEL_DIR))) {
-        res.status(400).json({ error: 'refused: path outside the water-level directory' });
+      // What a path is decides the rules, not the tag: anything under waterlevel/ is water-level data
+      // (the in-flight, installed and symlink safeguards apply), and a water-level tag never reaches other data.
+      const underWaterLevel = filename.startsWith(`${WATERLEVEL_DIR}/`);
+      if (underWaterLevel !== (tag === 'waterlevel')) {
+        res
+          .status(400)
+          .json({
+            error: underWaterLevel ? 'refused: tag does not match a water-level path' : 'refused: path outside the water-level directory',
+          });
         return;
       }
       if (!isWithinManagedDir(target, mgr.dataDir)) {
         res.status(400).json({ error: 'refused: path outside the managed directory' });
         return;
       }
-      if (tag === 'waterlevel') {
+      if (underWaterLevel) {
         const refused = waterLevelOrphanRefusal(mgr, filename, target);
         if (refused) {
           res.status(refused.status).json({ error: refused.error });
@@ -727,7 +759,14 @@ export function registerManagerRoutes(
     const parsed = parseFloat(String(req.query.maxDistanceNm));
     const maxDistanceNm = Number.isFinite(parsed) && parsed >= 0 ? parsed : 50; // plausible day-sail/cruising default, tunable via the query param
     const vesselPosition = mgr.getVesselPosition();
-    const candidates = cleanupCandidates(readManifest(mgr.manifestPath), mgr.catalog.get().document, vesselPosition, maxDistanceNm);
+    const manifest = readManifest(mgr.manifestPath);
+    const doc = mgr.catalog.get().document;
+    // A grid a water-level install still needs is never offered (deleting it would break that water level).
+    const candidates = cleanupCandidates(manifest, doc, vesselPosition, maxDistanceNm).filter(
+      (c) =>
+        c.type !== 'grib2-datum-separation' ||
+        !manifest.installs.some((u) => u.type === 'grib2-waterlevel' && waterLevelUsesGrid(u, c.id, doc)),
+    );
     res.json({ vesselPosition, maxDistanceNm, candidates });
   });
 

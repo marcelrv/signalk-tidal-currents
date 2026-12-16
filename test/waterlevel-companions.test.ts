@@ -16,6 +16,7 @@ import {
   onDownloadDone,
   planCascade,
   planCompanions,
+  planMissingGrids,
   startPlannedCompanions,
 } from '../dist/waterLevelCompanions.js';
 import { fakeCatalog, rawCatalogFixture, waterLevelCatalog } from './waterlevel-fixture.js';
@@ -487,4 +488,39 @@ test("planCascade: a grid that another water level resolves to through TODAY's c
   assert.deepEqual(planCascade(m, 'cur-wl:A:forecast', doc), { remove: [], decline: [] });
   // Without the catalog (no resolution possible) only the recorded list counts.
   assert.deepEqual(planCascade(m, 'cur-wl:A:forecast', null), { remove: [GRID_B], decline: [] });
+});
+
+test('planMissingGrids plans only the grids of existing water-level installs, whatever their origin', () => {
+  const doc = waterLevelCatalog();
+  assert.deepEqual(planMissingGrids(manifestOf(cur('B')), doc), [], 'a currents install alone plans nothing');
+  assert.deepEqual(planMissingGrids(manifestOf(wl('B'), grid()), doc), []);
+  assert.deepEqual(planMissingGrids(manifestOf(wl('B')), doc), [
+    { sourceId: 'sep-grids', selector: { filename: 'B_native_to_lat.grb2' }, origin: 'dependency', forInstallIds: ['cur-wl:B:forecast'] },
+  ]);
+});
+
+test('a plan that went stale while the disk was scanned does not restart a companion that was deleted/declined or is installed now', async () => {
+  const racing = (mutate: (manifestPath: string) => void, declined: () => string[] = () => []) => {
+    const h = harness(cur('A'));
+    const diskBudget = {
+      open: async () => {
+        mutate(h.manifestPath);
+        return { fits: () => true, hold: () => {} };
+      },
+    };
+    return { h, deps: { ...h.deps, diskBudget, autoDownload: { waterLevel: () => ({ declined: declined() }) } } };
+  };
+  const declinedNow = racing(
+    () => {},
+    () => ['cur-wl:A:forecast'],
+  );
+  assert.deepEqual(await startPlannedCompanions(declinedNow.deps, []), []);
+  assert.deepEqual(declinedNow.h.started, []);
+
+  const installedNow = racing((manifestPath) => writeManifestAtomic(manifestPath, manifestOf(cur('A'), wl('A', { origin: 'companion' }))));
+  assert.deepEqual(await startPlannedCompanions(installedNow.deps, []), []);
+  assert.deepEqual(installedNow.h.started, []);
+
+  const untouched = racing(() => {});
+  assert.deepEqual(await startPlannedCompanions(untouched.deps, []), ['cur-wl:A:forecast']);
 });

@@ -161,7 +161,7 @@ function baseMgr(overrides: Partial<ManagerState>): ManagerState {
         throw new Error('not used');
       },
       waterLevel: () => ({ includeWaterLevel: false, declined: [] }),
-      decline: () => {},
+      decline: () => true,
       undecline: () => {},
       tick: async () => {},
       stop: () => {},

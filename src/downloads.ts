@@ -272,6 +272,10 @@ function fillTemplate(template: string, ymd: string, hh: string, forecastHour: n
 }
 
 /** A separation grid's `filename` becomes a path under waterlevel/datum/: no traversal, no absolute or backslash path. */
+function safeSegment(name: string): string {
+  return name.replace(/[^A-Za-z0-9._-]+/g, '-').replace(/^\.+$/, '_');
+}
+
 function assertSafeFilename(name: string | undefined): void {
   if (!name || name.includes('\\') || name.startsWith('/') || name.split('/').includes('..')) throw new Error(`invalid filename "${name}"`);
 }
@@ -349,12 +353,37 @@ async function writeChunk(stream: fs.WriteStream, chunk: Uint8Array): Promise<vo
   await new Promise<void>((resolve) => stream.once('drain', () => resolve()));
 }
 
+/** A staged `.part` that fails its catalog hash is removed BEFORE it can replace an existing good file. */
+function rejectHashMismatch(partPath: string, url: string, expected: string | undefined, actual: string): void {
+  if (!expected || expected === actual) return;
+  try {
+    fs.unlinkSync(partPath);
+  } catch {
+    /* best effort */
+  }
+  throw new Error(`sha256 mismatch for ${url}: expected ${expected}, got ${actual}`);
+}
+
+/**
+ * Resolves `relName` under the data dir and refuses unless it stays inside
+ * `subdir` (catalog-supplied ids and filenames must not steer a write elsewhere).
+ */
+function containedTarget(dataDir: string, subdir: string, relName: string): string {
+  const root = path.resolve(dataDir, subdir);
+  const target = path.resolve(dataDir, relName);
+  if (target === root || !target.startsWith(root + path.sep)) {
+    throw new Error(`refusing to write "${relName}": outside ${subdir}/`);
+  }
+  return target;
+}
+
 /** Streams one FTP URL into `<target>.part`, then hashes and renames it into place on success. */
 async function downloadOneFtp(
   url: string,
   target: string,
   onProgress: (deltaBytes: number, totalBytes: number | null) => void,
   signal: AbortSignal,
+  expectedSha256?: string,
 ): Promise<{ sha256: string; size: number }> {
   const parsed = new URL(url);
   const client = new FtpClient();
@@ -410,12 +439,15 @@ async function downloadOneFtp(
     cleanup();
   }
 
-  fs.renameSync(partPath, target);
   const hash = crypto.createHash('sha256');
-  for await (const chunk of fs.createReadStream(target)) {
+  for await (const chunk of fs.createReadStream(partPath)) {
     hash.update(chunk);
   }
-  return { sha256: hash.digest('hex'), size: fs.statSync(target).size };
+  const sha256 = hash.digest('hex');
+  const size = fs.statSync(partPath).size;
+  rejectHashMismatch(partPath, url, expectedSha256, sha256);
+  fs.renameSync(partPath, target);
+  return { sha256, size };
 }
 
 /** Streams one URL into `<target>.part`, hashing incrementally; renames into place on success. */
@@ -424,9 +456,10 @@ async function downloadOne(
   target: string,
   onProgress: (deltaBytes: number, totalBytes: number | null) => void,
   signal: AbortSignal,
+  expectedSha256?: string,
 ): Promise<{ sha256: string; size: number }> {
   if (url.startsWith('ftp://')) {
-    return downloadOneFtp(url, target, onProgress, signal);
+    return downloadOneFtp(url, target, onProgress, signal, expectedSha256);
   }
   const resp = await fetch(url, { signal });
   if (!resp.ok || !resp.body) throw new Error(`HTTP ${resp.status} fetching ${url}`);
@@ -465,8 +498,10 @@ async function downloadOne(
     throw e;
   }
 
+  const sha256 = hash.digest('hex');
+  rejectHashMismatch(partPath, url, expectedSha256, sha256);
   fs.renameSync(partPath, target);
-  return { sha256: hash.digest('hex'), size };
+  return { sha256, size };
 }
 
 export function createDownloadEngine(opts: DownloadEngineOptions): DownloadEngine {
@@ -561,8 +596,9 @@ export function createDownloadEngine(opts: DownloadEngineOptions): DownloadEngin
         // (e.g. "regions/europe/netherlands.utcef") — always forward-slash
         // joined here regardless of platform, same reasoning as regionDir
         // below.
-        const relName = `${subdir}/${file.filename}`;
-        const target = path.join(opts.dataDir, relName);
+        // Separation grids get a per-source folder: two sources may ship the same filename.
+        const relName = perFile ? `${subdir}/${safeSegment(source.id)}/${file.filename}` : `${subdir}/${file.filename}`;
+        const target = containedTarget(opts.dataDir, subdir, relName);
         // `total` is the SAME constant Content-Length on every chunk callback
         // (see downloadOne) — only fold it into job.totalBytes once per file,
         // or it inflates by (chunk count × file size) and the progress
@@ -580,15 +616,8 @@ export function createDownloadEngine(opts: DownloadEngineOptions): DownloadEngin
             notify(job, true);
           },
           controller.signal,
+          file.sha256,
         );
-        if (file.sha256 && file.sha256 !== result.sha256) {
-          try {
-            fs.unlinkSync(target);
-          } catch {
-            /* best effort */
-          }
-          throw new Error(`sha256 mismatch for ${file.filename}: expected ${file.sha256}, got ${result.sha256}`);
-        }
         // No integrity hash provided by the catalog for this file — skip
         // verification rather than failing (covers the observed real-world
         // catalog gap where some static utcef entries omit both url/sha256).
@@ -611,12 +640,18 @@ export function createDownloadEngine(opts: DownloadEngineOptions): DownloadEngin
       // The file name is what the sha256 status compares against (a source holds one hash per file).
       if (wanted) install.filename = wanted.filename;
       const manifest = readManifest(opts.manifestPath);
-      commitInstall(
-        job,
-        install,
-        manifest,
-        manifest.installs.find((i) => i.id === install.id),
-      );
+      const previousStatic = manifest.installs.find((i) => i.id === install.id);
+      if (commitInstall(job, install, manifest, previousStatic) && perFile && previousStatic) {
+        // A grid installed under an older layout: drop the superseded copy once the new one is in place.
+        for (const relName of previousStatic.files) {
+          if (names.includes(relName)) continue;
+          try {
+            fs.unlinkSync(path.join(opts.dataDir, relName));
+          } catch {
+            /* best effort */
+          }
+        }
+      }
       return;
     }
 
@@ -695,11 +730,15 @@ export function createDownloadEngine(opts: DownloadEngineOptions): DownloadEngin
       job.bytes = 0;
       job.totalBytes = null;
       try {
+        const seenUrls = new Set<string>();
         for (const hour of templateFile.forecast_hours) {
           const url = fillTemplate(templateFile.url_template, candidate.ymd, candidate.hh, hour);
+          // A template without an hour placeholder expands to one URL: fetch it once.
+          if (seenUrls.has(url)) continue;
+          seenUrls.add(url);
           const filename = `${source.id}_${regionTag}_${candidate.ymd}${candidate.hh}_f${pad3(hour)}${path.extname(new URL(url).pathname) || '.grb2'}`;
           const relName = `${subdir}/${regionDir}/${filename}`;
-          const target = path.join(opts.dataDir, relName);
+          const target = containedTarget(opts.dataDir, subdir, relName);
           // Same fix as the static-file branch above: `total` repeats on every
           // chunk, only count it once per forecast-hour file.
           let totalCounted = false;
