@@ -58,7 +58,8 @@ export function DownloadButton({
   const begin = async () => {
     setError(null);
     try {
-      await startDownload(source.id, selector);
+      // An Update of an installed dataset is a refresh: it must not turn a companion into the user's own install.
+      await startDownload(source.id, selector, status === 'update-available' ? { refresh: true } : undefined);
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     }

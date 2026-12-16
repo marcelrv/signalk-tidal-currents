@@ -81,7 +81,13 @@ export const api = {
   startDownload: (
     sourceId: string,
     selector?: { region_id?: string; type?: 'forecast' | 'nowcast'; variant?: string; filename?: string },
-  ) => request<DownloadJob>('/downloads', { method: 'POST', body: JSON.stringify({ sourceId, ...selector }) }),
+    /** `refresh: true` = an Update of something already installed: the server keeps its ownership (a companion stays a companion) instead of making it the user's own. */
+    options?: { refresh?: boolean },
+  ) =>
+    request<DownloadJob>('/downloads', {
+      method: 'POST',
+      body: JSON.stringify({ sourceId, ...selector, ...(options?.refresh ? { refresh: true } : {}) }),
+    }),
   getDownload: (id: string) => request<DownloadJob>(`/downloads/${encodeURIComponent(id)}`),
   listDownloads: () => request<DownloadJob[]>('/downloads'),
 

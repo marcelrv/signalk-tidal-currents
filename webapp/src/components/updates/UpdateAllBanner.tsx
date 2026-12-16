@@ -61,7 +61,9 @@ export function UpdateAllBanner() {
       // silently vanish the way a bare try/finally with no catch would.
       const results = await Promise.allSettled(
         updatable.map(({ dataset, source }) =>
-          startDownload(dataset.catalogSourceId!, downloadSelector(source!, dataset.regionId, dataset.fileType, dataset.variant)),
+          startDownload(dataset.catalogSourceId!, downloadSelector(source!, dataset.regionId, dataset.fileType, dataset.variant), {
+            refresh: true,
+          }),
         ),
       );
       const failures = results.filter((r): r is PromiseRejectedResult => r.status === 'rejected');

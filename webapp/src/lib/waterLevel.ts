@@ -45,7 +45,11 @@ export interface DatumBadge {
 /** The per-file datum badge (design "Webapp" paragraph of 8d). Null when the backend sent no `s104` verdict. */
 export function datumBadge(s104: S104Eligibility | undefined): DatumBadge | null {
   if (!s104) return null;
-  if (!s104.eligible) return { text: 'Model level, not chart datum', tone: 'caution', title: s104.reason };
+  if (!s104.eligible) {
+    // Only the model's own level is "not chart datum"; a chart datum that has no S-100 code yet is a different story.
+    if (s104.datum === 'model_native') return { text: 'Model level, not chart datum', tone: 'caution', title: s104.reason };
+    return { text: 'Chart datum, not yet S-104 (no S-100 code)', tone: 'caution', title: s104.reason };
+  }
   if (s104.via) return { text: `S-104 ready via conversion → ${datumLabel(s104.via.toDatum)}`, tone: 'ok' };
   if (s104.datum === 'msl') return { text: 'S-104 (MSL, not chart datum)', tone: 'caution' };
   return { text: `S-104 ready · ${datumLabel(s104.datum)}`, tone: 'ok' };

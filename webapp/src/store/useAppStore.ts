@@ -100,6 +100,7 @@ export interface AppState {
   startDownload: (
     sourceId: string,
     selector?: { region_id?: string; type?: 'forecast' | 'nowcast'; variant?: string; filename?: string },
+    options?: { refresh?: boolean },
   ) => Promise<string>;
   pollDownload: (id: string) => Promise<void>;
   /** Pure setter shared by the SSE hook and the polling fallback — one place that writes job state into the store. */
@@ -341,8 +342,8 @@ export const useAppStore = create<AppState>((set, get) => {
 
     downloads: {},
     jobIdBySource: {},
-    startDownload: async (sourceId, selector) => {
-      const job = await write(() => api.startDownload(sourceId, selector));
+    startDownload: async (sourceId, selector, options) => {
+      const job = await write(() => api.startDownload(sourceId, selector, options));
       const key = downloadKeyFor(sourceId, selector?.region_id, selector?.type, selector?.variant);
       set((s) => ({
         downloads: { ...s.downloads, [job.id]: job },
