@@ -19,6 +19,7 @@ import { CatalogClient } from './catalog.js';
 import { CatalogDocument, CatalogSource, DatumConversion, StaticCatalogFile, TemplateCatalogFile, isTemplateFile } from './catalogTypes.js';
 import { DownloadEngine, DownloadJob, FileSelector } from './downloads.js';
 import { InstallManifest, InstallOrigin, ManifestInstall, readManifest, writeManifestAtomic } from './manifest.js';
+import { createDiskGate } from './storage.js';
 import { waterLevelEligibility } from './waterLevelDatum.js';
 
 export interface CompanionEligibility {
@@ -244,13 +245,58 @@ export interface CompanionDeps {
   catalog: CatalogClient;
   downloads: DownloadEngine;
   manifestPath: string;
+  /** For the shared 90% disk check. */
+  dataDir: string;
 }
 
-/** Starts the planned jobs that are not already queued or running; returns the ids of the installs they will make. A job the catalog no longer allows is skipped. */
-export function startCompanionItems(deps: Pick<CompanionDeps, 'downloads'>, items: CompanionItem[], doc: CatalogDocument): string[] {
+/**
+ * Is a NEW companion/dependency install still wanted? The download engine asks
+ * just before recording one (`keepInstall`); `manifest` does not hold it yet.
+ * A companion needs a currents install of its region (where the catalog has no
+ * such link it is kept, never guessed); a grid needs a water-level install that
+ * lists it in `datumDeps` or whose catalog conversion resolves to it. This is
+ * what stops a job that was running while its region (or water level) was
+ * deleted from leaving an install behind.
+ */
+export function installStillNeeded(manifest: InstallManifest, doc: CatalogDocument | null, install: ManifestInstall): boolean {
+  if (install.origin === 'companion' && install.type === 'grib2-waterlevel') {
+    const found = doc ? catalogFileOf(doc, install) : null;
+    if (!found) return true;
+    return manifest.installs.some(
+      (i) => i.type === 'grib2' && i.catalogSourceId === found.source.currents_source_id && i.regionId === found.file.currents_region_id,
+    );
+  }
+  if (install.origin === 'dependency' && install.type === 'grib2-datum-separation') {
+    return manifest.installs.some((w) => w.type === 'grib2-waterlevel' && waterLevelUsesGrid(w, install.id, doc));
+  }
+  return true;
+}
+
+/** Does this water-level install list the grid, or resolve to it through the catalog? */
+function waterLevelUsesGrid(w: ManifestInstall, gridId: string, doc: CatalogDocument | null): boolean {
+  if (w.datumDeps?.includes(gridId)) return true;
+  const found = doc ? catalogFileOf(doc, w) : null;
+  const via = found ? companionEligibility(found.source, found.file, doc!).via : undefined;
+  return via !== undefined && separationInstallId(via.gridSourceId, via.gridFilename) === gridId;
+}
+
+/**
+ * Starts the planned jobs that are not already queued or running and fit the
+ * disk threshold (the sweep's own rule); returns the ids of the installs they
+ * will make. A job the catalog no longer allows is skipped. A grid is started
+ * only when its water-level install exists or was started here.
+ */
+export async function startCompanionItems(deps: CompanionDeps, items: CompanionItem[], doc: CatalogDocument): Promise<string[]> {
+  const todo = items.filter((i) => !deps.downloads.hasInFlight(i.sourceId, i.selector));
+  if (todo.length === 0) return [];
+  const gate = await createDiskGate(deps.dataDir);
+  const installs = readManifest(deps.manifestPath).installs;
+  const known = new Set(installs.map((i) => i.id));
   const started: string[] = [];
-  for (const item of items) {
-    if (deps.downloads.hasInFlight(item.sourceId, item.selector)) continue;
+  for (const item of todo) {
+    if (deps.downloads.hasInFlight(item.sourceId, item.selector)) continue; // something else started it while the disk was scanned
+    if (item.origin === 'dependency' && !item.forInstallIds.some((f) => known.has(f) || started.includes(f))) continue;
+    if (!gate.fits(companionSizeEstimate(item, installs, doc))) continue;
     try {
       deps.downloads.start(item.sourceId, item.selector, { origin: item.origin });
       started.push(plannedInstallId(item, doc));
@@ -261,6 +307,21 @@ export function startCompanionItems(deps: Pick<CompanionDeps, 'downloads'>, item
   return started;
 }
 
+/**
+ * Size to reserve for a planned companion: a water-level file has no declared
+ * size, so the currents install it accompanies is the stand-in (the currents
+ * file of the same region is the larger one); a grid carries its catalog size.
+ */
+export function companionSizeEstimate(item: CompanionItem, installs: ManifestInstall[], doc: CatalogDocument): number {
+  if (item.selector.filename !== undefined) {
+    const file = doc.sources
+      .find((s) => s.id === item.sourceId)
+      ?.files.find((f) => !isTemplateFile(f) && f.filename === item.selector.filename);
+    return file && !isTemplateFile(file) ? file.size_bytes : 0;
+  }
+  return Math.max(0, ...item.forInstallIds.map((id) => installs.find((i) => i.id === id)?.size_bytes ?? 0));
+}
+
 /** The install id a planned item will produce. */
 export function plannedInstallId(item: CompanionItem, doc: CatalogDocument): string {
   if (item.selector.filename !== undefined) return separationInstallId(item.sourceId, item.selector.filename);
@@ -269,7 +330,7 @@ export function plannedInstallId(item: CompanionItem, doc: CatalogDocument): str
 }
 
 /** Plans and starts the missing companions (one-off catch-up, and after a currents download). Returns the started install ids. */
-export function startPlannedCompanions(deps: CompanionDeps, declined: readonly string[]): string[] {
+export async function startPlannedCompanions(deps: CompanionDeps, declined: readonly string[]): Promise<string[]> {
   const doc = deps.catalog.get().document;
   if (!doc) return [];
   const manifest = readManifest(deps.manifestPath);
@@ -278,18 +339,21 @@ export function startPlannedCompanions(deps: CompanionDeps, declined: readonly s
 
 /**
  * Reacts to a finished job (`onAnyDone`). Does nothing for a failed job and
- * for jobs of any other type. A currents job with the switch on clears that
- * region's `declined` ids (the region is installed again) and starts the
- * plan; a water-level job records the grid it uses (`datumDeps`, also when the
- * grid is already there) and starts the grid when it is missing, whatever the
- * switch says: a water-level file the user downloaded by hand must be usable.
+ * for jobs of any other type. A currents job with the switch on starts the
+ * plan, and when it was a deliberate install (`origin: 'user'`, never a
+ * refresh) clears that region's `declined` ids first. A water-level job
+ * records the grid it uses (`datumDeps`, also when the grid is already there)
+ * and starts the grid when it is missing, whatever the switch says: a
+ * water-level file the user downloaded by hand must be usable. A finished
+ * grid is added to `datumDeps` of every installed water-level file that
+ * resolves to it.
  */
-export function onDownloadDone(
+export async function onDownloadDone(
   deps: CompanionDeps,
   job: DownloadJob,
   settings: () => { includeWaterLevel: boolean; declined: string[] },
   undecline: (id: string) => void,
-): void {
+): Promise<void> {
   if (job.state !== 'done') return;
   const doc = deps.catalog.get().document;
   const source = doc?.sources.find((s) => s.id === job.catalogSourceId);
@@ -301,7 +365,9 @@ export function onDownloadDone(
     const manifest = readManifest(deps.manifestPath);
     const done = manifest.installs.find((i) => i.id === job.resultInstallId);
     let remaining = declined;
-    if (done?.regionId !== undefined) {
+    // Only a deliberate install brings a declined companion back; the
+    // auto-download refresh of the same region must not.
+    if (job.origin === 'user' && done?.regionId !== undefined) {
       for (const wl of doc.sources) {
         if (wl.type !== 'grib2-waterlevel' || wl.currents_source_id !== done.catalogSourceId) continue;
         for (const file of wl.files.filter(isTemplateFile)) {
@@ -313,7 +379,7 @@ export function onDownloadDone(
         }
       }
     }
-    startCompanionItems(deps, planCompanions(manifest, doc, remaining), doc);
+    await startCompanionItems(deps, planCompanions(manifest, doc, remaining), doc);
     return;
   }
 
@@ -337,7 +403,25 @@ export function onDownloadDone(
         origin: 'dependency',
         forInstallIds: [install.id],
       };
-      startCompanionItems(deps, [item], doc);
+      await startCompanionItems(deps, [item], doc);
     }
+    return;
+  }
+
+  if (source.type === 'grib2-datum-separation' && job.resultInstallId) {
+    // A grid planned for an EXISTING water-level install: nothing lists it yet,
+    // and an unlisted dependency grid is pruned by the next unrelated delete.
+    const gridId = job.resultInstallId;
+    const manifest = readManifest(deps.manifestPath);
+    let changed = false;
+    const installs = manifest.installs.map((w) => {
+      if (w.type !== 'grib2-waterlevel' || w.datumDeps?.includes(gridId)) return w;
+      const link = catalogFileOf(doc, w);
+      const via = link ? companionEligibility(link.source, link.file, doc).via : undefined;
+      if (!via || separationInstallId(via.gridSourceId, via.gridFilename) !== gridId) return w;
+      changed = true;
+      return { ...w, datumDeps: [...(w.datumDeps ?? []), gridId] };
+    });
+    if (changed) writeManifestAtomic(deps.manifestPath, { ...manifest, installs });
   }
 }

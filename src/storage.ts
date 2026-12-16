@@ -75,6 +75,28 @@ export async function statStorage(dataDir: string): Promise<StorageStats> {
   return { path: dataDir, totalBytes, freeBytes, usedByPluginBytes };
 }
 
+/** Never start a download that would push disk usage past this fraction (the webapp's own Update-All banner warns at the same level). */
+export const DISK_FULL_THRESHOLD = 0.9;
+
+export interface DiskGate {
+  /** True (and the projection grows by `bytes`) when `bytes` still fit under the threshold; always true when the disk size is unknown. */
+  fits(bytes: number): boolean;
+}
+
+/** One storage scan, then a running projection of what the downloads started so far will add. Shared by every path that starts downloads on its own (sweep, catch-up, follow-ups). */
+export async function createDiskGate(dataDir: string): Promise<DiskGate> {
+  const storage = await statStorage(dataDir);
+  let projectedUsedBytes = storage.totalBytes !== null && storage.freeBytes !== null ? storage.totalBytes - storage.freeBytes : null;
+  return {
+    fits(bytes) {
+      if (storage.totalBytes === null || projectedUsedBytes === null) return true;
+      if ((projectedUsedBytes + bytes) / storage.totalBytes > DISK_FULL_THRESHOLD) return false;
+      projectedUsedBytes += bytes;
+      return true;
+    },
+  };
+}
+
 export interface CleanupCandidate {
   id: string;
   catalogSourceId: string | null;

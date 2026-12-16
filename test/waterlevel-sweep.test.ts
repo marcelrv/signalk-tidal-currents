@@ -18,10 +18,10 @@ import { fakeCatalog, rawCatalogFixture, waterLevelCatalog } from './waterlevel-
 const FRESH = () => new Date().toISOString();
 
 function engine() {
-  const started: Array<{ sourceId: string; selector?: FileSelector; origin?: string }> = [];
+  const started: Array<{ sourceId: string; selector?: FileSelector; origin?: string; refresh?: boolean }> = [];
   const e: DownloadEngine = {
     start: (sourceId, selector, options) => {
-      started.push({ sourceId, selector, origin: options?.origin });
+      started.push({ sourceId, selector, origin: options?.origin, refresh: options?.refresh });
       return { id: `j${started.length}`, catalogSourceId: sourceId, state: 'queued', bytes: 0, totalBytes: null } as DownloadJob;
     },
     get: () => undefined,
@@ -86,7 +86,12 @@ test('switch off: a stale currents install is refreshed exactly as before, with 
   const r = await runAutoUpdateSweep(s.deps({ includeWaterLevel: false, declined: [] }));
   assert.deepEqual(r.started, ['cur-grib:A:forecast']);
   assert.deepEqual(s.started, [
-    { sourceId: 'cur-grib', selector: { region_id: 'A', type: 'forecast', variant: undefined, filename: undefined }, origin: undefined },
+    {
+      sourceId: 'cur-grib',
+      selector: { region_id: 'A', type: 'forecast', variant: undefined, filename: undefined },
+      origin: undefined,
+      refresh: true,
+    },
   ]);
 });
 
@@ -110,7 +115,7 @@ test('switch on: a second sweep while those jobs are in flight starts nothing an
   await runAutoUpdateSweep(s.deps(ON));
   const again = await runAutoUpdateSweep(s.deps(ON));
   assert.deepEqual(again.started, []);
-  assert.deepEqual(again.skippedInFlight, ['cur-wl:A:forecast', 'cur-wl:B:forecast', 'sep-grids:B_native_to_lat.grb2']);
+  assert.deepEqual(again.skippedInFlight, ['cur-wl:A:forecast', 'cur-wl:B:forecast']); // the grid waits for its water level
   assert.equal(s.started.length, 3);
 
   const d = setup([cur('A'), cur('B')]);
@@ -227,4 +232,42 @@ test('a cancelled sweep starts no companion', async () => {
   const r = await runAutoUpdateSweep(s.deps(ON), () => true);
   assert.deepEqual(r.started, []);
   assert.deepEqual(s.started, []);
+});
+
+test('a grid is not started when its water-level file was skipped in the same pass, unless that install already exists', async () => {
+  const originalStatfs = (fs.promises as any).statfs;
+  try {
+    // B's currents install is 500 bytes: its water level does not fit (1000 total, 10 used, 90% limit
+    // = 890), but the 2048 byte grid would not either; use a roomy disk and a big currents install so
+    // only the water level is refused and the 2048 grid alone would have fitted.
+    (fs.promises as any).statfs = async () => ({ bsize: 1, blocks: 100000, bfree: 10100 }); // 89900 used
+    const s = setup([cur('B', 5000)]);
+    const r = await runAutoUpdateSweep(s.deps(ON));
+    assert.deepEqual(r.skippedDiskFull, ['cur-wl:B:forecast']);
+    assert.deepEqual(r.started, [], 'the grid is not started on its own');
+    assert.deepEqual(s.started, []);
+  } finally {
+    (fs.promises as any).statfs = originalStatfs;
+  }
+  // The water level of B is installed already (grid missing): the grid is started.
+  const w: ManifestInstall = {
+    id: 'cur-wl:B:forecast',
+    catalogSourceId: 'cur-wl',
+    type: 'grib2-waterlevel',
+    files: ['waterlevel/B/f.grb2'],
+    size_bytes: 1,
+    downloaded_at: FRESH(),
+    cycle: FRESH(),
+    regionId: 'B',
+    fileType: 'forecast',
+  };
+  const t = setup([cur('B'), w]);
+  assert.deepEqual((await runAutoUpdateSweep(t.deps(ON))).started, ['sep-grids:B_native_to_lat.grb2']);
+});
+
+test('refresh starts of the sweep carry refresh:true so a deleted install is not resurrected', async () => {
+  const stale = { ...cur('A'), cycle: '2020-01-01T00:00:00Z' };
+  const s = setup([stale]);
+  await runAutoUpdateSweep(s.deps());
+  assert.equal((s.started[0] as any).refresh, true);
 });

@@ -636,6 +636,7 @@ export function registerManagerRoutes(
       type?: 'forecast' | 'nowcast';
       variant?: string;
       filename?: string;
+      refresh?: unknown;
     };
     if (!body.sourceId) {
       res.status(400).json({ error: 'sourceId is required' });
@@ -646,8 +647,11 @@ export function registerManagerRoutes(
       // Installing a water-level file by hand brings back one the user had declined.
       const source = mgr.catalog.get().document?.sources.find((s) => s.id === body.sourceId);
       const wlId = source?.type === 'grib2-waterlevel' ? selectedTemplateInstallId(source, selector) : null;
-      const job = mgr.downloads.start(body.sourceId, selector, { origin: 'user' });
-      if (wlId) mgr.autoDownload.undecline(wlId);
+      // `refresh: true` = an Update of something installed: it keeps the
+      // install's origin and never brings back a declined companion.
+      const refresh = body.refresh === true;
+      const job = mgr.downloads.start(body.sourceId, selector, refresh ? { refresh: true } : { origin: 'user' });
+      if (wlId && !refresh) mgr.autoDownload.undecline(wlId);
       res.json(job);
     } catch (e) {
       res.status(404).json({ error: e instanceof Error ? e.message : String(e) });

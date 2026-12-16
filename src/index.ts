@@ -33,7 +33,7 @@ import { GRIB_EXT_RE, createGribSource, gribSlotCount } from './gribcurrents.js'
 import { HarmonicsData, findHarmonicFiles, loadHarmonicsDir } from './harmonics.js';
 import { ManagerReadRouterLike, ManagerRouterLike, ManagerState, registerManagerRoutes } from './managerApi.js';
 import { currentsInstalls, readManifest } from './manifest.js';
-import { onDownloadDone, startPlannedCompanions } from './waterLevelCompanions.js';
+import { installStillNeeded, onDownloadDone, startPlannedCompanions } from './waterLevelCompanions.js';
 import {
   DEFAULT_PRIORITY,
   DatasetRankEntry,
@@ -316,6 +316,8 @@ function pluginConstructor(app: any) {
         manifestPath,
         catalog: catalogClient,
         catalogUrl: config.catalogUrl && config.catalogUrl.trim() !== '' ? config.catalogUrl : DEFAULT_CATALOG_URL,
+        // A water-level job that outlived what it was for must not leave an install behind.
+        keepInstall: (install, manifest) => installStillNeeded(manifest, catalogClient.get().document, install),
       });
       mgr.catalog = catalogClient;
       mgr.downloads = downloadEngine;
@@ -397,16 +399,12 @@ function pluginConstructor(app: any) {
         onDataChanged();
         // Water-level companions (8d): reads one boolean and the job's type
         // when the switch is off, nothing else.
-        try {
-          onDownloadDone(
-            mgr,
-            job,
-            () => mgr.autoDownload.waterLevel(),
-            (id) => mgr.autoDownload.undecline(id),
-          );
-        } catch (e) {
-          console.warn(`[${PLUGIN_ID}] water-level follow-up failed: ${e}`);
-        }
+        onDownloadDone(
+          mgr,
+          job,
+          () => mgr.autoDownload.waterLevel(),
+          (id) => mgr.autoDownload.undecline(id),
+        ).catch((e) => console.warn(`[${PLUGIN_ID}] water-level follow-up failed: ${e}`));
       });
       mgr.onDataChanged = onDataChanged;
 
@@ -454,7 +452,7 @@ function pluginConstructor(app: any) {
       autoDownload?.stop();
       autoDownload = createAutoDownloadScheduler(mgr, {
         log: (msg) => console.log(`[${PLUGIN_ID}] ${msg}`),
-        catchUp: (declined) => void startPlannedCompanions(mgr, declined),
+        catchUp: (declined) => startPlannedCompanions(mgr, declined).then(() => undefined),
       });
       mgr.autoDownload = autoDownload;
 

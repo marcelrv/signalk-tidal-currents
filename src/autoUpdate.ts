@@ -21,14 +21,11 @@ import * as fs from 'fs';
 import * as path from 'path';
 
 import { CatalogClient } from './catalog.js';
-import { CatalogDocument, isTemplateFile } from './catalogTypes.js';
 import { computeInstallStatus } from './datasetStatus.js';
 import { DownloadEngine, FileSelector } from './downloads.js';
 import { ManifestInstall, readManifest } from './manifest.js';
-import { statStorage } from './storage.js';
-import { CompanionItem, plannedInstallId, planCompanions } from './waterLevelCompanions.js';
-
-const DISK_FULL_THRESHOLD = 0.9;
+import { createDiskGate } from './storage.js';
+import { CompanionItem, companionSizeEstimate, plannedInstallId, planCompanions } from './waterLevelCompanions.js';
 
 export interface AutoUpdateDeps {
   catalog: CatalogClient;
@@ -36,7 +33,7 @@ export interface AutoUpdateDeps {
   manifestPath: string;
   /** The plugin's single configured Data Directory. */
   dataDir: string;
-  /** Live water-level settings (the scheduler passes its own); absent = the switch is off. Read only after the stale installs are handled, see the sweep. */
+  /** Live water-level settings (the scheduler passes its own); absent = the switch is off. Read once per sweep, before the disk scan, to plan companions. */
   waterLevel?: () => { includeWaterLevel: boolean; declined: string[] };
 }
 
@@ -51,21 +48,6 @@ export interface AutoUpdateResult {
 /** The selector that re-selects the catalog file an install was made from (`filename` only for per-file static installs). */
 function selectorOf(install: ManifestInstall): FileSelector {
   return { region_id: install.regionId, type: install.fileType, variant: install.variant, filename: install.filename };
-}
-
-/**
- * Size to reserve for a planned companion: a water-level file has no declared
- * size, so the currents install it accompanies is the stand-in (the currents
- * file of the same region is the larger one); a grid carries its catalog size.
- */
-function companionSizeEstimate(item: CompanionItem, installs: ManifestInstall[], doc: CatalogDocument): number {
-  if (item.selector.filename !== undefined) {
-    const file = doc.sources
-      .find((s) => s.id === item.sourceId)
-      ?.files.find((f) => !isTemplateFile(f) && f.filename === item.selector.filename);
-    return file && !isTemplateFile(file) ? file.size_bytes : 0;
-  }
-  return Math.max(0, ...item.forInstallIds.map((id) => installs.find((i) => i.id === id)?.size_bytes ?? 0));
 }
 
 function filesExist(install: ManifestInstall, dataDir: string): boolean {
@@ -97,17 +79,8 @@ export async function runAutoUpdateSweep(deps: AutoUpdateDeps, isCancelled: () =
     wlSettings?.includeWaterLevel && catalogDoc ? planCompanions(manifest, catalogDoc, wlSettings.declined) : [];
   if (candidates.length === 0 && companions.length === 0) return result;
 
-  const storage = await statStorage(deps.dataDir);
-  let projectedUsedBytes = storage.totalBytes !== null && storage.freeBytes !== null ? storage.totalBytes - storage.freeBytes : null;
-
-  /** True (and the projection grows) when `bytes` still fit under the disk threshold. */
-  const fits = (bytes: number): boolean => {
-    if (storage.totalBytes !== null && projectedUsedBytes !== null) {
-      if ((projectedUsedBytes + bytes) / storage.totalBytes > DISK_FULL_THRESHOLD) return false;
-      projectedUsedBytes += bytes;
-    }
-    return true;
-  };
+  const gate = await createDiskGate(deps.dataDir);
+  const fits = (bytes: number) => gate.fits(bytes);
 
   for (const install of candidates) {
     if (isCancelled()) break;
@@ -123,7 +96,7 @@ export async function runAutoUpdateSweep(deps: AutoUpdateDeps, isCancelled: () =
       continue;
     }
     try {
-      deps.downloads.start(install.catalogSourceId, selectorOf(install));
+      deps.downloads.start(install.catalogSourceId, selectorOf(install), { refresh: true });
       result.started.push(install.id);
     } catch {
       // Source removed from the catalog since install, or some other
@@ -132,9 +105,15 @@ export async function runAutoUpdateSweep(deps: AutoUpdateDeps, isCancelled: () =
     }
   }
 
+  const installedIds = new Set(manifest.installs.map((i) => i.id));
+  const startedIds = new Set(result.started);
   for (const item of companions) {
     if (isCancelled()) break;
     const id = plannedInstallId(item, catalogDoc!);
+    // A grid is only useful next to its water-level file: skip it when that
+    // file was skipped or failed to start in this pass (it is planned again
+    // with the file). A file already in flight starts its own grid when done.
+    if (item.origin === 'dependency' && !item.forInstallIds.some((f) => installedIds.has(f) || startedIds.has(f))) continue;
     if (deps.downloads.hasInFlight(item.sourceId, item.selector)) {
       result.skippedInFlight.push(id);
       continue;
@@ -146,6 +125,7 @@ export async function runAutoUpdateSweep(deps: AutoUpdateDeps, isCancelled: () =
     try {
       deps.downloads.start(item.sourceId, item.selector, { origin: item.origin });
       result.started.push(id);
+      startedIds.add(id);
     } catch {
       // Gone from the catalog since planning: skip it like any other bad candidate.
     }

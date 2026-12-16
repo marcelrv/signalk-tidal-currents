@@ -12,6 +12,7 @@ import * as path from 'node:path';
 
 import { computeInstallStatus } from '../dist/datasetStatus.js';
 import { createDownloadEngine, selectorsOverlap, DownloadEngine } from '../dist/downloads.js';
+import { installStillNeeded } from '../dist/waterLevelCompanions.js';
 import { readManifest, upsertInstall, writeManifestAtomic } from '../dist/manifest.js';
 import { listDataFilesRecursive } from '../dist/utcef.js';
 import { fakeCatalog, waterLevelCatalogAt } from './waterlevel-fixture.js';
@@ -52,6 +53,7 @@ function setup(baseUrl: string) {
     manifestPath,
     catalog: fakeCatalog(doc),
     catalogUrl: `${baseUrl}/tide-current-index.json`,
+    keepInstall: (install, manifest) => installStillNeeded(manifest, doc, install),
   });
   return { root, manifestPath, doc, engine };
 }
@@ -80,11 +82,12 @@ test('a datum-separation grid installs per file as <sourceId>:<filename> under w
     // The fixture's hashes are placeholders: give the served body's real one to file B.
     const sep = doc.sources.find((s) => s.id === 'sep-grids')!;
     (sep.files[0] as any).sha256 = crypto.createHash('sha256').update(body).digest('hex');
+    seedWaterLevelB(manifestPath);
     const job = engine.start('sep-grids', { filename: 'B_native_to_lat.grb2' }, { origin: 'dependency' });
     const done = await finish(engine, job.id);
     assert.equal(done.state, 'done', done.error);
     assert.deepEqual(hits, ['/sep/B_native_to_lat.grb2'], 'only the selected grid is fetched');
-    const [install] = readManifest(manifestPath).installs;
+    const install = readManifest(manifestPath).installs.find((i) => i.type === 'grib2-datum-separation')!;
     assert.equal(install.id, 'sep-grids:B_native_to_lat.grb2');
     assert.equal(install.filename, 'B_native_to_lat.grb2');
     assert.equal(install.origin, 'dependency');
@@ -173,9 +176,10 @@ test('a re-download keeps autoUpdate, origin and datumDeps; a manual (user) down
 test('a fresh install started with origin companion records it', async () => {
   await withServer(async (baseUrl) => {
     const { manifestPath, engine } = setup(baseUrl);
+    seedCurrents(manifestPath, 'B');
     const j = engine.start('cur-wl', { region_id: 'B' }, { origin: 'companion' });
     assert.equal((await finish(engine, j.id)).state, 'done');
-    assert.equal(readManifest(manifestPath).installs[0].origin, 'companion');
+    assert.equal(readManifest(manifestPath).installs.find((i) => i.id === 'cur-wl:B:forecast')!.origin, 'companion');
   });
 });
 
@@ -189,4 +193,146 @@ test('hasInFlight tells two grids of the same separation source apart by filenam
   });
   assert.equal(selectorsOverlap({ filename: 'a' }, { filename: 'b' }), false);
   assert.equal(selectorsOverlap({ filename: 'a' }, { region_id: 'x' }), true);
+});
+
+/** The fixture's grid hashes are placeholders; drop them so any served body verifies. */
+const unhash = (doc: any) => doc.sources.find((x: any) => x.id === 'sep-grids').files.forEach((f: any) => delete f.sha256);
+
+const seedWaterLevelB = (manifestPath: string) =>
+  writeManifestAtomic(
+    manifestPath,
+    upsertInstall(
+      { manifest_version: 1, installs: [] },
+      {
+        id: 'cur-wl:B:forecast',
+        catalogSourceId: 'cur-wl',
+        type: 'grib2-waterlevel',
+        files: ['waterlevel/B/f.grb2'],
+        size_bytes: 1,
+        downloaded_at: '2026-01-01T00:00:00Z',
+        regionId: 'B',
+        fileType: 'forecast',
+        datumDeps: ['sep-grids:B_native_to_lat.grb2'],
+      },
+    ),
+  );
+
+const seedCurrents = (manifestPath: string, region: string) =>
+  writeManifestAtomic(
+    manifestPath,
+    upsertInstall(
+      { manifest_version: 1, installs: [] },
+      {
+        id: `cur-grib:${region}:forecast`,
+        catalogSourceId: 'cur-grib',
+        type: 'grib2',
+        files: [`grib/${region}/f.grb2`],
+        size_bytes: 1,
+        downloaded_at: '2026-01-01T00:00:00Z',
+        regionId: region,
+        fileType: 'forecast',
+      },
+    ),
+  );
+
+test('a companion whose currents region was deleted while its job ran leaves no install and no files; with the region present it is kept', async () => {
+  await withServer(async (baseUrl) => {
+    const gone = setup(baseUrl); // no currents install of region A at completion
+    const j = gone.engine.start('cur-wl', { region_id: 'A' }, { origin: 'companion' });
+    assert.equal((await finish(gone.engine, j.id)).state, 'done');
+    assert.deepEqual(readManifest(gone.manifestPath).installs, []);
+    assert.deepEqual(listDataFilesRecursive(gone.root, /\.grb2$/), [], 'downloaded files removed');
+
+    const kept = setup(baseUrl);
+    seedCurrents(kept.manifestPath, 'A');
+    const k = kept.engine.start('cur-wl', { region_id: 'A' }, { origin: 'companion' });
+    assert.equal((await finish(kept.engine, k.id)).state, 'done');
+    assert.deepEqual(
+      readManifest(kept.manifestPath).installs.map((i) => i.id),
+      ['cur-grib:A:forecast', 'cur-wl:A:forecast'],
+    );
+  });
+});
+
+test('a dependency grid that no water-level install uses at completion is discarded; one that lists it is kept', async () => {
+  await withServer(async (baseUrl) => {
+    const orphan = setup(baseUrl);
+    unhash(orphan.doc);
+    const j = orphan.engine.start('sep-grids', { filename: 'B_native_to_lat.grb2' }, { origin: 'dependency' });
+    assert.equal((await finish(orphan.engine, j.id)).state, 'done');
+    assert.deepEqual(readManifest(orphan.manifestPath).installs, []);
+    assert.deepEqual(listDataFilesRecursive(orphan.root, /\.grb2$/), []);
+
+    const used = setup(baseUrl);
+    unhash(used.doc);
+    writeManifestAtomic(
+      used.manifestPath,
+      upsertInstall(
+        { manifest_version: 1, installs: [] },
+        {
+          id: 'cur-wl:B:forecast',
+          catalogSourceId: 'cur-wl',
+          type: 'grib2-waterlevel',
+          files: ['waterlevel/B/f.grb2'],
+          size_bytes: 1,
+          downloaded_at: '2026-01-01T00:00:00Z',
+          regionId: 'B',
+          fileType: 'forecast',
+          datumDeps: ['sep-grids:B_native_to_lat.grb2'],
+        },
+      ),
+    );
+    const k = used.engine.start('sep-grids', { filename: 'B_native_to_lat.grb2' }, { origin: 'dependency' });
+    assert.equal((await finish(used.engine, k.id)).state, 'done');
+    assert.ok(readManifest(used.manifestPath).installs.some((i) => i.id === 'sep-grids:B_native_to_lat.grb2' && i.origin === 'dependency'));
+  });
+});
+
+test('a refresh job whose install was deleted meanwhile is discarded (files removed, manifest unchanged); an existing install is refreshed', async () => {
+  await withServer(async (baseUrl) => {
+    const s = setup(baseUrl);
+    const j = s.engine.start('cur-wl', { region_id: 'A' }, { refresh: true });
+    const done = await finish(s.engine, j.id);
+    assert.equal(done.state, 'done');
+    assert.equal(done.resultInstallId, undefined);
+    assert.deepEqual(readManifest(s.manifestPath).installs, []);
+    assert.deepEqual(listDataFilesRecursive(s.root, /\.grb2$/), []);
+
+    // Same for a static per-file grid.
+    const g = s.engine.start('sep-grids', { filename: 'B_native_to_lat.grb2' }, { refresh: true });
+    await finish(s.engine, g.id);
+    assert.deepEqual(readManifest(s.manifestPath).installs, []);
+
+    // With the install present, a refresh replaces it and keeps its origin.
+    writeManifestAtomic(
+      s.manifestPath,
+      upsertInstall(
+        { manifest_version: 1, installs: [] },
+        {
+          id: 'cur-wl:A:forecast',
+          catalogSourceId: 'cur-wl',
+          type: 'grib2-waterlevel',
+          files: ['waterlevel/A/old.grb2'],
+          size_bytes: 1,
+          downloaded_at: '2026-01-01T00:00:00Z',
+          regionId: 'A',
+          fileType: 'forecast',
+          origin: 'companion',
+        },
+      ),
+    );
+    const r = s.engine.start('cur-wl', { region_id: 'A' }, { refresh: true });
+    assert.equal((await finish(s.engine, r.id)).state, 'done');
+    const [i] = readManifest(s.manifestPath).installs;
+    assert.equal(i.origin, 'companion');
+    assert.ok(i.files[0] !== 'waterlevel/A/old.grb2');
+  });
+});
+
+test('the job carries the requested origin; a refresh has none', async () => {
+  await withServer(async (baseUrl) => {
+    const { engine } = setup(baseUrl);
+    assert.equal(engine.start('cur-wl', { region_id: 'C' }, { origin: 'user' }).origin, 'user');
+    assert.equal(engine.start('cur-wl', { region_id: 'C' }, { refresh: true }).origin, undefined);
+  });
 });

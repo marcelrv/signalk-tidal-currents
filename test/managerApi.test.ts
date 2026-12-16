@@ -1296,3 +1296,22 @@ test('GET /datasets carries origin, datumDeps and companionOf for water-level in
   assert.equal(byId['cur-wl:Q:forecast'].companionOf, undefined, 'the catalog has no such file: no link is invented');
   assert.equal(byId['cur-wl:Q:forecast'].origin, 'user');
 });
+
+test('POST /downloads with refresh:true is a refresh: no origin change and a declined water level stays declined', async () => {
+  const started: Array<[string, unknown, unknown]> = [];
+  const h = wlHarness([]);
+  h.mgr.downloads = {
+    ...h.mgr.downloads,
+    start: (sourceId, selector, options) => {
+      started.push([sourceId, selector, options]);
+      return { id: 'j', catalogSourceId: sourceId, state: 'queued', bytes: 0, totalBytes: null };
+    },
+  };
+  const res = await h.call('POST', '/downloads', { body: { sourceId: 'cur-wl', region_id: 'A', refresh: true } });
+  assert.equal(res.statusCode, 200);
+  assert.deepEqual(started[0][2], { refresh: true });
+  assert.deepEqual(h.undeclined, []);
+  // Anything but the boolean true is a plain install.
+  await h.call('POST', '/downloads', { body: { sourceId: 'cur-wl', region_id: 'A', refresh: 'yes' } });
+  assert.deepEqual(started[1][2], { origin: 'user' });
+});
