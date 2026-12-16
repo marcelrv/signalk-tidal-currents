@@ -18,7 +18,7 @@ import { CatalogClient } from './catalog.js';
 import { CatalogSourceType } from './catalogTypes.js';
 import { computeInstallStatus } from './datasetStatus.js';
 import { DownloadEngine, DownloadJob, FileSelector } from './downloads.js';
-import { readManifest, removeInstall, upsertInstall, writeManifestAtomic } from './manifest.js';
+import { currentsInstalls, readManifest, removeInstall, upsertInstall, writeManifestAtomic } from './manifest.js';
 import { DEFAULT_PRIORITY, SourceType, isValidDatasetStack, isValidPriorityOrder, resolveDatasetStack } from './priority.js';
 import { StorageStats, cleanupCandidates, statStorage } from './storage.js';
 import { listDataFilesRecursive } from './utcef.js';
@@ -671,7 +671,8 @@ export function registerManagerRoutes(
   // `datasets` is the RESOLVED full stack (persisted order first, then any
   // unranked installs appended in type-order) so the webapp can render the
   // whole Phase 3 priority stack directly without re-deriving the merge.
-  const resolvedStack = () => resolveDatasetStack(mgr.getDatasetStack(), mgr.getPriority(), readManifest(mgr.manifestPath).installs);
+  const resolvedStack = () =>
+    resolveDatasetStack(mgr.getDatasetStack(), mgr.getPriority(), currentsInstalls(readManifest(mgr.manifestPath).installs));
 
   const priorityRead = sharedRead(() => ({
     order: mgr.getPriority(),

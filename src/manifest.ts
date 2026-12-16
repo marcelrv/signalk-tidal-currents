@@ -12,6 +12,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 
 import { CatalogSourceType } from './catalogTypes.js';
+import type { SourceType } from './priority.js';
 
 export const MANIFEST_VERSION = 1;
 
@@ -46,6 +47,20 @@ export interface ManifestInstall {
   variant?: string;
   /** Auto-download opt-out: `false` = never re-downloaded automatically; absent or `true` = included while auto-download is on (see `autoDownload.ts`). Only meaningful for manifest-tracked installs (not orphans), since it drives `runAutoUpdateSweep`'s re-download decision. */
   autoUpdate?: boolean;
+}
+
+/** True for the two 1.1.0 types that live under `waterlevel/` and never take part in the currents stack. */
+export function isWaterLevelType(type: CatalogSourceType): boolean {
+  return type === 'grib2-waterlevel' || type === 'grib2-datum-separation';
+}
+
+/**
+ * The installs the currents priority stack ranks: water-level and separation
+ * installs are not currents, so they never enter `resolveDatasetStack` (they
+ * stay in the manifest, in Smart Cleanup and in `/datasets`).
+ */
+export function currentsInstalls(installs: ManifestInstall[]): Array<ManifestInstall & { type: SourceType }> {
+  return installs.filter((i): i is ManifestInstall & { type: SourceType } => !isWaterLevelType(i.type));
 }
 
 export interface InstallManifest {

@@ -32,7 +32,7 @@ import { createDownloadEngine } from './downloads.js';
 import { GRIB_EXT_RE, createGribSource, gribSlotCount } from './gribcurrents.js';
 import { HarmonicsData, findHarmonicFiles, loadHarmonicsDir } from './harmonics.js';
 import { ManagerReadRouterLike, ManagerRouterLike, ManagerState, registerManagerRoutes } from './managerApi.js';
-import { readManifest } from './manifest.js';
+import { currentsInstalls, readManifest } from './manifest.js';
 import {
   DEFAULT_PRIORITY,
   DatasetRankEntry,
@@ -340,8 +340,9 @@ function pluginConstructor(app: any) {
           stamp += `|${gribFiles.join(',')}|${utcefFiles.join(',')}|${currentDatasets.join(',')}|${currentPriority.join(',')}`;
           if (stamp !== rankStamp) {
             rankStamp = stamp;
-            const installs = readManifest(manifestPath).installs;
-            const referenced = new Set(installs.flatMap((i) => i.files));
+            const allInstalls = readManifest(manifestPath).installs;
+            const referenced = new Set(allInstalls.flatMap((i) => i.files));
+            const installs = currentsInstalls(allInstalls);
             const orphans = [
               ...gribFiles.filter((f) => !referenced.has(f)).map((f) => ({ id: `orphan:grib:${f}`, type: 'grib2' as const, files: [f] })),
               ...utcefFiles.filter((f) => !referenced.has(f)).map((f) => ({ id: `orphan:utcef:${f}`, type: 'utcef' as const, files: [f] })),

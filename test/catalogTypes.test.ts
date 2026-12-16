@@ -4,6 +4,7 @@
 import { strict as assert } from 'node:assert';
 import { test } from 'node:test';
 
+import { rawCatalogFixture } from './waterlevel-fixture.js';
 import { isTemplateFile, StaticCatalogFile, validateCatalogDocument } from '../dist/catalogTypes.js';
 
 function staticFile(overrides: Record<string, unknown> = {}) {
@@ -118,29 +119,180 @@ test('drops an individually malformed source but keeps the rest', () => {
   assert.ok(warnings.some((w) => /bad/.test(w)));
 });
 
-test('drops the schema 1.1.0 water-level and datum-separation sources without a warning', () => {
-  const good = {
-    id: 'good',
-    source: 'cmems',
-    type: 'grib2',
-    name: 'Good',
-    region: region(),
-    update_check: updateCheck(),
-    files: [staticFile()],
-  };
-  const wl = { ...good, id: 'cmems_ibi_waterlevel', type: 'grib2-waterlevel' };
-  const sep = { ...good, id: 'ibi_msl_lat', type: 'grib2-datum-separation' };
-  const typo = { ...good, id: 'typo', type: 'grib2-waterlevl' };
-  const doc = validDoc([good, wl, sep, typo]);
-  doc.catalog_schema_version = '1.1.0';
-  const { document, warnings } = validateCatalogDocument(doc);
+test('a schema 1.1.0 document keeps valid water-level and separation sources and drops bad files with a warning', () => {
+  const { document, warnings } = validateCatalogDocument(rawCatalogFixture('catalog-1.1.0-waterlevel.json'));
   assert.deepEqual(
     document.sources.map((s) => s.id),
-    ['good'],
+    ['cur-grib', 'cur-wl', 'sep-grids'],
   );
-  assert.equal(document.source_count, 1);
-  // Only the misspelt type is reported.
-  assert.deepEqual(warnings, ['source "typo": unknown type "grib2-waterlevl" — dropped']);
+  const wl = document.sources[1];
+  assert.equal(wl.type, 'grib2-waterlevel');
+  assert.equal(wl.currents_source_id, 'cur-grib');
+  // D (R1 name mismatch) and E (no datum anywhere) are dropped; the others carry resolved datum + method.
+  assert.deepEqual(
+    wl.files.map((f) => (f as any).region_id),
+    ['A', 'B', 'C'],
+  );
+  assert.deepEqual(
+    wl.files.map((f) => [(f as any).vertical_datum, (f as any).datum_method]),
+    [
+      ['lat', 'official_grid'],
+      ['model_native', 'raw'],
+      ['model_native', 'raw'],
+    ],
+  );
+  assert.equal(warnings.length, 2);
+  assert.ok(warnings.some((w) => /"D".*expected "D_wl_lat\.grb2"/.test(w)));
+  assert.ok(warnings.some((w) => /"E".*no vertical_datum/.test(w)));
+  assert.equal(document.sources[2].files.length, 2);
+});
+
+test('a water-level file takes its datum from the source when it has none, and the file wins when both are set', () => {
+  const raw = rawCatalogFixture('catalog-1.1.0-waterlevel.json');
+  const wl = raw.sources[1];
+  wl.vertical_datum = 'msl';
+  wl.datum_method = 'model_mdt';
+  wl.files = [wl.files[0], { ...wl.files[4], url_template: 'https://x.invalid/{YYYYMMDD}/E_wl_msl.grb2' }];
+  const { document, warnings } = validateCatalogDocument(raw);
+  assert.deepEqual(warnings, []);
+  const files = document.sources[1].files as any[];
+  assert.deepEqual([files[0].vertical_datum, files[0].datum_method], ['lat', 'official_grid']);
+  assert.deepEqual([files[1].vertical_datum, files[1].datum_method], ['msl', 'model_mdt']);
+});
+
+test('water-level file checks: vocabulary, method pair and a missing method each drop only that file', () => {
+  const raw = rawCatalogFixture('catalog-1.1.0-waterlevel.json');
+  const wl = raw.sources[1];
+  const base = wl.files[0];
+  wl.files = [
+    base,
+    { ...base, region_id: 'P', currents_region_id: 'P', url_template: 'https://x.invalid/P_wl_lat.grb2', datum_method: 'raw' },
+    { ...base, region_id: 'Q', currents_region_id: 'Q', url_template: 'https://x.invalid/Q_wl_xyz.grb2', vertical_datum: 'xyz' },
+    { ...base, region_id: 'R', currents_region_id: 'R', url_template: 'https://x.invalid/R_wl_lat.grb2', datum_method: 'magic' },
+    { ...base, region_id: 'S', currents_region_id: 'S', url_template: 'https://x.invalid/S_wl_lat.grb2', datum_method: undefined },
+    { ...base, region_id: 'T', url_template: 'https://x.invalid/T_wl_lat.grb2', currents_region_id: undefined },
+  ];
+  const { document, warnings } = validateCatalogDocument(raw);
+  assert.deepEqual(
+    (document.sources[1].files as any[]).map((f) => f.region_id),
+    ['A'],
+  );
+  assert.equal(warnings.filter((w) => /cur-wl/.test(w)).length, 5);
+});
+
+test('rule R1 compares the last path segment of the url_template with <region_id>_wl_<tag>.grb2', () => {
+  const raw = rawCatalogFixture('catalog-1.1.0-waterlevel.json');
+  const wl = raw.sources[1];
+  const base = wl.files[0];
+  wl.files = [
+    {
+      ...base,
+      region_id: 'X',
+      currents_region_id: 'X',
+      vertical_datum: 'chs_cd',
+      datum_method: 'official_grid',
+      url_template: 'https://x.invalid/{HH}/X_wl_cd.grb2',
+    },
+    {
+      ...base,
+      region_id: 'Y',
+      currents_region_id: 'Y',
+      vertical_datum: 'chs_cd',
+      datum_method: 'official_grid',
+      url_template: 'https://x.invalid/Y_wl_chs_cd.grb2',
+    },
+  ];
+  const { document } = validateCatalogDocument(raw);
+  assert.deepEqual(
+    (document.sources[1].files as any[]).map((f) => f.region_id),
+    ['X'],
+  );
+});
+
+test('a water-level source is dropped for a bad quantity/units, a link to a non-grib2 source, or no valid file; currents sources stay', () => {
+  const mk = (patch: Record<string, unknown>) => {
+    const raw = rawCatalogFixture('catalog-1.1.0-waterlevel.json');
+    Object.assign(raw.sources[1], patch);
+    return validateCatalogDocument(raw);
+  };
+  for (const patch of [
+    { quantity: 'speed' },
+    { units: 'cm' },
+    { currents_source_id: 'sep-grids' },
+    { currents_source_id: 'nope' },
+    { currents_source_id: undefined },
+    { files: [] },
+  ]) {
+    const { document, warnings } = mk(patch);
+    assert.deepEqual(
+      document.sources.map((s) => s.id),
+      ['cur-grib', 'sep-grids'],
+      JSON.stringify(patch),
+    );
+    assert.ok(warnings.some((w) => /cur-wl/.test(w)));
+    assert.equal(document.sources[0].files.length, 4, 'the currents source is untouched');
+  }
+});
+
+test('a water-level source listed BEFORE its currents source still resolves the link', () => {
+  const raw = rawCatalogFixture('catalog-1.1.0-waterlevel.json');
+  raw.sources.reverse();
+  const { document } = validateCatalogDocument(raw);
+  assert.equal(document.sources.length, 3);
+});
+
+test('a datum-separation file needs region, two different known datums and a method that is not raw', () => {
+  const raw = rawCatalogFixture('catalog-1.1.0-waterlevel.json');
+  const sep = raw.sources[2];
+  const base = sep.files[0];
+  sep.files = [
+    base,
+    { ...base, filename: 'a.grb2', region_id: undefined },
+    { ...base, filename: 'b.grb2', to_datum: 'model_native' },
+    { ...base, filename: 'c.grb2', to_datum: 'nope' },
+    { ...base, filename: 'd.grb2', datum_method: 'raw' },
+  ];
+  const { document, warnings } = validateCatalogDocument(raw);
+  assert.deepEqual(
+    (document.sources[2].files as any[]).map((f) => f.filename),
+    [base.filename],
+  );
+  assert.equal(warnings.filter((w) => /sep-grids/.test(w)).length, 4);
+});
+
+test('malformed datum_conversions entries are dropped with a warning, the file stays', () => {
+  const raw = rawCatalogFixture('catalog-1.1.0-waterlevel.json');
+  raw.sources[1].files[1].datum_conversions = [
+    { to_datum: 'lat', source_id: 'sep-grids', region_id: 'B' },
+    { to_datum: 'nope', source_id: 's', region_id: 'B' },
+    7,
+  ];
+  const { document, warnings } = validateCatalogDocument(raw);
+  const b = (document.sources[1].files as any[]).find((f) => f.region_id === 'B');
+  assert.equal(b.datum_conversions.length, 1);
+  assert.equal(warnings.filter((w) => /datum_conversions/.test(w)).length, 2);
+});
+
+test('a schema 1.0 catalog validates exactly as before: only its currents source, no warnings, no water-level fields', () => {
+  const { document, warnings } = validateCatalogDocument(rawCatalogFixture('catalog-1.0.0-currents.json'));
+  assert.deepEqual(warnings, []);
+  assert.deepEqual(
+    document.sources.map((s) => s.id),
+    ['cur-grib'],
+  );
+  assert.equal(document.sources[0].quantity, undefined);
+  assert.equal(document.sources[0].currents_source_id, undefined);
+});
+
+test('a misspelt source type is still reported', () => {
+  const raw = rawCatalogFixture('catalog-1.1.0-waterlevel.json');
+  raw.sources.push({ ...raw.sources[0], id: 'typo', type: 'grib2-waterlevl' });
+  const { document, warnings } = validateCatalogDocument(raw);
+  assert.equal(document.sources.length, 3);
+  assert.deepEqual(
+    warnings.filter((w) => /typo/.test(w)),
+    ['source "typo": unknown type "grib2-waterlevl" — dropped'],
+  );
 });
 
 test('rejects the whole document on a catalog_schema_version major mismatch', () => {
