@@ -309,6 +309,56 @@ Order: OpenAPI and the in-process contract first, then `/coverage`, then
 - Round trip through Dirk's reader (and GDAL/s100py in CI if cheap).
 - Benchmark gate (see "No cost for users who do not use S-100").
 
+## Water-level downloads (8d)
+
+Goal: users who want S-104 water level opt in once, without selecting
+regions twice; everyone else gets no extra download, scan or clutter (the
+rules in "No cost for users who do not use S-100" apply). Most users will
+not make their own maps, so the switch is off by default.
+
+- **Switch.** `includeWaterLevel` in `auto-download.json`, default `false`;
+  one checkbox in the Manager UI ("Include water-level data for selected
+  regions (S-104)"). Turning it on while auto-download is Off runs a one-off
+  catch-up of the missing water-level files only (no other refresh).
+- **Eligible files.** A file's datum is its own `vertical_datum`, else the
+  source's; neither means invalid (no default). The datum rule is the one
+  `/coverage` uses (`msl`, `lat`, `mllw` today; `model_native`/`raw` never),
+  shared in one module. A file is eligible when its own datum passes, or
+  when a `datum_conversions` entry leads to a datum that passes and its
+  separation grid resolves in the catalog (the form router-data#28 takes).
+  Files that break router-data#45's rules (name tag R1, vocabulary, method
+  pair) are dropped with a warning; a currents source never is.
+- **Matching.** Explicit links only: `currents_source_id` and
+  `currents_region_id`. The link is per (currents source, region), so the
+  forecast, nowcast and day variants of a region share one water-level file.
+  Overlap matching for UTCEF/harmonic-only regions is deferred; the user can
+  pick a water-level source by hand.
+- **Ownership.** Installs carry `origin`: `user`, `companion` or
+  `dependency` (a separation grid), and every water-level install records
+  the grid ids it uses (`datumDeps`), also when the grid was already there.
+  A water-level file the user downloads by hand also pulls its grid.
+  Deleting the last currents install of a region removes its `companion`
+  water level, never a `user` one; a grid goes when no water-level install
+  records it. Deleting a companion by hand adds it to `declined` in
+  `auto-download.json`, so the sweep does not bring it back; installing it by
+  hand, or reinstalling its currents region, clears that.
+- **Storage.** `waterlevel/<region>/` and `waterlevel/datum/`. The GRIB
+  loader, its reload signature, the orphan lists and the dataset rank skip
+  `waterlevel/`; water-level installs never enter the currents priority
+  stack. Separation sources are static and hold one grid per region, so
+  static sources can be installed per file (`<sourceId>:<filename>`), with
+  the sha256 check matched by file name.
+- **Sweep.** No second scheduler: `runAutoUpdateSweep` refreshes stale
+  water-level files and grids like any install and, while the switch is on,
+  starts missing eligible water level for installed currents regions (same
+  disk and in-flight checks).
+- **Webapp.** `grib2-waterlevel` is a catalog type with its own pill, not
+  part of "All"; `grib2-datum-separation` never reaches the webapp. Source
+  details show a datum badge per file ("S-104 ready · LAT", "S-104 ready via
+  conversion → LAT", "S-104 (MSL, not chart datum)", "Model level, not chart
+  datum"). Water level gets its own read-only section next to the currents
+  priority stack; its order is stored with 8c, which uses it.
+
 ## Work breakdown
 
 One PR per subproject. Each one is useful and testable without the S-100
@@ -329,6 +379,7 @@ numbers refer to "Plugin implementation plan" above.
 | 8a  | Water-level GRIB loader          | Own loader for discipline 10 / category 3; `loadGribDir` skips those files without a warning (step 7).                                                                   | Synthetic GRIB tests; current tests unchanged.                                                                                        | none                   |
 | 8b  | Datum from the data              | Vertical datum read from the downloaded files or a sidecar; unknown datum refused (step 7).                                                                              | Fixtures with and without a datum.                                                                                                    | 8a, router-data#27/#28 |
 | 8c  | `/s104` endpoint                 | Reuses 4 to 6; grid only, one datum per file (step 7).                                                                                                                   | Mixed datums refused; values equal the water-level source.                                                                            | 6, 8b                  |
+| 8d  | Water-level downloads and UI     | Opt-in `includeWaterLevel` (off); 1.1.0 `grib2-waterlevel`/`grib2-datum-separation` sources; water level queued with its currents region and removed with it; grids reference-counted; stored under `waterlevel/`, never scanned by the currents loader; refreshed by `runAutoUpdateSweep`; webapp toggle, pill, datum badge (see "Water-level downloads (8d)"). | Synthetic 1.1.0 catalog: toggle off adds no job or scan; eligibility matrix; add, delete, ownership, grid reference counts; sweep pick-up; loader ignores `waterlevel/`. | 8a; eligible data after router-data#28 |
 
 Order and parallel work:
 
@@ -339,6 +390,7 @@ Order and parallel work:
    5   in parallel, once the instance type in 3 is agreed
    4b  after 4a; may land after 6 (GRIB-only /s111 first)
    8a  now → 8b (router-data) → 8c after 6
+   8d  after 8a; downloads nothing eligible until router-data#28 publishes grids
 ```
 
 - The instance type (grid or stations, times, `dataDynamicity`, value
