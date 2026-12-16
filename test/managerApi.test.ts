@@ -15,11 +15,12 @@ import {
   ManagerRouterLike,
   ManagerState,
 } from '../dist/managerApi.js';
-import { writeManifestAtomic, upsertInstall, InstallManifest } from '../dist/manifest.js';
+import { writeManifestAtomic, upsertInstall, readManifest, InstallManifest } from '../dist/manifest.js';
 import { DEFAULT_PRIORITY } from '../dist/priority.js';
 import { CatalogClient, CatalogState } from '../dist/catalog.js';
 import { CatalogDocument, CatalogSource } from '../dist/catalogTypes.js';
 import { DownloadEngine, DownloadJob } from '../dist/downloads.js';
+import { fakeCatalog as fakeWaterLevelCatalog, waterLevelCatalog } from './waterlevel-fixture.js';
 
 interface FakeRes {
   statusCode: number;
@@ -1107,4 +1108,127 @@ test('GET /datasets does not list a GRIB file under waterlevel/ as an orphan, an
   // A stale persisted id of a water-level install is dropped too.
   const put = await call('PUT', '/priority', { body: { datasets: ['wl', 'cur'] } });
   assert.deepEqual((put.body as any).datasets, ['cur']);
+});
+
+// ── water-level companions: DELETE cascade, declined, manual download ──
+
+function wlHarness(installs: Array<Record<string, unknown>>) {
+  const { mgr, dataDir, manifestPath } = baseMgr({ catalog: fakeWaterLevelCatalog(waterLevelCatalog()) });
+  const declined: string[] = [];
+  const undeclined: string[] = [];
+  const original = mgr.autoDownload;
+  mgr.autoDownload = { ...original, decline: (id) => void declined.push(id), undecline: (id) => void undeclined.push(id) };
+  let manifest: InstallManifest = { manifest_version: 1, installs: [] };
+  for (const i of installs) {
+    const files = i.files as string[];
+    for (const f of files) {
+      fs.mkdirSync(path.dirname(path.join(dataDir, f)), { recursive: true });
+      fs.writeFileSync(path.join(dataDir, f), 'x');
+    }
+    manifest = upsertInstall(manifest, { catalogSourceId: 's', size_bytes: 1, downloaded_at: new Date().toISOString(), ...i } as any);
+  }
+  writeManifestAtomic(manifestPath, manifest);
+  const { router, call } = makeHarness();
+  registerManagerRoutes(router, mgr);
+  return { mgr, dataDir, manifestPath, call, declined, undeclined };
+}
+
+const curI = (region: string, type = 'forecast') => ({
+  id: `cur-grib:${region}:${type}`,
+  catalogSourceId: 'cur-grib',
+  type: 'grib2',
+  files: [`grib/${region}/${type}.grb2`],
+  regionId: region,
+  fileType: type,
+});
+const wlI = (region: string, extra: Record<string, unknown> = {}) => ({
+  id: `cur-wl:${region}:forecast`,
+  catalogSourceId: 'cur-wl',
+  type: 'grib2-waterlevel',
+  files: [`waterlevel/${region}/f.grb2`],
+  regionId: region,
+  fileType: 'forecast',
+  ...extra,
+});
+const gridI = (extra: Record<string, unknown> = {}) => ({
+  id: 'sep-grids:B_native_to_lat.grb2',
+  catalogSourceId: 'sep-grids',
+  type: 'grib2-datum-separation',
+  files: ['waterlevel/datum/B_native_to_lat.grb2'],
+  filename: 'B_native_to_lat.grb2',
+  ...extra,
+});
+
+test('DELETE the last currents install of a region removes its companion water level and the grid nobody lists, never a user water level', async () => {
+  const h = wlHarness([
+    curI('B'),
+    wlI('B', { origin: 'companion', datumDeps: ['sep-grids:B_native_to_lat.grb2'] }),
+    gridI({ origin: 'dependency' }),
+    curI('A'),
+    wlI('A'),
+  ]);
+  const res = await h.call('DELETE', '/datasets/:id', { params: { id: 'cur-grib:B:forecast' } });
+  assert.equal(res.statusCode, 200);
+  assert.deepEqual(res.body, { ok: true, removed: ['cur-wl:B:forecast', 'sep-grids:B_native_to_lat.grb2'] });
+  assert.deepEqual(
+    readManifest(h.manifestPath).installs.map((i) => i.id),
+    ['cur-grib:A:forecast', 'cur-wl:A:forecast'],
+  );
+  assert.ok(!fs.existsSync(path.join(h.dataDir, 'waterlevel/B/f.grb2')));
+  assert.ok(!fs.existsSync(path.join(h.dataDir, 'waterlevel/datum/B_native_to_lat.grb2')));
+  assert.deepEqual(h.declined, [], 'a cascade removal is not a decline');
+
+  // A's water level is the user's own: it survives its currents region.
+  const a = await h.call('DELETE', '/datasets/:id', { params: { id: 'cur-grib:A:forecast' } });
+  assert.deepEqual(a.body, { ok: true });
+  assert.ok(readManifest(h.manifestPath).installs.some((i) => i.id === 'cur-wl:A:forecast'));
+});
+
+test('DELETE: a shared grid goes only with the last reference; the nowcast of a region keeps the companion while the forecast stays', async () => {
+  const h = wlHarness([
+    curI('A'),
+    curI('A', 'nowcast'),
+    wlI('A', { origin: 'companion' }),
+    wlI('B', { origin: 'companion', datumDeps: ['sep-grids:B_native_to_lat.grb2'] }),
+    wlI('B2', { id: 'cur-wl:B2:forecast', files: ['waterlevel/B2/f.grb2'], datumDeps: ['sep-grids:B_native_to_lat.grb2'] }),
+    gridI({ origin: 'dependency' }),
+  ]);
+  assert.deepEqual((await h.call('DELETE', '/datasets/:id', { params: { id: 'cur-grib:A:nowcast' } })).body, { ok: true });
+  assert.ok(
+    readManifest(h.manifestPath).installs.some((i) => i.id === 'cur-wl:A:forecast'),
+    'companion kept',
+  );
+  // Deleting one of the two water-level installs keeps the grid for the other.
+  assert.deepEqual((await h.call('DELETE', '/datasets/:id', { params: { id: 'cur-wl:B2:forecast' } })).body, { ok: true });
+  assert.ok(readManifest(h.manifestPath).installs.some((i) => i.id === 'sep-grids:B_native_to_lat.grb2'));
+  // The last reference goes (by hand: the companion is declined, and its grid removed with it).
+  const last = await h.call('DELETE', '/datasets/:id', { params: { id: 'cur-wl:B:forecast' } });
+  assert.deepEqual(last.body, { ok: true, removed: ['sep-grids:B_native_to_lat.grb2'] });
+  assert.deepEqual(h.declined, ['cur-wl:B:forecast']);
+});
+
+test('DELETE a companion water level by hand adds it to declined; a user water level is not declined', async () => {
+  const h = wlHarness([curI('A'), wlI('A', { origin: 'companion' }), wlI('B')]);
+  await h.call('DELETE', '/datasets/:id', { params: { id: 'cur-wl:A:forecast' } });
+  await h.call('DELETE', '/datasets/:id', { params: { id: 'cur-wl:B:forecast' } });
+  assert.deepEqual(h.declined, ['cur-wl:A:forecast']);
+});
+
+test('POST /downloads is a user download (origin user) and clears the water-level id from declined', async () => {
+  const started: Array<[string, unknown, unknown]> = [];
+  const h = wlHarness([]);
+  h.mgr.downloads = {
+    ...h.mgr.downloads,
+    start: (sourceId, selector, options) => {
+      started.push([sourceId, selector, options]);
+      return { id: 'j', catalogSourceId: sourceId, state: 'queued', bytes: 0, totalBytes: null };
+    },
+  };
+  const res = await h.call('POST', '/downloads', { body: { sourceId: 'cur-wl', region_id: 'A' } });
+  assert.equal(res.statusCode, 200);
+  assert.deepEqual(started[0][2], { origin: 'user' });
+  assert.deepEqual(h.undeclined, ['cur-wl:A:forecast']);
+  // A currents source clears nothing.
+  await h.call('POST', '/downloads', { body: { sourceId: 'cur-grib', region_id: 'A', type: 'forecast' } });
+  assert.deepEqual(h.undeclined, ['cur-wl:A:forecast']);
 });

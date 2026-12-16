@@ -1,0 +1,343 @@
+// SPDX-FileCopyrightText: 2026 Marcel Verpaalen
+// SPDX-License-Identifier: Apache-2.0
+
+/**
+ * Water-level companions (8d): with `includeWaterLevel` on, the S-104 water
+ * level of every installed currents region is downloaded next to it, removed
+ * with it, and its datum-separation grid (when the level needs one) is kept
+ * while any water-level install lists it.
+ *
+ * Everything that decides is pure (`companionEligibility`, `planCompanions`,
+ * `planCascade`) and takes the manifest and the catalog document as plain
+ * arguments, so it costs nothing until a caller asks. The glue below (start
+ * the planned jobs, react to a finished job) reads the manifest only when
+ * there is something to decide. Matching is by the catalog's explicit links
+ * only (`currents_source_id` + `currents_region_id`); nothing is guessed.
+ */
+
+import { CatalogClient } from './catalog.js';
+import { CatalogDocument, CatalogSource, DatumConversion, StaticCatalogFile, TemplateCatalogFile, isTemplateFile } from './catalogTypes.js';
+import { DownloadEngine, DownloadJob, FileSelector } from './downloads.js';
+import { InstallManifest, InstallOrigin, ManifestInstall, readManifest, writeManifestAtomic } from './manifest.js';
+import { waterLevelEligibility } from './waterLevelDatum.js';
+
+export interface CompanionEligibility {
+  eligible: boolean;
+  /** The file's own datum and method (resolved by the catalog validator). */
+  datum: string;
+  method: string;
+  /** S-100 vertical datum code the served data will carry (the converted one when `via` is set); null when not eligible. */
+  s100VerticalDatum: number | null;
+  /** Set when the file is eligible only through a separation grid. */
+  via?: { toDatum: string; gridSourceId: string; gridFilename: string };
+  /** Why it is not eligible. */
+  reason?: string;
+}
+
+export interface CompanionItem {
+  sourceId: string;
+  selector: FileSelector;
+  origin: Exclude<InstallOrigin, 'user'>;
+  /** The installs that make this one needed: the currents installs of a companion, the water-level install of a grid. */
+  forInstallIds: string[];
+}
+
+/** The datum a conversion is preferred to land on: chart datum first. */
+const CONVERSION_PREFERENCE = ['lat', 'mllw', 'msl'];
+
+function preferenceRank(datum: string): number {
+  const i = CONVERSION_PREFERENCE.indexOf(datum);
+  return i === -1 ? CONVERSION_PREFERENCE.length : i;
+}
+
+/** Install id of a template file (the download engine's own rule). */
+export function templateInstallId(sourceId: string, file: { region_id: string; type: string; variant?: string }): string {
+  return `${sourceId}:${file.region_id}:${file.type}${file.variant ? `:${file.variant}` : ''}`;
+}
+
+/** Install id of one separation grid (installed per file). */
+export function separationInstallId(sourceId: string, filename: string): string {
+  return `${sourceId}:${filename}`;
+}
+
+/** The would-be install id of the template file a `POST /downloads` selector picks, or null when it does not pick exactly one. */
+export function selectedTemplateInstallId(source: CatalogSource, selector: FileSelector): string | null {
+  if (!selector.region_id) return null;
+  const matches = source.files
+    .filter(isTemplateFile)
+    .filter(
+      (f) =>
+        f.region_id === selector.region_id &&
+        (!selector.type || f.type === selector.type) &&
+        (selector.variant === undefined || f.variant === selector.variant),
+    );
+  return matches.length === 1 ? templateInstallId(source.id, matches[0]) : null;
+}
+
+function findGrid(doc: CatalogDocument, entry: DatumConversion, file: TemplateCatalogFile, datum: string): StaticCatalogFile | undefined {
+  if (entry.region_id !== file.region_id) return undefined;
+  const source = doc.sources.find((s) => s.id === entry.source_id && s.type === 'grib2-datum-separation');
+  return source?.files.find(
+    (f): f is StaticCatalogFile =>
+      !isTemplateFile(f) && f.region_id === entry.region_id && f.from_datum === datum && f.to_datum === entry.to_datum,
+  );
+}
+
+/**
+ * Can this water-level file be served as S-104, directly or through a
+ * separation grid of the same catalog? Pure. A datum is never defaulted: the
+ * validator resolved it (file, else source) or dropped the file. The first
+ * conversion that works wins, chart datum preferred.
+ */
+export function companionEligibility(wlSource: CatalogSource, file: TemplateCatalogFile, doc: CatalogDocument): CompanionEligibility {
+  const datum = file.vertical_datum ?? wlSource.vertical_datum ?? '';
+  const method = file.datum_method ?? wlSource.datum_method ?? '';
+  const direct = waterLevelEligibility(datum, method);
+  if (direct.s104Eligible) return { eligible: true, datum, method, s100VerticalDatum: direct.s100VerticalDatum };
+
+  const conversions = [...(file.datum_conversions ?? [])].sort((a, b) => preferenceRank(a.to_datum) - preferenceRank(b.to_datum));
+  for (const entry of conversions) {
+    const grid = findGrid(doc, entry, file, datum);
+    if (!grid || !grid.datum_method) continue;
+    const converted = waterLevelEligibility(entry.to_datum, grid.datum_method);
+    if (!converted.s104Eligible) continue;
+    return {
+      eligible: true,
+      datum,
+      method,
+      s100VerticalDatum: converted.s100VerticalDatum,
+      via: { toDatum: entry.to_datum, gridSourceId: entry.source_id, gridFilename: grid.filename },
+    };
+  }
+  return { eligible: false, datum, method, s100VerticalDatum: direct.s100VerticalDatum, reason: direct.notEligibleReason };
+}
+
+/** The catalog water-level source and file an installed water-level install was made from. */
+function catalogFileOf(doc: CatalogDocument, install: ManifestInstall): { source: CatalogSource; file: TemplateCatalogFile } | null {
+  const source = doc.sources.find((s) => s.id === install.catalogSourceId && s.type === 'grib2-waterlevel');
+  const file = source?.files
+    .filter(isTemplateFile)
+    .find((f) => f.region_id === install.regionId && f.type === install.fileType && f.variant === install.variant);
+  return source && file ? { source, file } : null;
+}
+
+/**
+ * What to start so every installed currents region has its eligible water
+ * level, and every installed water-level file (any origin) has its grid. Pure.
+ * The forecast, nowcast and day variants of one region give ONE water-level
+ * file. A water-level file always comes before its grid in the list (the
+ * engine runs jobs in order, so `datumDeps` can be recorded first).
+ */
+export function planCompanions(manifest: InstallManifest, doc: CatalogDocument, declined: readonly string[]): CompanionItem[] {
+  const installed = new Set(manifest.installs.map((i) => i.id));
+  const declinedSet = new Set(declined);
+  const items: CompanionItem[] = [];
+  const planned = new Map<string, CompanionItem>();
+  const add = (id: string, item: CompanionItem, forId: string) => {
+    const existing = planned.get(id);
+    if (existing) {
+      if (!existing.forInstallIds.includes(forId)) existing.forInstallIds.push(forId);
+      return;
+    }
+    planned.set(id, item);
+    items.push(item);
+  };
+  const addGrid = (via: NonNullable<CompanionEligibility['via']>, forId: string) => {
+    const gridId = separationInstallId(via.gridSourceId, via.gridFilename);
+    if (installed.has(gridId)) return;
+    add(
+      gridId,
+      { sourceId: via.gridSourceId, selector: { filename: via.gridFilename }, origin: 'dependency', forInstallIds: [forId] },
+      forId,
+    );
+  };
+
+  const wlSources = doc.sources.filter((s) => s.type === 'grib2-waterlevel');
+  for (const cur of manifest.installs) {
+    if (cur.type !== 'grib2' || !cur.regionId) continue;
+    for (const wl of wlSources) {
+      if (wl.currents_source_id !== cur.catalogSourceId) continue;
+      for (const file of wl.files.filter(isTemplateFile)) {
+        if (file.currents_region_id !== cur.regionId) continue;
+        const id = templateInstallId(wl.id, file);
+        if (installed.has(id) || declinedSet.has(id)) continue;
+        const e = companionEligibility(wl, file, doc);
+        if (!e.eligible) continue;
+        add(
+          id,
+          {
+            sourceId: wl.id,
+            selector: { region_id: file.region_id, type: file.type, variant: file.variant },
+            origin: 'companion',
+            forInstallIds: [cur.id],
+          },
+          cur.id,
+        );
+        if (e.via) addGrid(e.via, id);
+      }
+    }
+  }
+  // A water-level file the user installed by hand (or whose grid was removed):
+  // it must be usable, so its grid comes too.
+  for (const w of manifest.installs) {
+    if (w.type !== 'grib2-waterlevel') continue;
+    const found = catalogFileOf(doc, w);
+    if (!found) continue;
+    const e = companionEligibility(found.source, found.file, doc);
+    if (e.via) addGrid(e.via, w.id);
+  }
+  return items;
+}
+
+export interface CascadePlan {
+  /** Install ids to remove in addition to the deleted one, in this order. */
+  remove: string[];
+  /** Install ids to add to `declined` (a companion the user deleted by hand). */
+  decline: string[];
+}
+
+/**
+ * What else goes when `deletedId` is deleted. Pure; `manifest` still holds the
+ * deleted install. The catalog `doc` is needed for the link between a currents
+ * region and its water level: without it (or where the catalog no longer has
+ * the link) a companion is KEPT, never guessed.
+ *  - the last currents install of a region takes its `companion` water level;
+ *    a water-level install the user made themselves is never removed here;
+ *  - a `companion` the user deletes by hand is declined, so the sweep does not
+ *    bring it back;
+ *  - a `dependency` grid goes when no remaining water-level install lists it.
+ */
+export function planCascade(manifest: InstallManifest, deletedId: string, doc: CatalogDocument | null = null): CascadePlan {
+  const deleted = manifest.installs.find((i) => i.id === deletedId);
+  const plan: CascadePlan = { remove: [], decline: [] };
+  if (!deleted) return plan;
+  const remaining = manifest.installs.filter((i) => i.id !== deletedId);
+
+  if (deleted.type === 'grib2' && deleted.regionId !== undefined && doc) {
+    const regionStillInstalled = remaining.some(
+      (i) => i.type === 'grib2' && i.catalogSourceId === deleted.catalogSourceId && i.regionId === deleted.regionId,
+    );
+    if (!regionStillInstalled) {
+      for (const w of remaining) {
+        if (w.type !== 'grib2-waterlevel' || w.origin !== 'companion') continue;
+        const found = catalogFileOf(doc, w);
+        if (!found) continue; // the catalog lost the link: keep it
+        if (found.source.currents_source_id === deleted.catalogSourceId && found.file.currents_region_id === deleted.regionId) {
+          plan.remove.push(w.id);
+        }
+      }
+    }
+  }
+  if (deleted.type === 'grib2-waterlevel' && deleted.origin === 'companion') plan.decline.push(deleted.id);
+
+  const gone = new Set([deletedId, ...plan.remove]);
+  const used = new Set(manifest.installs.filter((i) => i.type === 'grib2-waterlevel' && !gone.has(i.id)).flatMap((i) => i.datumDeps ?? []));
+  for (const g of remaining) {
+    if (g.type === 'grib2-datum-separation' && g.origin === 'dependency' && !gone.has(g.id) && !used.has(g.id)) plan.remove.push(g.id);
+  }
+  return plan;
+}
+
+// ── glue ──
+
+export interface CompanionDeps {
+  catalog: CatalogClient;
+  downloads: DownloadEngine;
+  manifestPath: string;
+}
+
+/** Starts the planned jobs that are not already queued or running; returns the ids of the installs they will make. A job the catalog no longer allows is skipped. */
+export function startCompanionItems(deps: Pick<CompanionDeps, 'downloads'>, items: CompanionItem[], doc: CatalogDocument): string[] {
+  const started: string[] = [];
+  for (const item of items) {
+    if (deps.downloads.hasInFlight(item.sourceId, item.selector)) continue;
+    try {
+      deps.downloads.start(item.sourceId, item.selector, { origin: item.origin });
+      started.push(plannedInstallId(item, doc));
+    } catch {
+      // Gone from the catalog since planning: not worth failing the rest.
+    }
+  }
+  return started;
+}
+
+/** The install id a planned item will produce. */
+export function plannedInstallId(item: CompanionItem, doc: CatalogDocument): string {
+  if (item.selector.filename !== undefined) return separationInstallId(item.sourceId, item.selector.filename);
+  const source = doc.sources.find((s) => s.id === item.sourceId);
+  return (source && selectedTemplateInstallId(source, item.selector)) ?? item.sourceId;
+}
+
+/** Plans and starts the missing companions (one-off catch-up, and after a currents download). Returns the started install ids. */
+export function startPlannedCompanions(deps: CompanionDeps, declined: readonly string[]): string[] {
+  const doc = deps.catalog.get().document;
+  if (!doc) return [];
+  const manifest = readManifest(deps.manifestPath);
+  return startCompanionItems(deps, planCompanions(manifest, doc, declined), doc);
+}
+
+/**
+ * Reacts to a finished job (`onAnyDone`). Does nothing for a failed job and
+ * for jobs of any other type. A currents job with the switch on clears that
+ * region's `declined` ids (the region is installed again) and starts the
+ * plan; a water-level job records the grid it uses (`datumDeps`, also when the
+ * grid is already there) and starts the grid when it is missing, whatever the
+ * switch says: a water-level file the user downloaded by hand must be usable.
+ */
+export function onDownloadDone(
+  deps: CompanionDeps,
+  job: DownloadJob,
+  settings: () => { includeWaterLevel: boolean; declined: string[] },
+  undecline: (id: string) => void,
+): void {
+  if (job.state !== 'done') return;
+  const doc = deps.catalog.get().document;
+  const source = doc?.sources.find((s) => s.id === job.catalogSourceId);
+  if (!doc || !source) return;
+
+  if (source.type === 'grib2') {
+    const { includeWaterLevel, declined } = settings();
+    if (!includeWaterLevel) return;
+    const manifest = readManifest(deps.manifestPath);
+    const done = manifest.installs.find((i) => i.id === job.resultInstallId);
+    let remaining = declined;
+    if (done?.regionId !== undefined) {
+      for (const wl of doc.sources) {
+        if (wl.type !== 'grib2-waterlevel' || wl.currents_source_id !== done.catalogSourceId) continue;
+        for (const file of wl.files.filter(isTemplateFile)) {
+          const id = templateInstallId(wl.id, file);
+          if (file.currents_region_id === done.regionId && remaining.includes(id)) {
+            undecline(id);
+            remaining = remaining.filter((d) => d !== id);
+          }
+        }
+      }
+    }
+    startCompanionItems(deps, planCompanions(manifest, doc, remaining), doc);
+    return;
+  }
+
+  if (source.type === 'grib2-waterlevel') {
+    const manifest = readManifest(deps.manifestPath);
+    const install = manifest.installs.find((i) => i.id === job.resultInstallId);
+    if (!install) return;
+    const found = catalogFileOf(doc, install);
+    const via = found ? companionEligibility(found.source, found.file, doc).via : undefined;
+    const wanted = via ? [separationInstallId(via.gridSourceId, via.gridFilename)] : undefined;
+    if (JSON.stringify(wanted) !== JSON.stringify(install.datumDeps)) {
+      const updated: ManifestInstall = { ...install };
+      if (wanted) updated.datumDeps = wanted;
+      else delete updated.datumDeps;
+      writeManifestAtomic(deps.manifestPath, { ...manifest, installs: manifest.installs.map((i) => (i.id === install.id ? updated : i)) });
+    }
+    if (via && !manifest.installs.some((i) => i.id === wanted![0])) {
+      const item: CompanionItem = {
+        sourceId: via.gridSourceId,
+        selector: { filename: via.gridFilename },
+        origin: 'dependency',
+        forInstallIds: [install.id],
+      };
+      startCompanionItems(deps, [item], doc);
+    }
+  }
+}

@@ -22,6 +22,7 @@ import { currentsInstalls, readManifest, removeInstall, upsertInstall, writeMani
 import { DEFAULT_PRIORITY, SourceType, isValidDatasetStack, isValidPriorityOrder, resolveDatasetStack } from './priority.js';
 import { StorageStats, cleanupCandidates, statStorage } from './storage.js';
 import { listDataFilesRecursive } from './utcef.js';
+import { planCascade, selectedTemplateInstallId } from './waterLevelCompanions.js';
 import { WATERLEVEL_DIR } from './waterLevelDatum.js';
 
 /** Orphan-scan classification tag — same three labels the download engine's own subfolder convention uses, kept only for the `orphan:<tag>:<path>` id shape and the UI's type icon; not used to resolve a path (there's only one configured directory now). */
@@ -419,10 +420,31 @@ export function registerManagerRoutes(
           /* already gone */
         }
       }
-      writeManifestAtomic(mgr.manifestPath, removeInstall(manifest, id));
+      // What else goes with it (a region's companion water level, grids nobody
+      // uses any more) is decided on the manifest as it was, before the removal.
+      const cascade = planCascade(manifest, id, mgr.catalog.get().document);
+      let next = removeInstall(manifest, id);
+      const removed: string[] = [];
+      for (const extraId of cascade.remove) {
+        const extra = manifest.installs.find((i) => i.id === extraId);
+        if (!extra) continue;
+        const extraTargets = extra.files.map((f) => path.join(mgr.dataDir, f)).filter((t) => isWithinManagedDir(t, mgr.dataDir));
+        if (extraTargets.length !== extra.files.length) continue; // never delete outside the managed directory
+        for (const t of extraTargets) {
+          try {
+            fs.unlinkSync(t);
+          } catch {
+            /* already gone */
+          }
+        }
+        next = removeInstall(next, extraId);
+        removed.push(extraId);
+      }
+      writeManifestAtomic(mgr.manifestPath, next);
+      for (const declinedId of cascade.decline) mgr.autoDownload.decline(declinedId);
       mgr.onDataChanged?.();
       invalidatePublic();
-      res.json({ ok: true });
+      res.json(removed.length > 0 ? { ok: true, removed } : { ok: true });
       return;
     }
 
@@ -554,7 +576,11 @@ export function registerManagerRoutes(
     }
     const selector: FileSelector = { region_id: body.region_id, type: body.type, variant: body.variant, filename: body.filename };
     try {
+      // Installing a water-level file by hand brings back one the user had declined.
+      const source = mgr.catalog.get().document?.sources.find((s) => s.id === body.sourceId);
+      const wlId = source?.type === 'grib2-waterlevel' ? selectedTemplateInstallId(source, selector) : null;
       const job = mgr.downloads.start(body.sourceId, selector, { origin: 'user' });
+      if (wlId) mgr.autoDownload.undecline(wlId);
       res.json(job);
     } catch (e) {
       res.status(404).json({ error: e instanceof Error ? e.message : String(e) });

@@ -33,6 +33,7 @@ import { GRIB_EXT_RE, createGribSource, gribSlotCount } from './gribcurrents.js'
 import { HarmonicsData, findHarmonicFiles, loadHarmonicsDir } from './harmonics.js';
 import { ManagerReadRouterLike, ManagerRouterLike, ManagerState, registerManagerRoutes } from './managerApi.js';
 import { currentsInstalls, readManifest } from './manifest.js';
+import { onDownloadDone, startPlannedCompanions } from './waterLevelCompanions.js';
 import {
   DEFAULT_PRIORITY,
   DatasetRankEntry,
@@ -394,6 +395,18 @@ function pluginConstructor(app: any) {
       unsubscribeAnyDone = downloadEngine.onAnyDone((job) => {
         if (job.state !== 'done') return;
         onDataChanged();
+        // Water-level companions (8d): reads one boolean and the job's type
+        // when the switch is off, nothing else.
+        try {
+          onDownloadDone(
+            mgr,
+            job,
+            () => mgr.autoDownload.waterLevel(),
+            (id) => mgr.autoDownload.undecline(id),
+          );
+        } catch (e) {
+          console.warn(`[${PLUGIN_ID}] water-level follow-up failed: ${e}`);
+        }
       });
       mgr.onDataChanged = onDataChanged;
 
@@ -439,7 +452,10 @@ function pluginConstructor(app: any) {
       // scheduler checks every few minutes whether a sweep is due, plus once
       // shortly after start().
       autoDownload?.stop();
-      autoDownload = createAutoDownloadScheduler(mgr, { log: (msg) => console.log(`[${PLUGIN_ID}] ${msg}`) });
+      autoDownload = createAutoDownloadScheduler(mgr, {
+        log: (msg) => console.log(`[${PLUGIN_ID}] ${msg}`),
+        catchUp: (declined) => void startPlannedCompanions(mgr, declined),
+      });
       mgr.autoDownload = autoDownload;
 
       const updateStatus = () => {

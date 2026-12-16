@@ -1,0 +1,385 @@
+// SPDX-FileCopyrightText: 2026 Marcel Verpaalen
+// SPDX-License-Identifier: Apache-2.0
+
+import { strict as assert } from 'node:assert';
+import { test } from 'node:test';
+import * as fs from 'node:fs';
+import * as os from 'node:os';
+import * as path from 'node:path';
+
+import { validateCatalogDocument } from '../dist/catalogTypes.js';
+import { DownloadEngine, DownloadJob, FileSelector, selectorsOverlap } from '../dist/downloads.js';
+import { InstallManifest, ManifestInstall, readManifest, writeManifestAtomic } from '../dist/manifest.js';
+import { companionEligibility, onDownloadDone, planCascade, planCompanions, startPlannedCompanions } from '../dist/waterLevelCompanions.js';
+import { fakeCatalog, rawCatalogFixture, waterLevelCatalog } from './waterlevel-fixture.js';
+
+const NOW = '2026-07-03T00:00:00Z';
+const GRID_B = 'sep-grids:B_native_to_lat.grb2';
+
+function cur(region: string, type: 'forecast' | 'nowcast' = 'forecast', extra: Partial<ManifestInstall> = {}): ManifestInstall {
+  return {
+    id: `cur-grib:${region}:${type}`,
+    catalogSourceId: 'cur-grib',
+    type: 'grib2',
+    files: [`grib/${region}/${type}.grb2`],
+    size_bytes: 10,
+    downloaded_at: NOW,
+    regionId: region,
+    fileType: type,
+    ...extra,
+  };
+}
+
+function wl(region: string, extra: Partial<ManifestInstall> = {}): ManifestInstall {
+  return {
+    id: `cur-wl:${region}:forecast`,
+    catalogSourceId: 'cur-wl',
+    type: 'grib2-waterlevel',
+    files: [`waterlevel/${region}/f.grb2`],
+    size_bytes: 1,
+    downloaded_at: NOW,
+    regionId: region,
+    fileType: 'forecast',
+    ...extra,
+  };
+}
+
+function grid(extra: Partial<ManifestInstall> = {}): ManifestInstall {
+  return {
+    id: GRID_B,
+    catalogSourceId: 'sep-grids',
+    type: 'grib2-datum-separation',
+    files: ['waterlevel/datum/B_native_to_lat.grb2'],
+    size_bytes: 1,
+    downloaded_at: NOW,
+    filename: 'B_native_to_lat.grb2',
+    ...extra,
+  };
+}
+
+const manifestOf = (...installs: ManifestInstall[]): InstallManifest => ({ manifest_version: 1, installs });
+const ids = (items: Array<{ sourceId: string; selector: FileSelector }>) =>
+  items.map((i) => `${i.sourceId}:${i.selector.region_id ?? i.selector.filename}`);
+
+// ── eligibility ──
+
+test('companionEligibility: direct datum, via a separation grid, and not eligible', () => {
+  const doc = waterLevelCatalog();
+  const source = doc.sources.find((s) => s.id === 'cur-wl')!;
+  const file = (r: string) => source.files.find((f: any) => f.region_id === r) as any;
+
+  assert.deepEqual(companionEligibility(source, file('A'), doc), {
+    eligible: true,
+    datum: 'lat',
+    method: 'official_grid',
+    s100VerticalDatum: 23,
+  });
+  assert.deepEqual(companionEligibility(source, file('B'), doc), {
+    eligible: true,
+    datum: 'model_native',
+    method: 'raw',
+    s100VerticalDatum: 23,
+    via: { toDatum: 'lat', gridSourceId: 'sep-grids', gridFilename: 'B_native_to_lat.grb2' },
+  });
+  const c = companionEligibility(source, file('C'), doc);
+  assert.equal(c.eligible, false);
+  assert.equal(c.via, undefined);
+  assert.match(c.reason!, /model-native/);
+});
+
+test('companionEligibility: a conversion needs a grid of the same region, datums and a passing target; the first passing entry wins, chart datum first', () => {
+  const mk = (patch: (raw: any) => void) => {
+    const raw = rawCatalogFixture('catalog-1.1.0-waterlevel.json');
+    patch(raw);
+    const doc = validateCatalogDocument(raw).document;
+    const source = doc.sources.find((s) => s.id === 'cur-wl')!;
+    return companionEligibility(source, source.files.find((f: any) => f.region_id === 'B') as any, doc);
+  };
+  assert.equal(mk((r) => (r.sources[2].files = [r.sources[2].files[1]])).eligible, false, 'no grid for region B');
+  assert.equal(mk((r) => (r.sources[2].files[0].from_datum = 'msl')).eligible, false, 'grid starts at another datum');
+  assert.equal(mk((r) => (r.sources[2].files[0].to_datum = 'msl')).eligible, false, 'grid ends at another datum');
+  assert.equal(
+    mk((r) => (r.sources[1].files[1].datum_conversions[0].source_id = 'cur-grib')).eligible,
+    false,
+    'source is not a separation source',
+  );
+  assert.equal(
+    mk((r) => (r.sources[1].files[1].datum_conversions[0].region_id = 'Z')).eligible,
+    false,
+    'entry region differs from the file region',
+  );
+  assert.equal(mk((r) => (r.sources[1].files[1].datum_conversions = undefined)).eligible, false, 'no conversion at all');
+  // A conversion to a datum without an S-100 code does not pass.
+  assert.equal(
+    mk((r) => {
+      r.sources[2].files[0].to_datum = 'chs_cd';
+      r.sources[1].files[1].datum_conversions[0].to_datum = 'chs_cd';
+    }).eligible,
+    false,
+  );
+  // Two working entries: chart datum (lat) beats msl, whatever the order.
+  const both = mk((r) => {
+    r.sources[2].files.push({ ...r.sources[2].files[0], filename: 'B_native_to_msl.grb2', to_datum: 'msl' });
+    r.sources[1].files[1].datum_conversions = [
+      { to_datum: 'msl', source_id: 'sep-grids', region_id: 'B' },
+      { to_datum: 'lat', source_id: 'sep-grids', region_id: 'B' },
+    ];
+  });
+  assert.equal(both.via?.toDatum, 'lat');
+  assert.equal(both.s100VerticalDatum, 23);
+});
+
+// ── planCompanions ──
+
+test('planCompanions: eligible region A gives its water level; B gives it plus its grid (water level first); C gives nothing', () => {
+  const doc = waterLevelCatalog();
+  assert.deepEqual(ids(planCompanions(manifestOf(cur('A')), doc, [])), ['cur-wl:A']);
+  const b = planCompanions(manifestOf(cur('B')), doc, []);
+  assert.deepEqual(ids(b), ['cur-wl:B', 'sep-grids:B_native_to_lat.grb2']);
+  assert.deepEqual(
+    b.map((i) => i.origin),
+    ['companion', 'dependency'],
+  );
+  assert.deepEqual(b[0].forInstallIds, ['cur-grib:B:forecast']);
+  assert.deepEqual(b[1].forInstallIds, ['cur-wl:B:forecast']);
+  assert.deepEqual(planCompanions(manifestOf(cur('C')), doc, []), []);
+  assert.deepEqual(planCompanions(manifestOf(), doc, []), []);
+});
+
+test('planCompanions: the forecast and the nowcast of one region give ONE water-level file', () => {
+  const plan = planCompanions(manifestOf(cur('A'), cur('A', 'nowcast')), waterLevelCatalog(), []);
+  assert.equal(plan.length, 1);
+  assert.deepEqual(plan[0].forInstallIds, ['cur-grib:A:forecast', 'cur-grib:A:nowcast']);
+  assert.deepEqual(plan[0].selector, { region_id: 'A', type: 'forecast', variant: undefined });
+});
+
+test('planCompanions: installed files, declined ids and a grid that is already there are not planned again', () => {
+  const doc = waterLevelCatalog();
+  assert.deepEqual(planCompanions(manifestOf(cur('A'), wl('A')), doc, []), []);
+  assert.deepEqual(planCompanions(manifestOf(cur('A')), doc, ['cur-wl:A:forecast']), []);
+  // Grid already installed: only the water level is planned.
+  assert.deepEqual(ids(planCompanions(manifestOf(cur('B'), grid()), doc, [])), ['cur-wl:B']);
+  // Declined water level: its grid is not planned for it either.
+  assert.deepEqual(planCompanions(manifestOf(cur('B')), doc, ['cur-wl:B:forecast']), []);
+});
+
+test('planCompanions: a manually installed water level without its grid pulls the grid, whatever its origin; the switch is not involved', () => {
+  const doc = waterLevelCatalog();
+  const plan = planCompanions(manifestOf(wl('B')), doc, []);
+  assert.deepEqual(ids(plan), ['sep-grids:B_native_to_lat.grb2']);
+  assert.equal(plan[0].origin, 'dependency');
+  assert.deepEqual(planCompanions(manifestOf(wl('B'), grid()), doc, []), []);
+  assert.deepEqual(planCompanions(manifestOf(wl('A')), doc, []), [], 'a directly eligible file needs no grid');
+  // The catalog lost the file: nothing to plan.
+  assert.deepEqual(planCompanions(manifestOf(wl('Q')), doc, []), []);
+});
+
+test('planCompanions only looks at grib2 currents installs with a region and the catalog links', () => {
+  const doc = waterLevelCatalog();
+  const other = cur('A', 'forecast', { catalogSourceId: 'someone-else', id: 'someone-else:A:forecast' });
+  assert.deepEqual(planCompanions(manifestOf(other), doc, []), []);
+  const utcef: ManifestInstall = { ...cur('A'), type: 'utcef', id: 'u' };
+  assert.deepEqual(planCompanions(manifestOf(utcef), doc, []), []);
+  const noRegion: ManifestInstall = { ...cur('A'), regionId: undefined };
+  assert.deepEqual(planCompanions(manifestOf(noRegion), doc, []), []);
+});
+
+// ── planCascade ──
+
+test('planCascade: the last currents install of a region takes its companion, never a user install', () => {
+  const doc = waterLevelCatalog();
+  const m = manifestOf(cur('A'), wl('A', { origin: 'companion' }));
+  assert.deepEqual(planCascade(m, 'cur-grib:A:forecast', doc), { remove: ['cur-wl:A:forecast'], decline: [] });
+  const user = manifestOf(cur('A'), wl('A'));
+  assert.deepEqual(planCascade(user, 'cur-grib:A:forecast', doc), { remove: [], decline: [] });
+});
+
+test("planCascade: deleting A's nowcast while its forecast stays keeps the companion", () => {
+  const doc = waterLevelCatalog();
+  const m = manifestOf(cur('A'), cur('A', 'nowcast'), wl('A', { origin: 'companion' }));
+  assert.deepEqual(planCascade(m, 'cur-grib:A:nowcast', doc), { remove: [], decline: [] });
+  assert.deepEqual(planCascade(m, 'cur-grib:A:forecast', doc), { remove: [], decline: [] });
+});
+
+test("planCascade: another region's currents install does not take a companion", () => {
+  const doc = waterLevelCatalog();
+  const m = manifestOf(cur('A'), cur('B'), wl('B', { origin: 'companion' }));
+  assert.deepEqual(planCascade(m, 'cur-grib:A:forecast', doc), { remove: [], decline: [] });
+});
+
+test('planCascade: without the catalog link the companion is kept, never guessed', () => {
+  const m = manifestOf(cur('A'), wl('A', { origin: 'companion' }));
+  assert.deepEqual(planCascade(m, 'cur-grib:A:forecast', null), { remove: [], decline: [] });
+  const raw = rawCatalogFixture('catalog-1.1.0-waterlevel.json');
+  raw.sources[1].files = raw.sources[1].files.filter((f: any) => f.region_id !== 'A'); // the link is gone
+  const doc = validateCatalogDocument(raw).document;
+  assert.deepEqual(planCascade(m, 'cur-grib:A:forecast', doc), { remove: [], decline: [] });
+});
+
+test('planCascade: a grid goes with the last water-level install that lists it, not before', () => {
+  const doc = waterLevelCatalog();
+  const g = grid({ origin: 'dependency' });
+  // Two water-level installs share the grid (a second one is by hand and lists it too).
+  const two = manifestOf(
+    cur('B'),
+    wl('B', { origin: 'companion', datumDeps: [GRID_B] }),
+    wl('B2', { id: 'cur-wl:B2:forecast', datumDeps: [GRID_B] }),
+    g,
+  );
+  assert.deepEqual(planCascade(two, 'cur-grib:B:forecast', doc), { remove: ['cur-wl:B:forecast'], decline: [] });
+  const one = manifestOf(cur('B'), wl('B', { origin: 'companion', datumDeps: [GRID_B] }), g);
+  assert.deepEqual(planCascade(one, 'cur-grib:B:forecast', doc), { remove: ['cur-wl:B:forecast', GRID_B], decline: [] });
+  // Deleting the user's own water-level install frees the grid too.
+  const mine = manifestOf(wl('B', { datumDeps: [GRID_B] }), g);
+  assert.deepEqual(planCascade(mine, 'cur-wl:B:forecast', doc), { remove: [GRID_B], decline: [] });
+  // A grid the user installed (no origin) stays.
+  assert.deepEqual(planCascade(manifestOf(wl('B', { datumDeps: [GRID_B] }), grid()), 'cur-wl:B:forecast', doc), {
+    remove: [],
+    decline: [],
+  });
+});
+
+test('planCascade: deleting a companion by hand declines it; a user install is not declined; an unknown id plans nothing', () => {
+  const doc = waterLevelCatalog();
+  assert.deepEqual(planCascade(manifestOf(cur('A'), wl('A', { origin: 'companion' })), 'cur-wl:A:forecast', doc), {
+    remove: [],
+    decline: ['cur-wl:A:forecast'],
+  });
+  assert.deepEqual(planCascade(manifestOf(cur('A'), wl('A')), 'cur-wl:A:forecast', doc), { remove: [], decline: [] });
+  assert.deepEqual(planCascade(manifestOf(cur('A')), 'nope', doc), { remove: [], decline: [] });
+});
+
+// ── glue ──
+
+function fakeEngine() {
+  const started: Array<{ sourceId: string; selector?: FileSelector; origin?: string }> = [];
+  const engine: DownloadEngine = {
+    start: (sourceId, selector, options) => {
+      started.push({ sourceId, selector, origin: options?.origin });
+      return { id: `j${started.length}`, catalogSourceId: sourceId, state: 'queued', bytes: 0, totalBytes: null } as DownloadJob;
+    },
+    get: () => undefined,
+    list: () => [],
+    cancel: () => {},
+    onUpdate: () => () => {},
+    onAnyDone: () => () => {},
+    hasInFlight: (sourceId, selector) => started.some((s) => s.sourceId === sourceId && selectorsOverlap(s.selector, selector)),
+  };
+  return { engine, started };
+}
+
+function harness(...installs: ManifestInstall[]) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'signalk-tidal-wl-companions-'));
+  const manifestPath = path.join(root, 'install-manifest.json');
+  writeManifestAtomic(manifestPath, manifestOf(...installs));
+  const { engine, started } = fakeEngine();
+  return { root, manifestPath, started, deps: { catalog: fakeCatalog(waterLevelCatalog()), downloads: engine, manifestPath } };
+}
+
+const done = (sourceId: string, resultInstallId: string): DownloadJob => ({
+  id: 'j',
+  catalogSourceId: sourceId,
+  state: 'done',
+  bytes: 1,
+  totalBytes: 1,
+  resultInstallId,
+});
+
+test('switch off: a finished currents download queues nothing and reads nothing but the switch', () => {
+  const { deps, started } = harness(cur('A'));
+  let manifestReads = 0;
+  const reading = {
+    ...deps,
+    get manifestPath() {
+      manifestReads++;
+      return deps.manifestPath;
+    },
+  };
+  onDownloadDone(
+    reading,
+    done('cur-grib', 'cur-grib:A:forecast'),
+    () => ({ includeWaterLevel: false, declined: [] }),
+    () => {},
+  );
+  assert.deepEqual(started, []);
+  assert.equal(manifestReads, 0);
+});
+
+test('switch on: a finished currents download starts its water level; B also starts its grid, after it; C starts nothing', () => {
+  const settings = () => ({ includeWaterLevel: true, declined: [] as string[] });
+  const a = harness(cur('A'));
+  onDownloadDone(a.deps, done('cur-grib', 'cur-grib:A:forecast'), settings, () => {});
+  assert.deepEqual(a.started, [
+    { sourceId: 'cur-wl', selector: { region_id: 'A', type: 'forecast', variant: undefined }, origin: 'companion' },
+  ]);
+
+  const b = harness(cur('B'));
+  onDownloadDone(b.deps, done('cur-grib', 'cur-grib:B:forecast'), settings, () => {});
+  assert.deepEqual(
+    b.started.map((s) => [s.sourceId, s.origin]),
+    [
+      ['cur-wl', 'companion'],
+      ['sep-grids', 'dependency'],
+    ],
+  );
+  assert.deepEqual(b.started[1].selector, { filename: 'B_native_to_lat.grb2' });
+
+  const c = harness(cur('C'));
+  onDownloadDone(c.deps, done('cur-grib', 'cur-grib:C:forecast'), settings, () => {});
+  assert.deepEqual(c.started, []);
+});
+
+test('switch on: nothing is queued twice while a job is in flight, and a second finished currents job adds nothing', () => {
+  const settings = () => ({ includeWaterLevel: true, declined: [] as string[] });
+  const h = harness(cur('A'), cur('A', 'nowcast'));
+  onDownloadDone(h.deps, done('cur-grib', 'cur-grib:A:forecast'), settings, () => {});
+  onDownloadDone(h.deps, done('cur-grib', 'cur-grib:A:nowcast'), settings, () => {});
+  assert.equal(h.started.length, 1);
+});
+
+test('a finished currents job clears the declined companion ids of its region (switch on) and plans with the cleared list', () => {
+  const h = harness(cur('A'), cur('B'));
+  const cleared: string[] = [];
+  onDownloadDone(
+    h.deps,
+    done('cur-grib', 'cur-grib:A:forecast'),
+    () => ({ includeWaterLevel: true, declined: ['cur-wl:A:forecast', 'cur-wl:B:forecast'] }),
+    (id) => cleared.push(id),
+  );
+  assert.deepEqual(cleared, ['cur-wl:A:forecast'], 'only the region that was just (re)installed');
+  assert.deepEqual(ids(h.started.map((s) => ({ sourceId: s.sourceId, selector: s.selector! }))), ['cur-wl:A']);
+});
+
+test('a failed job and jobs of other types do nothing', () => {
+  const settings = () => ({ includeWaterLevel: true, declined: [] as string[] });
+  const h = harness(cur('A'));
+  onDownloadDone(h.deps, { ...done('cur-grib', 'x'), state: 'error' }, settings, () => {});
+  onDownloadDone(h.deps, done('unknown-source', 'x'), settings, () => {});
+  assert.deepEqual(h.started, []);
+});
+
+test('a finished water-level job records datumDeps when the grid was already installed (no job) and starts the grid when it is missing, with the switch off', () => {
+  const off = () => ({ includeWaterLevel: false, declined: [] as string[] });
+  const have = harness(wl('B'), grid());
+  onDownloadDone(have.deps, done('cur-wl', 'cur-wl:B:forecast'), off, () => {});
+  assert.deepEqual(have.started, []);
+  assert.deepEqual(readManifest(have.manifestPath).installs.find((i) => i.id === 'cur-wl:B:forecast')!.datumDeps, [GRID_B]);
+
+  const missing = harness(wl('B'));
+  onDownloadDone(missing.deps, done('cur-wl', 'cur-wl:B:forecast'), off, () => {});
+  assert.deepEqual(missing.started, [{ sourceId: 'sep-grids', selector: { filename: 'B_native_to_lat.grb2' }, origin: 'dependency' }]);
+  assert.deepEqual(readManifest(missing.manifestPath).installs[0].datumDeps, [GRID_B]);
+
+  // A directly eligible file has no grid and no datumDeps.
+  const direct = harness(wl('A'));
+  onDownloadDone(direct.deps, done('cur-wl', 'cur-wl:A:forecast'), off, () => {});
+  assert.deepEqual(direct.started, []);
+  assert.equal(readManifest(direct.manifestPath).installs[0].datumDeps, undefined);
+});
+
+test('startPlannedCompanions (the one-off catch-up) starts only companions and respects declined', () => {
+  const h = harness(cur('A'), cur('B'));
+  const started = startPlannedCompanions(h.deps, ['cur-wl:A:forecast']);
+  assert.deepEqual(started, ['cur-wl:B:forecast', GRID_B]);
+  assert.deepEqual(startPlannedCompanions(h.deps, ['cur-wl:A:forecast']), [], 'in flight: no duplicates');
+});
