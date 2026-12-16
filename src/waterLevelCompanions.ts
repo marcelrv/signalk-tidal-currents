@@ -278,7 +278,7 @@ export function installStillNeeded(manifest: InstallManifest, doc: CatalogDocume
 }
 
 /** Does this water-level install list the grid, or resolve to it through the catalog? */
-function waterLevelUsesGrid(w: ManifestInstall, gridId: string, doc: CatalogDocument | null): boolean {
+export function waterLevelUsesGrid(w: ManifestInstall, gridId: string, doc: CatalogDocument | null): boolean {
   if (w.datumDeps?.includes(gridId)) return true;
   const found = doc ? catalogFileOf(doc, w) : null;
   const via = found ? companionEligibility(found.source, found.file, doc!).via : undefined;

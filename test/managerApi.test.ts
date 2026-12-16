@@ -1346,3 +1346,12 @@ test('DELETE cascade: a companion whose file will not go stays tracked, is repor
     ['cur-wl:B:forecast', 'sep-grids:B_native_to_lat.grb2'],
   );
 });
+
+test('DELETE cascade: a grid the retained companion resolves to through the catalog (no recorded datumDeps) is kept too', async () => {
+  const h = wlHarness([curI('B'), wlI('B', { origin: 'companion' }), gridI({ origin: 'dependency' })]);
+  fs.rmSync(path.join(h.dataDir, 'waterlevel/B/f.grb2'));
+  fs.mkdirSync(path.join(h.dataDir, 'waterlevel/B/f.grb2'));
+  const res = await h.call('DELETE', '/datasets/:id', { params: { id: 'cur-grib:B:forecast' } });
+  assert.deepEqual(res.body, { ok: true, failed: ['cur-wl:B:forecast'] });
+  assert.ok(readManifest(h.manifestPath).installs.some((i) => i.id === 'sep-grids:B_native_to_lat.grb2'));
+});

@@ -28,6 +28,7 @@ import {
   companionEligibility,
   planCascade,
   selectedTemplateInstallId,
+  waterLevelUsesGrid,
 } from './waterLevelCompanions.js';
 import { WATERLEVEL_DIR } from './waterLevelDatum.js';
 
@@ -507,20 +508,27 @@ export function registerManagerRoutes(
       let next = removeInstall(manifest, id);
       const removed: string[] = [];
       const failed: string[] = [];
-      const keptGrids = new Set<string>();
-      for (const extraId of cascade.remove) {
-        const extra = manifest.installs.find((i) => i.id === extraId);
-        if (!extra) continue;
-        // A grid whose water level could not be removed is still in use.
-        if (keptGrids.has(extraId)) continue;
+      const doc = mgr.catalog.get().document;
+      // Water levels first, grids after: a grid is judged against the installs that
+      // REMAIN (a water level that would not go keeps the grid it lists, or resolves
+      // to in today's catalog).
+      const extras = cascade.remove.flatMap((extraId) => manifest.installs.filter((i) => i.id === extraId));
+      const ordered = [
+        ...extras.filter((e) => e.type !== 'grib2-datum-separation'),
+        ...extras.filter((e) => e.type === 'grib2-datum-separation'),
+      ];
+      for (const extra of ordered) {
+        if (extra.type === 'grib2-datum-separation') {
+          const inUse = next.installs.some((u) => u.type === 'grib2-waterlevel' && waterLevelUsesGrid(u, extra.id, doc));
+          if (inUse) continue;
+        }
         const extraTargets = extra.files.map((f) => path.join(mgr.dataDir, f)).filter((t) => isWithinManagedDir(t, mgr.dataDir));
         if (extraTargets.length !== extra.files.length || unlinkAll(extraTargets)) {
-          failed.push(extraId); // never delete outside the managed directory; or a file would not go: keep it tracked
-          for (const dep of extra.datumDeps ?? []) keptGrids.add(dep);
+          failed.push(extra.id); // never delete outside the managed directory; or a file would not go: keep it tracked
           continue;
         }
-        next = removeInstall(next, extraId);
-        removed.push(extraId);
+        next = removeInstall(next, extra.id);
+        removed.push(extra.id);
       }
       writeManifestAtomic(mgr.manifestPath, next);
       for (const declinedId of cascade.decline) mgr.autoDownload.decline(declinedId);

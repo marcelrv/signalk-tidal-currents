@@ -186,7 +186,7 @@ function isCatalogFile(v: any): v is CatalogFile {
       Array.isArray(v.cycle_hours)
     );
   }
-  return typeof v.filename === 'string' && Number.isFinite(v.size_bytes);
+  return typeof v.filename === 'string' && Number.isFinite(v.size_bytes) && v.size_bytes >= 0;
 }
 
 const SOURCE_TYPES: ReadonlySet<string> = new Set(['harmonic', 'grib2', 'utcef', 'grib2-waterlevel', 'grib2-datum-separation']);

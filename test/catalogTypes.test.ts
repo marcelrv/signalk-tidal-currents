@@ -322,3 +322,20 @@ test('tolerates a source missing url on a static file (real-world catalog gap)',
   assert.equal((document.sources[0].files[0] as StaticCatalogFile).url, undefined);
   assert.equal(warnings.length, 0);
 });
+
+test('a static file with a negative size_bytes is dropped with a warning; zero stays valid', () => {
+  const raw = rawCatalogFixture('catalog-1.1.0-waterlevel.json');
+  const sep = raw.sources[2];
+  sep.files = [sep.files[0], { ...sep.files[1], size_bytes: -1 }, { ...sep.files[1], filename: 'zero.grb2', size_bytes: 0 }];
+  const { document, warnings } = validateCatalogDocument(raw);
+  assert.deepEqual(
+    (document.sources[2].files as any[]).map((f) => f.filename),
+    [sep.files[0].filename, 'zero.grb2'],
+  );
+  assert.ok(warnings.some((w) => /sep-grids/.test(w)));
+  // The same rule for an ordinary static source.
+  const cur = validateCatalogDocument(
+    validDoc([{ ...rawCatalogFixture('catalog-1.0.0-currents.json').sources[0], files: [staticFile({ size_bytes: -5 })] }]),
+  );
+  assert.equal(cur.document.sources[0].files.length, 0);
+});
