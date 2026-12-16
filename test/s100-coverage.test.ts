@@ -208,6 +208,27 @@ test('coverage: datasets outside the box are left out; a crossing box keeps sour
   assert.deepEqual(ids(await cover(state, '-180,-90,180,90')).sort(), ['EAST', 'FAR', 'NEAR']);
 });
 
+test('coverage: extent rounding is outward, so a positive-width arc never collapses at the antimeridian', () => {
+  // 8e-7 degrees apart across +-180: rounding each to the nearest 1e-6 would give west 180, east -180 (the same meridian, empty).
+  const tiny = unionArcs([
+    { start: 179.9999996, width: 0 },
+    { start: -179.9999996, width: 0 },
+  ]);
+  assert.deepEqual(tiny, { west: 179.999999, east: -179.999999 });
+  assert.ok(tiny!.west > tiny!.east, 'still a crossing arc with positive width');
+  // Away from the antimeridian: west down, east up; exact 6-decimal values are unchanged.
+  assert.deepEqual(
+    unionArcs([
+      { start: 10.0000004, width: 0 },
+      { start: 10.0000014, width: 0 },
+    ]),
+    { west: 10, east: 10.000002 },
+  );
+  assert.deepEqual(unionArcs([{ start: 4.35, width: 0.7 }]), { west: 4.35, east: 5.05 });
+  // One longitude (one station, or several on the same meridian) keeps its single value, 180 on the antimeridian.
+  assert.deepEqual(unionArcs([{ start: -180, width: 0 }]), { west: 180, east: 180 });
+});
+
 test('coverage: unionArcs picks the smallest arc, whatever the frame', () => {
   assert.equal(unionArcs([]), null, 'no arcs: nothing to span, not the whole world');
   assert.deepEqual(unionArcs([{ start: 170, width: 20 }]), { west: 170, east: -170 });

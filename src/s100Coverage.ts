@@ -149,6 +149,13 @@ export interface CoverageOptions {
 // ── Small helpers ──
 
 const round6 = (x: number): number => Math.round(x * 1e6) / 1e6;
+/**
+ * Outward rounding at 1e-6 degrees (west down, east up): a positive-width arc never shrinks or collapses when it is
+ * rounded (stations at 179.9999996 and -179.9999996 are 8e-7 degrees apart, not the same meridian). A value within
+ * 1e-10 of a 1e-6 step counts as on it, so 4.35 stays 4.35 whatever its binary form.
+ */
+const floor6 = (x: number): number => Math.floor(x * 1e6 + 1e-4) / 1e6;
+const ceil6 = (x: number): number => Math.ceil(x * 1e6 - 1e-4) / 1e6;
 const mod360 = (x: number): number => ((x % 360) + 360) % 360;
 
 const sha = (s: string): string => crypto.createHash('sha1').update(s).digest('hex').slice(0, 16);
@@ -208,10 +215,10 @@ export function unionArcs(arcs: ReadonlyArray<{ start: number; width: number }>)
     const x = normalizeLon(startAt);
     return { west: round6(x === -180 ? 180 : x), east: round6(x === -180 ? 180 : x) };
   }
-  const west = normalizeLon(startAt);
-  let east = normalizeLon(startAt + width);
-  if (east === -180) east = 180;
-  return { west: round6(west), east: round6(east) };
+  const west = floor6(normalizeLon(startAt));
+  let east = ceil6(normalizeLon(startAt + width));
+  if (east <= -180) east = 180;
+  return { west, east };
 }
 
 /** Distinct intervals (ms) between consecutive times of each list, ascending. */
