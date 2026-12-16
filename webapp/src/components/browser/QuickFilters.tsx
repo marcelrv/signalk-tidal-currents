@@ -111,7 +111,8 @@ export function QuickFilters({ availableTags }: { availableTags: string[] }) {
           </button>
         </>
       )}
-      {availableTags.length > 0 && (
+      {/* Stay while a tag filter is active: with the type filter changed it may be the only way to clear it. */}
+      {(availableTags.length > 0 || filters.tags.size > 0) && (
         <>
           <span aria-hidden className="mx-0.5 h-5 w-px shrink-0 bg-border" />
           <button
@@ -143,7 +144,7 @@ export function QuickFilters({ availableTags }: { availableTags: string[] }) {
       {tagsOpen && (
         <Modal title="Filter by tag" onClose={() => setTagsOpen(false)}>
           <div className="flex flex-wrap gap-2 pb-2 pt-1">
-            {availableTags.map((tag) => {
+            {[...new Set([...availableTags, ...filters.tags])].sort().map((tag) => {
               const active = filters.tags.has(tag);
               return (
                 <button

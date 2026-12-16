@@ -59,7 +59,7 @@ export function DownloadButton({
     setError(null);
     try {
       // An Update of an installed dataset is a refresh: it must not turn a companion into the user's own install.
-      await startDownload(source.id, selector, status === 'update-available' ? { refresh: true } : undefined);
+      await startDownload(source.id, selector, status === 'update-available' || status === 'error' ? { refresh: true } : undefined);
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     }

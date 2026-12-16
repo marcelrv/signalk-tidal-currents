@@ -50,6 +50,7 @@ export function datumBadge(s104: S104Eligibility | undefined): DatumBadge | null
     if (s104.datum === 'model_native') return { text: 'Model level, not chart datum', tone: 'caution', title: s104.reason };
     return { text: 'Chart datum, not yet S-104 (no S-100 code)', tone: 'caution', title: s104.reason };
   }
+  if (s104.via?.toDatum === 'msl') return { text: 'S-104 via conversion (MSL, not chart datum)', tone: 'caution' };
   if (s104.via) return { text: `S-104 ready via conversion → ${datumLabel(s104.via.toDatum)}`, tone: 'ok' };
   if (s104.datum === 'msl') return { text: 'S-104 (MSL, not chart datum)', tone: 'caution' };
   return { text: `S-104 ready · ${datumLabel(s104.datum)}`, tone: 'ok' };
