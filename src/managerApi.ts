@@ -539,7 +539,7 @@ export function registerManagerRoutes(
     }
     const selector: FileSelector = { region_id: body.region_id, type: body.type, variant: body.variant, filename: body.filename };
     try {
-      const job = mgr.downloads.start(body.sourceId, selector);
+      const job = mgr.downloads.start(body.sourceId, selector, { origin: 'user' });
       res.json(job);
     } catch (e) {
       res.status(404).json({ error: e instanceof Error ? e.message : String(e) });

@@ -29,7 +29,12 @@ export function computeInstallStatus(install: ManifestInstall, source: CatalogSo
   if (!filesExist || !source) return { status };
 
   if (source.update_check.method === 'sha256' && install.sha256) {
-    const staticFile = source.files.find((f): f is StaticCatalogFile => !isTemplateFile(f) && !!f.sha256);
+    // A per-file install is judged against ITS OWN catalog file: a source with
+    // several static files has one hash per file, and the first one is not it.
+    const staticFile = source.files.find(
+      (f): f is StaticCatalogFile =>
+        !isTemplateFile(f) && !!f.sha256 && (install.filename === undefined || f.filename === install.filename),
+    );
     if (staticFile && staticFile.sha256 !== install.sha256) status = 'update-available';
     return { status };
   }

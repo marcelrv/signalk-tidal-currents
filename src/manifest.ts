@@ -16,6 +16,9 @@ import type { SourceType } from './priority.js';
 
 export const MANIFEST_VERSION = 1;
 
+/** Who owns an install: the user (absent field), the water-level planner for a currents region ('companion'), or a separation grid a water-level install needs ('dependency'). */
+export type InstallOrigin = 'user' | 'companion' | 'dependency';
+
 export interface ManifestInstall {
   /** Stable id for this install: usually catalogSourceId, or `${catalogSourceId}:${region_id}` for a template multi-file install. */
   id: string;
@@ -47,6 +50,12 @@ export interface ManifestInstall {
   variant?: string;
   /** Auto-download opt-out: `false` = never re-downloaded automatically; absent or `true` = included while auto-download is on (see `autoDownload.ts`). Only meaningful for manifest-tracked installs (not orphans), since it drives `runAutoUpdateSweep`'s re-download decision. */
   autoUpdate?: boolean;
+  /** Absent = 'user'. Only 'companion'/'dependency' are ever written. */
+  origin?: InstallOrigin;
+  /** Water-level installs: install ids of the separation grids they use, recorded even when the grid was already installed. */
+  datumDeps?: string[];
+  /** Per-file static installs (a separation grid, id `${catalogSourceId}:${filename}`): the catalog file this install holds, which the sha256 status compares against. */
+  filename?: string;
 }
 
 /** True for the two 1.1.0 types that live under `waterlevel/` and never take part in the currents stack. */

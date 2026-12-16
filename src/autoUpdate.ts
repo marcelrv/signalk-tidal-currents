@@ -22,7 +22,7 @@ import * as path from 'path';
 
 import { CatalogClient } from './catalog.js';
 import { computeInstallStatus } from './datasetStatus.js';
-import { DownloadEngine } from './downloads.js';
+import { DownloadEngine, FileSelector } from './downloads.js';
 import { ManifestInstall, readManifest } from './manifest.js';
 import { statStorage } from './storage.js';
 
@@ -42,6 +42,11 @@ export interface AutoUpdateResult {
   skippedInFlight: string[];
   /** Skipped because starting it would push disk usage past the 90% threshold. */
   skippedDiskFull: string[];
+}
+
+/** The selector that re-selects the catalog file an install was made from (`filename` only for per-file static installs). */
+function selectorOf(install: ManifestInstall): FileSelector {
+  return { region_id: install.regionId, type: install.fileType, variant: install.variant, filename: install.filename };
 }
 
 function filesExist(install: ManifestInstall, dataDir: string): boolean {
@@ -75,9 +80,7 @@ export async function runAutoUpdateSweep(deps: AutoUpdateDeps, isCancelled: () =
     // Variant-aware: a nowcast job in flight for `bsh_currents` must not
     // block its sibling forecast+24h/+48h variants of the SAME source, which
     // are separate files with their own stale status.
-    if (
-      deps.downloads.hasInFlight(install.catalogSourceId, { region_id: install.regionId, type: install.fileType, variant: install.variant })
-    ) {
+    if (deps.downloads.hasInFlight(install.catalogSourceId, selectorOf(install))) {
       result.skippedInFlight.push(install.id);
       continue;
     }
@@ -89,7 +92,7 @@ export async function runAutoUpdateSweep(deps: AutoUpdateDeps, isCancelled: () =
       }
     }
     try {
-      deps.downloads.start(install.catalogSourceId, { region_id: install.regionId, type: install.fileType, variant: install.variant });
+      deps.downloads.start(install.catalogSourceId, selectorOf(install));
       result.started.push(install.id);
       if (projectedUsedBytes !== null) projectedUsedBytes += install.size_bytes;
     } catch {

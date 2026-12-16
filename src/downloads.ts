@@ -19,8 +19,9 @@ import * as path from 'path';
 import { Client as FtpClient } from 'basic-ftp';
 
 import { CatalogClient } from './catalog.js';
+import { WATERLEVEL_DIR } from './waterLevelDatum.js';
 import { CatalogFile, CatalogSource, CatalogSourceType, StaticCatalogFile, TemplateCatalogFile, isTemplateFile } from './catalogTypes.js';
-import { ManifestInstall, readManifest, upsertInstall, writeManifestAtomic } from './manifest.js';
+import { InstallOrigin, ManifestInstall, readManifest, upsertInstall, writeManifestAtomic } from './manifest.js';
 
 /**
  * A re-download (manual or auto-download) replaces the install entry with the
@@ -30,7 +31,32 @@ import { ManifestInstall, readManifest, upsertInstall, writeManifestAtomic } fro
  */
 function keepAutoUpdateChoice(installs: ManifestInstall[], install: ManifestInstall): ManifestInstall {
   const previous = installs.find((i) => i.id === install.id);
-  return previous?.autoUpdate === undefined ? install : { ...install, autoUpdate: previous.autoUpdate };
+  if (!previous) return install;
+  const kept: ManifestInstall = { ...install };
+  if (previous.autoUpdate !== undefined) kept.autoUpdate = previous.autoUpdate;
+  // Ownership and the grids a water-level install uses are not properties of
+  // the downloaded file either. The origin is NOT demoted here: an install
+  // the user owns (no origin) stays theirs when an automatic job refreshes
+  // it, see `resolveOrigin`.
+  if (previous.datumDeps !== undefined) kept.datumDeps = previous.datumDeps;
+  return kept;
+}
+
+/**
+ * Origin a finished job records. `requested` is what the caller asked for:
+ * undefined = a refresh (sweep) that keeps whatever is there, 'user' = a manual
+ * download (promotes a companion/dependency to the user's own), else the
+ * origin of an automatically started job. An install the user already owns is
+ * never turned into a companion/dependency by an automatic job. 'user' is
+ * stored as an absent field, so manifests of users who never opt in stay as
+ * they are.
+ */
+function resolveOrigin(previous: ManifestInstall | undefined, requested: InstallOrigin | undefined): InstallOrigin | undefined {
+  const previousOrigin = previous?.origin;
+  if (requested === undefined) return previousOrigin;
+  if (requested === 'user') return undefined;
+  if (previous && previousOrigin === undefined) return undefined;
+  return requested;
 }
 
 export type DownloadJobState = 'queued' | 'active' | 'done' | 'error';
@@ -54,6 +80,7 @@ export interface FileSelector {
   type?: 'forecast' | 'nowcast';
   /** Disambiguates when region_id + type alone still resolve to more than one file (e.g. BSH's separate +24h/+48h/+72h forecast-day files, all type "forecast" under the same region_id). */
   variant?: string;
+  /** Static files: the one file to install (per-file install for `grib2-datum-separation`, see `runJob`). */
   filename?: string;
 }
 
@@ -67,7 +94,12 @@ export interface DownloadEngineOptions {
 }
 
 export interface DownloadEngine {
-  start(sourceId: string, fileSelector?: FileSelector): DownloadJob;
+  /**
+   * `options.origin`: who asked. Omitted = a refresh that keeps the install's
+   * origin (a first install then counts as the user's own); 'user' = a manual
+   * download; 'companion' / 'dependency' = started by the water-level planner.
+   */
+  start(sourceId: string, fileSelector?: FileSelector, options?: { origin?: InstallOrigin }): DownloadJob;
   get(id: string): DownloadJob | undefined;
   list(): DownloadJob[];
   cancel(id: string): void;
@@ -108,6 +140,10 @@ const PROGRESS_EMIT_THROTTLE_MS = 200;
  */
 function subdirForType(type: CatalogSourceType): string {
   if (type === 'grib2') return 'grib';
+  // Water level never goes under grib/: the currents loader would decode it.
+  // Template files get `waterlevel/<region>/` like grib/ does, separation grids `waterlevel/datum/`.
+  if (type === 'grib2-waterlevel') return WATERLEVEL_DIR;
+  if (type === 'grib2-datum-separation') return `${WATERLEVEL_DIR}/datum`;
   if (type === 'utcef') return 'utcef';
   return 'harmonic';
 }
@@ -235,6 +271,12 @@ function fillTemplate(template: string, ymd: string, hh: string, forecastHour: n
  */
 function pickFile(source: CatalogSource, selector?: FileSelector): CatalogFile {
   const templateFiles = source.files.filter(isTemplateFile);
+  if (source.type === 'grib2-datum-separation') {
+    // One grid per region: always installed per file, never as a bundle.
+    const name = selector?.filename;
+    if (!name) throw new Error(`source "${source.id}" holds one grid per region — a filename selector is required`);
+    if (name.includes('\\') || name.startsWith('/') || name.split('/').includes('..')) throw new Error(`invalid filename "${name}"`);
+  }
   if (selector?.filename) {
     const f = source.files.find((f) => !isTemplateFile(f) && f.filename === selector.filename);
     if (!f) throw new Error(`no file named "${selector.filename}" in source "${source.id}"`);
@@ -277,6 +319,7 @@ export function selectorsOverlap(a: FileSelector | undefined, b: FileSelector | 
   if (a?.region_id !== undefined && b?.region_id !== undefined && a.region_id !== b.region_id) return false;
   if (a?.type !== undefined && b?.type !== undefined && a.type !== b.type) return false;
   if (a?.variant !== undefined && b?.variant !== undefined && a.variant !== b.variant) return false;
+  if (a?.filename !== undefined && b?.filename !== undefined && a.filename !== b.filename) return false;
   return true;
 }
 
@@ -409,6 +452,7 @@ export function createDownloadEngine(opts: DownloadEngineOptions): DownloadEngin
   const jobs = new Map<string, DownloadJob>();
   const abortControllers = new Map<string, AbortController>();
   const selectors = new Map<string, FileSelector | undefined>();
+  const origins = new Map<string, InstallOrigin | undefined>();
   const queue: string[] = [];
   let processing = false;
 
@@ -440,8 +484,14 @@ export function createDownloadEngine(opts: DownloadEngineOptions): DownloadEngin
     const subdir = subdirForType(source.type);
     const controller = abortControllers.get(job.id)!;
 
-    const staticFiles = source.files.filter((f): f is StaticCatalogFile => !isTemplateFile(f));
-    if (staticFiles.length === source.files.length) {
+    const allStaticFiles = source.files.filter((f): f is StaticCatalogFile => !isTemplateFile(f));
+    if (allStaticFiles.length === source.files.length) {
+      // A datum-separation source is installed one grid at a time (its files
+      // are per region, a user wants only the ones a water-level file needs).
+      const perFile = source.type === 'grib2-datum-separation';
+      const wanted = perFile ? allStaticFiles.find((f) => f.filename === selectors.get(job.id)?.filename) : undefined;
+      if (perFile && !wanted) throw new Error(`no file named "${selectors.get(job.id)?.filename}" in source "${source.id}"`);
+      const staticFiles = wanted ? [wanted] : allStaticFiles;
       // Static-file source: download every matching file (normally exactly
       // one, but a source could list several — e.g. a HARMONIC + .IDX pair).
       // A single sha256 is only meaningful when there's exactly one file.
@@ -494,7 +544,7 @@ export function createDownloadEngine(opts: DownloadEngineOptions): DownloadEngin
         if (staticFiles.length === 1 && file.sha256) sha256 = result.sha256;
       }
       const install: ManifestInstall = {
-        id: source.id,
+        id: wanted ? `${source.id}:${wanted.filename}` : source.id,
         catalogSourceId: source.id,
         type: source.type,
         files: names,
@@ -502,7 +552,14 @@ export function createDownloadEngine(opts: DownloadEngineOptions): DownloadEngin
         size_bytes: sizeBytes,
         downloaded_at: new Date().toISOString(),
       };
+      // The file name is what the sha256 status compares against (a source holds one hash per file).
+      if (wanted) install.filename = wanted.filename;
       const manifest = readManifest(opts.manifestPath);
+      const origin = resolveOrigin(
+        manifest.installs.find((i) => i.id === install.id),
+        origins.get(job.id),
+      );
+      if (origin) install.origin = origin;
       writeManifestAtomic(opts.manifestPath, upsertInstall(manifest, keepAutoUpdateChoice(manifest.installs, install)));
       job.resultInstallId = install.id;
       return;
@@ -656,6 +713,8 @@ export function createDownloadEngine(opts: DownloadEngineOptions): DownloadEngin
     // as an orphan (`orphan:grib:...`) the user had to notice and delete by
     // hand.
     const previousInstall = manifest.installs.find((i) => i.id === install.id);
+    const origin = resolveOrigin(previousInstall, origins.get(job.id));
+    if (origin) install.origin = origin;
     writeManifestAtomic(opts.manifestPath, upsertInstall(manifest, keepAutoUpdateChoice(manifest.installs, install)));
     job.resultInstallId = install.id;
 
@@ -692,6 +751,7 @@ export function createDownloadEngine(opts: DownloadEngineOptions): DownloadEngin
           job.finishedAt = new Date().toISOString();
           abortControllers.delete(id);
           selectors.delete(id);
+          origins.delete(id);
           notify(job);
         }
       }
@@ -704,7 +764,7 @@ export function createDownloadEngine(opts: DownloadEngineOptions): DownloadEngin
   }
 
   return {
-    start(sourceId: string, fileSelector?: FileSelector): DownloadJob {
+    start(sourceId: string, fileSelector?: FileSelector, options?: { origin?: InstallOrigin }): DownloadJob {
       const document = opts.catalog.get().document;
       const source = document?.sources.find((s) => s.id === sourceId);
       if (!source) throw new Error(`unknown catalog source: ${sourceId}`);
@@ -715,6 +775,7 @@ export function createDownloadEngine(opts: DownloadEngineOptions): DownloadEngin
       jobs.set(id, job);
       abortControllers.set(id, new AbortController());
       selectors.set(id, fileSelector);
+      origins.set(id, options?.origin);
       queue.push(id);
       processQueue();
       return job;
