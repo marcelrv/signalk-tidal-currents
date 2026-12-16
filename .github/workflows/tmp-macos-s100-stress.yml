@@ -35,12 +35,12 @@ jobs:
             start=$(date +%s)
             node --test --test-reporter=tap dist-test/s100-writer.test.js > run.log 2>&1 &
             pid=$!
-            ( sleep 150; if kill -0 $pid 2>/dev/null; then echo "WATCHDOG: run $i still alive after 150 s"; ps -o pid,ppid,stat,etime,command -A | grep -i node | grep -v grep; kill -9 $pid; fi ) &
+            ( sleep 150 >/dev/null 2>&1; if kill -0 $pid 2>/dev/null; then echo "WATCHDOG: run $i still alive after 150 s"; ps -o pid,ppid,stat,etime,command -A | grep -i node | grep -v grep; kill -9 $pid; fi ) &
             wd=$!
             wait $pid; rc=$?
             kill $wd 2>/dev/null; wait $wd 2>/dev/null
             echo "run $i rc=$rc $(( $(date +%s) - start ))s"
-            if [ $rc -ne 0 ]; then fails=$((fails+1)); grep -n -B2 -A30 "^not ok\|^    not ok\|still running\|WATCHDOG" run.log | head -150; tail -40 run.log; fi
+            if [ $rc -ne 0 ]; then fails=$((fails+1)); grep -n -E -B2 -A30 "^ *not ok|still running|WATCHDOG" run.log | head -150; tail -40 run.log; fi
           done
           echo "failed runs: $fails"
           [ $fails -eq 0 ] || exit 1
@@ -49,8 +49,13 @@ jobs:
         shell: bash
         run: |
           set +e
+          fails=0
           for i in 1 2 3; do
-            node --test --test-reporter=tap "dist-test/*.test.js" > full.log 2>&1; rc=$?
-            echo "full run $i rc=$rc"; grep -E "^# (tests|pass|fail|cancelled)" full.log
-            if [ $rc -ne 0 ]; then grep -n -A30 "not ok" full.log | head -120; fi
+            rc=0
+            node --test --test-reporter=tap "dist-test/*.test.js" 2>&1 | tee full.log | grep -E "^ *not ok|still running|^# (tests|pass|fail|cancelled)"
+            rc=${PIPESTATUS[0]}
+            echo "full run $i rc=$rc"
+            if [ $rc -ne 0 ]; then fails=$((fails+1)); grep -n -E -A30 "^ *not ok" full.log | head -120; fi
           done
+          echo "failed full runs: $fails"
+          [ $fails -eq 0 ] || exit 1

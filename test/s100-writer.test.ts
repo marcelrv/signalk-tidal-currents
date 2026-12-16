@@ -372,7 +372,7 @@ test('three concurrent calls complete in order on one child', async () => {
   const times: number[] = [];
   for (const s of await Promise.all(streams)) {
     const parts: Uint8Array[] = [];
-    for await (const c of s) parts.push(c.slice()); // the chunk buffer is reused: copy
+    for await (const c of s) parts.push(Uint8Array.prototype.slice.call(c)); // the chunk buffer is reused: copy (Buffer#slice is a view)
     times.push(stubTimes(Buffer.concat(parts))[0]);
   }
   assert.deepEqual(opened, [1, 2, 3]);
