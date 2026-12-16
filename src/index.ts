@@ -100,10 +100,24 @@ function readVesselPosition(app: any): { lat: number; lon: number } | null {
 
 /** Stand-in for `ManagerState.autoDownload` before start() / after stop(), so a request then can't kick off a sweep against a stopped engine. */
 const AUTO_DOWNLOAD_NOT_STARTED: AutoDownloadController = {
-  status: () => ({ intervalHours: 0, lastSweep: null, choices: AUTO_DOWNLOAD_CHOICES, nextCheckAt: null, running: false }),
+  status: () => ({
+    intervalHours: 0,
+    lastSweep: null,
+    includeWaterLevel: false,
+    declined: [],
+    choices: AUTO_DOWNLOAD_CHOICES,
+    nextCheckAt: null,
+    running: false,
+  }),
   setInterval: () => {
     throw new Error('plugin not started');
   },
+  update: () => {
+    throw new Error('plugin not started');
+  },
+  waterLevel: () => ({ includeWaterLevel: false, declined: [] }),
+  decline: () => {},
+  undecline: () => {},
   tick: async () => {},
   stop: () => {},
 };

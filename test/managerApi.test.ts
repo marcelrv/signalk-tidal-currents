@@ -128,10 +128,24 @@ function baseMgr(overrides: Partial<ManagerState> = {}): { mgr: ManagerState; da
     apiState: { data: null, error: null },
     getVesselPosition: () => null,
     autoDownload: {
-      status: () => ({ intervalHours: 0, lastSweep: null, choices: [0, 1, 6, 12, 24], nextCheckAt: null, running: false }),
+      status: () => ({
+        intervalHours: 0,
+        lastSweep: null,
+        includeWaterLevel: false,
+        declined: [],
+        choices: [0, 1, 6, 12, 24],
+        nextCheckAt: null,
+        running: false,
+      }),
       setInterval: () => {
         throw new Error('not used');
       },
+      update: () => {
+        throw new Error('not used');
+      },
+      waterLevel: () => ({ includeWaterLevel: false, declined: [] }),
+      decline: () => {},
+      undecline: () => {},
       tick: async () => {},
       stop: () => {},
     },
@@ -573,7 +587,15 @@ test('PUT /settings/auto-download validates the interval and forwards a valid on
     ...mgr.autoDownload,
     setInterval: (h) => {
       set.push(h);
-      return { intervalHours: h, lastSweep: null, choices: [0, 1, 6, 12, 24], nextCheckAt: null, running: true };
+      return {
+        intervalHours: h,
+        lastSweep: null,
+        includeWaterLevel: false,
+        declined: [],
+        choices: [0, 1, 6, 12, 24],
+        nextCheckAt: null,
+        running: true,
+      };
     },
   };
   const { router, call } = makeHarness();
@@ -585,6 +607,65 @@ test('PUT /settings/auto-download validates the interval and forwards a valid on
   assert.equal(ok.statusCode, 200);
   assert.equal((ok.body as any).intervalHours, 6);
   assert.deepEqual(set, [6]);
+});
+
+test('GET /settings/auto-download carries includeWaterLevel and declined', async () => {
+  const { mgr } = baseMgr();
+  const original = mgr.autoDownload;
+  mgr.autoDownload = { ...original, status: () => ({ ...original.status(), includeWaterLevel: true, declined: ['a:b:forecast'] }) };
+  const { router, call } = makeHarness();
+  registerManagerRoutes(router, mgr);
+  const res = await call('GET', '/settings/auto-download', { skPrincipal: { permissions: 'readonly' } });
+  assert.equal((res.body as any).includeWaterLevel, true);
+  assert.deepEqual((res.body as any).declined, ['a:b:forecast']);
+});
+
+test('PUT /settings/auto-download: includeWaterLevel and/or intervalHours, at least one, each validated', async () => {
+  const updates: unknown[] = [];
+  const { mgr } = baseMgr();
+  const status = (extra: object) => ({
+    intervalHours: 0 as const,
+    lastSweep: null,
+    includeWaterLevel: false,
+    declined: [],
+    choices: [0, 1, 6, 12, 24] as const,
+    nextCheckAt: null,
+    running: false,
+    ...extra,
+  });
+  mgr.autoDownload = {
+    ...mgr.autoDownload,
+    setInterval: (h) => {
+      updates.push({ intervalHours: h });
+      return status({ intervalHours: h });
+    },
+    update: (change) => {
+      updates.push(change);
+      return status({ ...change });
+    },
+  };
+  const { router, call } = makeHarness();
+  registerManagerRoutes(router, mgr);
+  for (const bad of [
+    {},
+    { includeWaterLevel: 'yes' },
+    { includeWaterLevel: 1 },
+    { includeWaterLevel: null },
+    { intervalHours: 3, includeWaterLevel: true },
+    { includeWaterLevel: true, intervalHours: '6' },
+  ]) {
+    assert.equal((await call('PUT', '/settings/auto-download', { body: bad })).statusCode, 400, JSON.stringify(bad));
+  }
+  assert.deepEqual(updates, []);
+  const on = await call('PUT', '/settings/auto-download', { body: { includeWaterLevel: true } });
+  assert.equal(on.statusCode, 200);
+  assert.equal((on.body as any).includeWaterLevel, true);
+  const both = await call('PUT', '/settings/auto-download', { body: { includeWaterLevel: false, intervalHours: 6 } });
+  assert.equal((both.body as any).intervalHours, 6);
+  assert.deepEqual(updates, [
+    { intervalHours: undefined, includeWaterLevel: true },
+    { intervalHours: 6, includeWaterLevel: false },
+  ]);
 });
 
 test('PUT /settings/auto-download returns 503 before the plugin has started', async () => {

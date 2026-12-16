@@ -13,7 +13,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 
 import { ApiState } from './api.js';
-import { AutoDownloadController, isValidInterval } from './autoDownload.js';
+import { AutoDownloadController, AutoDownloadInterval, isValidInterval } from './autoDownload.js';
 import { CatalogClient } from './catalog.js';
 import { CatalogSourceType } from './catalogTypes.js';
 import { computeInstallStatus } from './datasetStatus.js';
@@ -497,13 +497,28 @@ export function registerManagerRoutes(
   });
 
   router.put('/settings/auto-download', (req, res) => {
-    const body = (req.body ?? {}) as { intervalHours?: unknown };
-    if (!isValidInterval(body.intervalHours)) {
+    const body = (req.body ?? {}) as { intervalHours?: unknown; includeWaterLevel?: unknown };
+    // At least one of the two; each is validated on its own.
+    if (body.intervalHours === undefined && body.includeWaterLevel === undefined) {
+      res.status(400).json({ error: 'intervalHours or includeWaterLevel is required' });
+      return;
+    }
+    if (body.intervalHours !== undefined && !isValidInterval(body.intervalHours)) {
       res.status(400).json({ error: `intervalHours must be one of ${JSON.stringify(mgr.autoDownload.status().choices)}` });
       return;
     }
+    if (body.includeWaterLevel !== undefined && typeof body.includeWaterLevel !== 'boolean') {
+      res.status(400).json({ error: 'includeWaterLevel must be a boolean' });
+      return;
+    }
     try {
-      const status = mgr.autoDownload.setInterval(body.intervalHours);
+      const status =
+        body.includeWaterLevel === undefined
+          ? mgr.autoDownload.setInterval(body.intervalHours as AutoDownloadInterval)
+          : mgr.autoDownload.update({
+              intervalHours: body.intervalHours as AutoDownloadInterval | undefined,
+              includeWaterLevel: body.includeWaterLevel,
+            });
       invalidatePublic();
       res.json(status);
     } catch (e) {

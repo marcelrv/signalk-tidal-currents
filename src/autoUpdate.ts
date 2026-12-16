@@ -34,6 +34,8 @@ export interface AutoUpdateDeps {
   manifestPath: string;
   /** The plugin's single configured Data Directory. */
   dataDir: string;
+  /** Live water-level settings (the scheduler passes its own); absent = the switch is off. Read only after the stale installs are handled, see the sweep. */
+  waterLevel?: () => { includeWaterLevel: boolean; declined: string[] };
 }
 
 export interface AutoUpdateResult {

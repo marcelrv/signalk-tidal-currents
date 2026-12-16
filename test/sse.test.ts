@@ -145,10 +145,24 @@ function baseMgr(overrides: Partial<ManagerState>): ManagerState {
     apiState: { data: null, error: null },
     getVesselPosition: () => null,
     autoDownload: {
-      status: () => ({ intervalHours: 0, lastSweep: null, choices: [0, 1, 6, 12, 24], nextCheckAt: null, running: false }),
+      status: () => ({
+        intervalHours: 0,
+        lastSweep: null,
+        includeWaterLevel: false,
+        declined: [],
+        choices: [0, 1, 6, 12, 24],
+        nextCheckAt: null,
+        running: false,
+      }),
       setInterval: () => {
         throw new Error('not used');
       },
+      update: () => {
+        throw new Error('not used');
+      },
+      waterLevel: () => ({ includeWaterLevel: false, declined: [] }),
+      decline: () => {},
+      undecline: () => {},
       tick: async () => {},
       stop: () => {},
     },

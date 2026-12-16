@@ -23,6 +23,7 @@ import { CatalogSource } from '../dist/catalogTypes.js';
 import { DownloadEngine, DownloadJob } from '../dist/downloads.js';
 
 const HOUR = 3600_000;
+const WL = { includeWaterLevel: false, declined: [] as string[] };
 
 function tmpDirs() {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'signalk-tidal-currents-autodownload-'));
@@ -137,22 +138,37 @@ test('migration: old per-dataset opt-ins switch auto-download on and opt every o
 test('save/load round-trip; a corrupt file falls back to Off without migrating', () => {
   const { root, manifestPath } = tmpDirs();
   const lastSweep = { at: '2026-01-01T00:00:00.000Z', started: ['x'], skippedInFlight: [], skippedDiskFull: ['y'] };
-  saveAutoDownloadSettingsAtomic(root, { intervalHours: 12, lastSweep });
-  assert.deepEqual(loadAutoDownloadSettings(root, manifestPath), { intervalHours: 12, lastSweep });
+  saveAutoDownloadSettingsAtomic(root, { intervalHours: 12, lastSweep, includeWaterLevel: true, declined: ['a:b:forecast'] });
+  assert.deepEqual(loadAutoDownloadSettings(root, manifestPath), {
+    intervalHours: 12,
+    lastSweep,
+    includeWaterLevel: true,
+    declined: ['a:b:forecast'],
+  });
 
   writeManifestAtomic(manifestPath, { manifest_version: 1, installs: [install('on', true)] });
   fs.writeFileSync(path.join(root, AUTO_DOWNLOAD_FILE), '{not json');
-  assert.deepEqual(loadAutoDownloadSettings(root, manifestPath), { intervalHours: 0, lastSweep: null });
+  assert.deepEqual(loadAutoDownloadSettings(root, manifestPath), {
+    intervalHours: 0,
+    lastSweep: null,
+    includeWaterLevel: false,
+    declined: [],
+  });
   fs.writeFileSync(path.join(root, AUTO_DOWNLOAD_FILE), JSON.stringify({ intervalHours: 5 }));
   assert.equal(loadAutoDownloadSettings(root, manifestPath).intervalHours, 0);
 });
 
 test('nextDueAt: null while Off, 0 when never swept, else last sweep + interval', () => {
-  assert.equal(nextDueAt({ intervalHours: 0, lastSweep: null }), null);
-  assert.equal(nextDueAt({ intervalHours: 6, lastSweep: null }), 0);
+  assert.equal(nextDueAt({ intervalHours: 0, lastSweep: null, includeWaterLevel: false, declined: [] }), null);
+  assert.equal(nextDueAt({ intervalHours: 6, lastSweep: null, includeWaterLevel: false, declined: [] }), 0);
   const at = '2026-01-01T00:00:00.000Z';
   assert.equal(
-    nextDueAt({ intervalHours: 6, lastSweep: { at, started: [], skippedInFlight: [], skippedDiskFull: [] } }),
+    nextDueAt({
+      intervalHours: 6,
+      lastSweep: { at, started: [], skippedInFlight: [], skippedDiskFull: [] },
+      includeWaterLevel: false,
+      declined: [],
+    }),
     Date.parse(at) + 6 * HOUR,
   );
 });
@@ -194,7 +210,7 @@ test('scheduler: a catalog older than the interval is refreshed before the sweep
   const { root, manifestPath } = tmpDirs();
   fs.writeFileSync(path.join(root, 'f.dat'), 'x');
   writeManifestAtomic(manifestPath, { manifest_version: 1, installs: [install('a')] });
-  saveAutoDownloadSettingsAtomic(root, { intervalHours: 1, lastSweep: null });
+  saveAutoDownloadSettingsAtomic(root, { intervalHours: 1, lastSweep: null, includeWaterLevel: false, declined: [] });
   const t = Date.parse('2026-06-01T00:00:00Z');
   // The cached catalog still has the installed hash; only a refresh reveals the update.
   const catalog = fakeCatalog([source('a', 'old-hash')], new Date(t - 2 * HOUR).toISOString(), () => t, [source('a', 'new')]);
@@ -213,6 +229,7 @@ test('scheduler: a persisted recent sweep is not repeated after a restart', asyn
   saveAutoDownloadSettingsAtomic(root, {
     intervalHours: 24,
     lastSweep: { at: new Date(t - HOUR).toISOString(), started: [], skippedInFlight: [], skippedDiskFull: [] },
+    ...WL,
   });
   const downloads = fakeDownloads();
   const sched = createAutoDownloadScheduler(
@@ -226,10 +243,13 @@ test('scheduler: a persisted recent sweep is not repeated after a restart', asyn
 test('nextDueAt: a failed sweep (catalog or run) retries after AUTO_DOWNLOAD_RETRY_MS, capped by the interval', () => {
   const at = '2026-01-01T00:00:00.000Z';
   const base = { at, started: [], skippedInFlight: [], skippedDiskFull: [] };
-  assert.equal(nextDueAt({ intervalHours: 24, lastSweep: { ...base, catalogError: 'offline' } }), Date.parse(at) + AUTO_DOWNLOAD_RETRY_MS);
-  assert.equal(nextDueAt({ intervalHours: 24, lastSweep: { ...base, error: 'boom' } }), Date.parse(at) + AUTO_DOWNLOAD_RETRY_MS);
   assert.equal(
-    nextDueAt({ intervalHours: 1, lastSweep: { ...base, catalogError: 'offline' } }),
+    nextDueAt({ intervalHours: 24, lastSweep: { ...base, catalogError: 'offline' }, ...WL }),
+    Date.parse(at) + AUTO_DOWNLOAD_RETRY_MS,
+  );
+  assert.equal(nextDueAt({ intervalHours: 24, lastSweep: { ...base, error: 'boom' }, ...WL }), Date.parse(at) + AUTO_DOWNLOAD_RETRY_MS);
+  assert.equal(
+    nextDueAt({ intervalHours: 1, lastSweep: { ...base, catalogError: 'offline' }, ...WL }),
     Date.parse(at) + Math.min(HOUR, AUTO_DOWNLOAD_RETRY_MS),
   );
 });
@@ -237,14 +257,14 @@ test('nextDueAt: a failed sweep (catalog or run) retries after AUTO_DOWNLOAD_RET
 test('nextDueAt: a last sweep in the future (clock corrected backwards) is due now', () => {
   const now = Date.parse('2026-06-01T00:00:00Z');
   const lastSweep = { at: '2027-06-01T00:00:00.000Z', started: [], skippedInFlight: [], skippedDiskFull: [] };
-  assert.equal(nextDueAt({ intervalHours: 6, lastSweep }, now), 0);
+  assert.equal(nextDueAt({ intervalHours: 6, lastSweep, ...WL }, now), 0);
 });
 
 test('scheduler: a failed catalog refresh still records the sweep and retries after the short delay, not every tick', async () => {
   const { root, manifestPath } = tmpDirs();
   fs.writeFileSync(path.join(root, 'f.dat'), 'x');
   writeManifestAtomic(manifestPath, { manifest_version: 1, installs: [install('a')] });
-  saveAutoDownloadSettingsAtomic(root, { intervalHours: 24, lastSweep: null });
+  saveAutoDownloadSettingsAtomic(root, { intervalHours: 24, lastSweep: null, ...WL });
   let t = Date.parse('2026-06-01T00:00:00Z');
   const now = () => t;
   const catalog = fakeCatalog([source('a', 'new')], new Date(t - 48 * HOUR).toISOString(), now);
@@ -273,7 +293,7 @@ test("scheduler: stop() during a sweep keeps it from saving over the successor's
   const { root, manifestPath } = tmpDirs();
   fs.writeFileSync(path.join(root, 'f.dat'), 'x');
   writeManifestAtomic(manifestPath, { manifest_version: 1, installs: [install('a')] });
-  saveAutoDownloadSettingsAtomic(root, { intervalHours: 1, lastSweep: null });
+  saveAutoDownloadSettingsAtomic(root, { intervalHours: 1, lastSweep: null, includeWaterLevel: false, declined: [] });
   const t = Date.parse('2026-06-01T00:00:00Z');
   const catalog = fakeCatalog([source('a', 'new')], null, () => t);
   let release!: () => void;
@@ -321,7 +341,7 @@ test('scheduler: turning auto-download Off during a pending sweep abandons it', 
   const { root, manifestPath } = tmpDirs();
   fs.writeFileSync(path.join(root, 'f.dat'), 'x');
   writeManifestAtomic(manifestPath, { manifest_version: 1, installs: [install('a')] });
-  saveAutoDownloadSettingsAtomic(root, { intervalHours: 1, lastSweep: null });
+  saveAutoDownloadSettingsAtomic(root, { intervalHours: 1, lastSweep: null, includeWaterLevel: false, declined: [] });
   const t = Date.parse('2026-06-01T00:00:00Z');
   const catalog = fakeCatalog([source('a', 'new')], null, () => t);
   let release!: () => void;
@@ -342,4 +362,89 @@ test('scheduler: turning auto-download Off during a pending sweep abandons it', 
   assert.deepEqual(downloads.started, [], 'abandoned sweep starts nothing');
   assert.equal(sched.status().lastSweep, null, 'and is not recorded');
   assert.equal(JSON.parse(fs.readFileSync(path.join(root, AUTO_DOWNLOAD_FILE), 'utf8')).intervalHours, 0);
+});
+
+test('settings: a file from before 8d reads includeWaterLevel false and declined []; bad values read as the defaults', () => {
+  const { root, manifestPath } = tmpDirs();
+  const write = (o: unknown) => fs.writeFileSync(path.join(root, AUTO_DOWNLOAD_FILE), JSON.stringify(o));
+  write({ intervalHours: 6 });
+  let s = loadAutoDownloadSettings(root, manifestPath);
+  assert.equal(s.includeWaterLevel, false);
+  assert.deepEqual(s.declined, []);
+  write({ intervalHours: 6, includeWaterLevel: 'yes', declined: ['ok', 5] });
+  s = loadAutoDownloadSettings(root, manifestPath);
+  assert.equal(s.includeWaterLevel, false);
+  assert.deepEqual(s.declined, []);
+  write({ intervalHours: 6, includeWaterLevel: true, declined: ['a', 'a', 'b'] });
+  s = loadAutoDownloadSettings(root, manifestPath);
+  assert.equal(s.includeWaterLevel, true);
+  assert.deepEqual(s.declined, ['a', 'b']);
+});
+
+test('scheduler: turning the water-level switch on while Off runs the one-off catch-up, only then, and persists it', async () => {
+  const { root, manifestPath } = tmpDirs();
+  writeManifestAtomic(manifestPath, { manifest_version: 1, installs: [install('a')] });
+  const now = () => Date.parse('2026-06-01T00:00:00Z');
+  const catalog = fakeCatalog([source('a', 'new')], new Date(now()).toISOString(), now);
+  const downloads = fakeDownloads();
+  const calls: string[][] = [];
+  const sched = createAutoDownloadScheduler(
+    { catalog, downloads, manifestPath, dataDir: root },
+    { now, timers: false, catchUp: (declined) => void calls.push(declined) },
+  );
+  sched.decline('x:y:forecast');
+  const st = sched.update({ includeWaterLevel: true });
+  assert.equal(st.includeWaterLevel, true);
+  await new Promise((r) => setTimeout(r, 10));
+  assert.deepEqual(calls, [['x:y:forecast']]);
+  assert.deepEqual(downloads.started, [], 'nothing else is refreshed while Off');
+  assert.equal(JSON.parse(fs.readFileSync(path.join(root, AUTO_DOWNLOAD_FILE), 'utf8')).includeWaterLevel, true);
+
+  sched.update({ includeWaterLevel: true }); // already on: no second catch-up
+  sched.update({ includeWaterLevel: false });
+  sched.update({ intervalHours: 0 });
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(calls.length, 1);
+  sched.update({ includeWaterLevel: true }); // off -> on again
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(calls.length, 2);
+});
+
+test('scheduler: turning the switch on while an interval is set runs no catch-up and makes a sweep due at once', async () => {
+  const { root, manifestPath } = tmpDirs();
+  fs.writeFileSync(path.join(root, 'f.dat'), 'x');
+  writeManifestAtomic(manifestPath, { manifest_version: 1, installs: [install('a')] });
+  let t = Date.parse('2026-06-01T00:00:00Z');
+  const now = () => t;
+  const catalog = fakeCatalog([source('a', 'old-hash')], new Date(t).toISOString(), now);
+  const downloads = fakeDownloads();
+  const calls: string[][] = [];
+  const sched = createAutoDownloadScheduler(
+    { catalog, downloads, manifestPath, dataDir: root },
+    { now, timers: false, catchUp: (d) => void calls.push(d) },
+  );
+  sched.setInterval(24);
+  for (let i = 0; i < 200 && sched.status().running; i++) await new Promise((r) => setTimeout(r, 5));
+  t += HOUR; // far from due
+  sched.update({ includeWaterLevel: true });
+  for (let i = 0; i < 200 && sched.status().running; i++) await new Promise((r) => setTimeout(r, 5));
+  assert.deepEqual(calls, []);
+  assert.ok(sched.status().lastSweep!.at === new Date(t).toISOString(), 'a sweep ran right after the switch');
+});
+
+test('scheduler: decline / undecline persist and are idempotent; waterLevel() reflects them', () => {
+  const { root, manifestPath } = tmpDirs();
+  const now = () => 0;
+  const sched = createAutoDownloadScheduler(
+    { catalog: fakeCatalog([], null, now), downloads: fakeDownloads(), manifestPath, dataDir: root },
+    { now, timers: false },
+  );
+  sched.decline('a');
+  sched.decline('a');
+  sched.decline('b');
+  assert.deepEqual(sched.waterLevel(), { includeWaterLevel: false, declined: ['a', 'b'] });
+  sched.undecline('a');
+  sched.undecline('zzz');
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(root, AUTO_DOWNLOAD_FILE), 'utf8')).declined, ['b']);
+  assert.deepEqual(sched.status().declined, ['b']);
 });
