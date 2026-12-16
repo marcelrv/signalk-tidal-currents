@@ -1,0 +1,230 @@
+// SPDX-FileCopyrightText: 2026 Marcel Verpaalen
+// SPDX-License-Identifier: Apache-2.0
+
+/** runAutoUpdateSweep with water-level companions (8d), on the synthetic 1.1.0 catalog. */
+
+import { strict as assert } from 'node:assert';
+import { test } from 'node:test';
+import * as fs from 'node:fs';
+import * as os from 'node:os';
+import * as path from 'node:path';
+
+import { runAutoUpdateSweep } from '../dist/autoUpdate.js';
+import { validateCatalogDocument } from '../dist/catalogTypes.js';
+import { DownloadEngine, DownloadJob, FileSelector, selectorsOverlap } from '../dist/downloads.js';
+import { InstallManifest, ManifestInstall, writeManifestAtomic } from '../dist/manifest.js';
+import { fakeCatalog, rawCatalogFixture, waterLevelCatalog } from './waterlevel-fixture.js';
+
+const FRESH = () => new Date().toISOString();
+
+function engine() {
+  const started: Array<{ sourceId: string; selector?: FileSelector; origin?: string }> = [];
+  const e: DownloadEngine = {
+    start: (sourceId, selector, options) => {
+      started.push({ sourceId, selector, origin: options?.origin });
+      return { id: `j${started.length}`, catalogSourceId: sourceId, state: 'queued', bytes: 0, totalBytes: null } as DownloadJob;
+    },
+    get: () => undefined,
+    list: () => [],
+    cancel: () => {},
+    onUpdate: () => () => {},
+    onAnyDone: () => () => {},
+    hasInFlight: (sourceId, selector) => started.some((s) => s.sourceId === sourceId && selectorsOverlap(s.selector, selector)),
+  };
+  return { e, started };
+}
+
+function cur(region: string, size = 10): ManifestInstall {
+  return {
+    id: `cur-grib:${region}:forecast`,
+    catalogSourceId: 'cur-grib',
+    type: 'grib2',
+    files: [`grib/${region}/f.grb2`],
+    size_bytes: size,
+    downloaded_at: FRESH(),
+    cycle: FRESH(),
+    regionId: region,
+    fileType: 'forecast',
+  };
+}
+
+function setup(installs: ManifestInstall[], doc = waterLevelCatalog()) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'signalk-tidal-wl-sweep-'));
+  const manifestPath = path.join(root, 'install-manifest.json');
+  const manifest: InstallManifest = { manifest_version: 1, installs };
+  for (const i of installs)
+    for (const f of i.files) {
+      fs.mkdirSync(path.dirname(path.join(root, f)), { recursive: true });
+      fs.writeFileSync(path.join(root, f), 'x');
+    }
+  writeManifestAtomic(manifestPath, manifest);
+  const { e, started } = engine();
+  const deps = (settings?: { includeWaterLevel: boolean; declined: string[] }) => ({
+    catalog: fakeCatalog(doc),
+    downloads: e,
+    manifestPath,
+    dataDir: root,
+    ...(settings ? { waterLevel: () => settings } : {}),
+  });
+  return { root, manifestPath, started, deps, e };
+}
+
+const ON = { includeWaterLevel: true, declined: [] as string[] };
+
+test('switch off (or no setting at all): nothing is queued for fresh installs, whatever is eligible', async () => {
+  const s = setup([cur('A'), cur('B')]);
+  for (const deps of [s.deps(), s.deps({ includeWaterLevel: false, declined: [] })]) {
+    const r = await runAutoUpdateSweep(deps);
+    assert.deepEqual(r, { started: [], skippedInFlight: [], skippedDiskFull: [] });
+  }
+  assert.deepEqual(s.started, []);
+});
+
+test('switch off: a stale currents install is refreshed exactly as before, with no origin and no companion', async () => {
+  const stale = { ...cur('A'), cycle: '2020-01-01T00:00:00Z' };
+  const s = setup([stale]);
+  const r = await runAutoUpdateSweep(s.deps({ includeWaterLevel: false, declined: [] }));
+  assert.deepEqual(r.started, ['cur-grib:A:forecast']);
+  assert.deepEqual(s.started, [
+    { sourceId: 'cur-grib', selector: { region_id: 'A', type: 'forecast', variant: undefined, filename: undefined }, origin: undefined },
+  ]);
+});
+
+test('switch on: A gets its water level, B its water level and grid (in that order), C nothing; reported as started', async () => {
+  const s = setup([cur('A'), cur('B'), cur('C')]);
+  const r = await runAutoUpdateSweep(s.deps(ON));
+  assert.deepEqual(r.started, ['cur-wl:A:forecast', 'cur-wl:B:forecast', 'sep-grids:B_native_to_lat.grb2']);
+  assert.deepEqual(
+    s.started.map((x) => [x.sourceId, x.origin]),
+    [
+      ['cur-wl', 'companion'],
+      ['cur-wl', 'companion'],
+      ['sep-grids', 'dependency'],
+    ],
+  );
+  assert.deepEqual(s.started[2].selector, { filename: 'B_native_to_lat.grb2' });
+});
+
+test('switch on: a second sweep while those jobs are in flight starts nothing and reports skippedInFlight; declined ids are left alone', async () => {
+  const s = setup([cur('A'), cur('B')]);
+  await runAutoUpdateSweep(s.deps(ON));
+  const again = await runAutoUpdateSweep(s.deps(ON));
+  assert.deepEqual(again.started, []);
+  assert.deepEqual(again.skippedInFlight, ['cur-wl:A:forecast', 'cur-wl:B:forecast', 'sep-grids:B_native_to_lat.grb2']);
+  assert.equal(s.started.length, 3);
+
+  const d = setup([cur('A'), cur('B')]);
+  const r = await runAutoUpdateSweep(d.deps({ includeWaterLevel: true, declined: ['cur-wl:A:forecast', 'cur-wl:B:forecast'] }));
+  assert.deepEqual(r.started, []);
+});
+
+test('forecast and nowcast of A give ONE water-level start', async () => {
+  const nowcast: ManifestInstall = { ...cur('A'), id: 'cur-grib:A:nowcast', fileType: 'nowcast', files: ['grib/A/n.grb2'] };
+  const s = setup([cur('A'), nowcast]);
+  const r = await runAutoUpdateSweep(s.deps(ON));
+  assert.deepEqual(r.started, ['cur-wl:A:forecast']);
+});
+
+test('water-level installs and separation grids are refreshed like any install; a grid is judged by its OWN file hash', async () => {
+  const doc = waterLevelCatalog();
+  const sep: any = doc.sources.find((s) => s.id === 'sep-grids')!;
+  const mkGrid = (filename: string, sha256: string): ManifestInstall => ({
+    id: `sep-grids:${filename}`,
+    catalogSourceId: 'sep-grids',
+    type: 'grib2-datum-separation',
+    files: [`waterlevel/datum/${filename}`],
+    sha256,
+    size_bytes: 1,
+    downloaded_at: FRESH(),
+    filename,
+    origin: 'dependency',
+  });
+  const wlStale: ManifestInstall = {
+    id: 'cur-wl:A:forecast',
+    catalogSourceId: 'cur-wl',
+    type: 'grib2-waterlevel',
+    files: ['waterlevel/A/f.grb2'],
+    size_bytes: 1,
+    downloaded_at: FRESH(),
+    cycle: '2020-01-01T00:00:00Z',
+    regionId: 'A',
+    fileType: 'forecast',
+    origin: 'companion',
+  };
+  const s = setup(
+    [
+      wlStale,
+      mkGrid('B_native_to_lat.grb2', 'f'.repeat(64)), // differs from the catalog
+      mkGrid('Z_native_to_lat.grb2', sep.files[1].sha256), // up to date, although it is not the first file
+    ],
+    doc,
+  );
+  const r = await runAutoUpdateSweep(s.deps(ON));
+  assert.deepEqual(r.started.sort(), ['cur-wl:A:forecast', 'sep-grids:B_native_to_lat.grb2']);
+  const refresh = s.started.find((x) => x.sourceId === 'cur-wl')!;
+  assert.equal(refresh.origin, undefined, 'a refresh keeps the install origin');
+  assert.deepEqual(s.started.find((x) => x.sourceId === 'sep-grids')!.selector, {
+    region_id: undefined,
+    type: undefined,
+    variant: undefined,
+    filename: 'B_native_to_lat.grb2',
+  });
+});
+
+test('a manually installed water level without its grid gets the grid from the sweep (switch on)', async () => {
+  const w: ManifestInstall = {
+    id: 'cur-wl:B:forecast',
+    catalogSourceId: 'cur-wl',
+    type: 'grib2-waterlevel',
+    files: ['waterlevel/B/f.grb2'],
+    size_bytes: 1,
+    downloaded_at: FRESH(),
+    cycle: FRESH(),
+    regionId: 'B',
+    fileType: 'forecast',
+  };
+  const s = setup([w]);
+  const r = await runAutoUpdateSweep(s.deps(ON));
+  assert.deepEqual(r.started, ['sep-grids:B_native_to_lat.grb2']);
+});
+
+test('a newly published eligible file is picked up by the next sweep', async () => {
+  const raw = rawCatalogFixture('catalog-1.1.0-waterlevel.json');
+  const without = JSON.parse(JSON.stringify(raw));
+  without.sources[1].files = without.sources[1].files.filter((f: any) => f.region_id !== 'A');
+  const before = validateCatalogDocument(without).document;
+  const s = setup([cur('A')], before);
+  assert.deepEqual((await runAutoUpdateSweep(s.deps(ON))).started, []);
+
+  const s2 = setup([cur('A')], validateCatalogDocument(raw).document); // the catalog now lists it
+  assert.deepEqual((await runAutoUpdateSweep(s2.deps(ON))).started, ['cur-wl:A:forecast']);
+});
+
+test('disk threshold: companions are skipped like any download; the size estimate is the currents install for a water level and the catalog size for a grid', async () => {
+  const originalStatfs = (fs.promises as any).statfs;
+  try {
+    // 1000 bytes, 10 used: a 100 byte currents install estimate fits, 2048 (the grid) does not.
+    (fs.promises as any).statfs = async () => ({ bsize: 1, blocks: 1000, bfree: 990 });
+    const s = setup([cur('B', 100)]);
+    const r = await runAutoUpdateSweep(s.deps(ON));
+    assert.deepEqual(r.started, ['cur-wl:B:forecast']);
+    assert.deepEqual(r.skippedDiskFull, ['sep-grids:B_native_to_lat.grb2']);
+
+    // Currents install of 950 bytes: its water level would pass 90% and is skipped.
+    (fs.promises as any).statfs = async () => ({ bsize: 1, blocks: 1000, bfree: 500 });
+    const t = setup([cur('A', 950)]);
+    const r2 = await runAutoUpdateSweep(t.deps(ON));
+    assert.deepEqual(r2.started, []);
+    assert.deepEqual(r2.skippedDiskFull, ['cur-wl:A:forecast']);
+    assert.deepEqual(t.started, []);
+  } finally {
+    (fs.promises as any).statfs = originalStatfs;
+  }
+});
+
+test('a cancelled sweep starts no companion', async () => {
+  const s = setup([cur('A')]);
+  const r = await runAutoUpdateSweep(s.deps(ON), () => true);
+  assert.deepEqual(r.started, []);
+  assert.deepEqual(s.started, []);
+});
