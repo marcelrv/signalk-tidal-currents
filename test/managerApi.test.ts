@@ -1315,3 +1315,34 @@ test('POST /downloads with refresh:true is a refresh: no origin change and a dec
   await h.call('POST', '/downloads', { body: { sourceId: 'cur-wl', region_id: 'A', refresh: 'yes' } });
   assert.deepEqual(started[1][2], { origin: 'user' });
 });
+
+test('DELETE: a file that cannot be removed keeps its install tracked and answers 500; an already missing file counts as deleted', async () => {
+  const h = wlHarness([curI('A'), curI('B')]);
+  // A directory where the file should be: unlink fails with something other than ENOENT.
+  fs.rmSync(path.join(h.dataDir, 'grib/A/forecast.grb2'));
+  fs.mkdirSync(path.join(h.dataDir, 'grib/A/forecast.grb2'));
+  const bad = await h.call('DELETE', '/datasets/:id', { params: { id: 'cur-grib:A:forecast' } });
+  assert.equal(bad.statusCode, 500);
+  assert.ok(readManifest(h.manifestPath).installs.some((i) => i.id === 'cur-grib:A:forecast'));
+  fs.rmSync(path.join(h.dataDir, 'grib/B/forecast.grb2')); // already gone
+  const gone = await h.call('DELETE', '/datasets/:id', { params: { id: 'cur-grib:B:forecast' } });
+  assert.equal(gone.statusCode, 200);
+  assert.ok(!readManifest(h.manifestPath).installs.some((i) => i.id === 'cur-grib:B:forecast'));
+});
+
+test('DELETE cascade: a companion whose file will not go stays tracked, is reported as failed, and its grid is kept', async () => {
+  const h = wlHarness([
+    curI('B'),
+    wlI('B', { origin: 'companion', datumDeps: ['sep-grids:B_native_to_lat.grb2'] }),
+    gridI({ origin: 'dependency' }),
+  ]);
+  fs.rmSync(path.join(h.dataDir, 'waterlevel/B/f.grb2'));
+  fs.mkdirSync(path.join(h.dataDir, 'waterlevel/B/f.grb2'));
+  const res = await h.call('DELETE', '/datasets/:id', { params: { id: 'cur-grib:B:forecast' } });
+  assert.equal(res.statusCode, 200);
+  assert.deepEqual(res.body, { ok: true, failed: ['cur-wl:B:forecast'] });
+  assert.deepEqual(
+    readManifest(h.manifestPath).installs.map((i) => i.id),
+    ['cur-wl:B:forecast', 'sep-grids:B_native_to_lat.grb2'],
+  );
+});

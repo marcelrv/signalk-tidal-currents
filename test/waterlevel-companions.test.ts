@@ -479,3 +479,12 @@ test('installStillNeeded: a companion needs a currents install of its region (ke
   assert.equal(installStillNeeded(manifestOf(wl('A')), doc, g), false);
   assert.equal(installStillNeeded(manifestOf(), doc, { ...comp, origin: undefined }), true, 'user installs are always kept');
 });
+
+test("planCascade: a grid that another water level resolves to through TODAY's catalog is kept although only the deleted one lists it", () => {
+  const doc = waterLevelCatalog();
+  // W1 (region B) lists nothing but resolves to the grid in the catalog; X lists the grid and is deleted.
+  const m = manifestOf(wl('B'), wl('A', { datumDeps: [GRID_B] }), grid({ origin: 'dependency' }));
+  assert.deepEqual(planCascade(m, 'cur-wl:A:forecast', doc), { remove: [], decline: [] });
+  // Without the catalog (no resolution possible) only the recorded list counts.
+  assert.deepEqual(planCascade(m, 'cur-wl:A:forecast', null), { remove: [GRID_B], decline: [] });
+});

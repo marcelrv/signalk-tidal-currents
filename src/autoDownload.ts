@@ -207,7 +207,7 @@ export interface AutoDownloadSchedulerOptions {
    * The one-off companion catch-up, run when the water-level switch turns on
    * while the interval is Off. Injected so this module does not know the planner.
    */
-  catchUp?: (declined: string[]) => void | Promise<void>;
+  catchUp?: (declined: string[], stillOn: () => boolean) => void | Promise<void>;
 }
 
 export function createAutoDownloadScheduler(deps: AutoUpdateDeps, opts: AutoDownloadSchedulerOptions = {}): AutoDownloadController {
@@ -317,7 +317,7 @@ export function createAutoDownloadScheduler(deps: AutoUpdateDeps, opts: AutoDown
     if (turnedOn && next.intervalHours === 0 && opts.catchUp) {
       // Only the companions: nothing else is refreshed while auto-download is Off.
       Promise.resolve()
-        .then(() => opts.catchUp!([...settings.declined]))
+        .then(() => opts.catchUp!([...settings.declined], () => settings.includeWaterLevel && !stopped))
         .catch((e) => log(`water-level catch-up failed: ${e}`));
     } else if (turnedOn && next.intervalHours > 0) {
       sweepNow = true;

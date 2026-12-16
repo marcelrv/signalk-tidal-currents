@@ -20,7 +20,7 @@ import { computeInstallStatus } from './datasetStatus.js';
 import { DownloadEngine, DownloadJob, FileSelector } from './downloads.js';
 import { InstallOrigin, currentsInstalls, readManifest, removeInstall, upsertInstall, writeManifestAtomic } from './manifest.js';
 import { DEFAULT_PRIORITY, SourceType, isValidDatasetStack, isValidPriorityOrder, resolveDatasetStack } from './priority.js';
-import { StorageStats, cleanupCandidates, statStorage } from './storage.js';
+import { DiskBudget, StorageStats, cleanupCandidates, statStorage } from './storage.js';
 import { listDataFilesRecursive } from './utcef.js';
 import {
   CompanionEligibility,
@@ -101,6 +101,8 @@ export interface ManagerState {
   getVesselPosition(): { lat: number; lon: number } | null;
   /** Auto-download schedule (issue #1) — the single interval setting plus the last sweep's outcome. */
   autoDownload: AutoDownloadController;
+  /** One disk budget for every automatic download start (sweep, catch-up, follow-ups); set by the plugin next to the engine. */
+  diskBudget?: DiskBudget;
   /**
    * Called after a dataset's files were removed here. The plugin drops its
    * GRIB/UTCEF reload throttles and the memoized dataset rank, and reloads (or
@@ -480,29 +482,42 @@ export function registerManagerRoutes(
         res.status(400).json({ error: 'refused: install references a path outside the managed directory' });
         return;
       }
-      for (const t of targets) {
-        try {
-          fs.unlinkSync(t);
-        } catch {
-          /* already gone */
+      const unlinkAll = (files: string[]): string | null => {
+        // ENOENT = already gone = deleted. Anything else leaves a file behind.
+        for (const t of files) {
+          try {
+            fs.unlinkSync(t);
+          } catch (e) {
+            if ((e as NodeJS.ErrnoException).code !== 'ENOENT') return (e as NodeJS.ErrnoException).code ?? 'error';
+          }
         }
+        return null;
+      };
+      const mainFailure = unlinkAll(targets);
+      if (mainFailure) {
+        // Keep the install tracked: untracking it would hide the files that are still there.
+        mgr.onDataChanged?.();
+        invalidatePublic();
+        res.status(500).json({ error: `could not delete ${install.id}: ${mainFailure}` });
+        return;
       }
       // What else goes with it (a region's companion water level, grids nobody
       // uses any more) is decided on the manifest as it was, before the removal.
       const cascade = planCascade(manifest, id, mgr.catalog.get().document);
       let next = removeInstall(manifest, id);
       const removed: string[] = [];
+      const failed: string[] = [];
+      const keptGrids = new Set<string>();
       for (const extraId of cascade.remove) {
         const extra = manifest.installs.find((i) => i.id === extraId);
         if (!extra) continue;
+        // A grid whose water level could not be removed is still in use.
+        if (keptGrids.has(extraId)) continue;
         const extraTargets = extra.files.map((f) => path.join(mgr.dataDir, f)).filter((t) => isWithinManagedDir(t, mgr.dataDir));
-        if (extraTargets.length !== extra.files.length) continue; // never delete outside the managed directory
-        for (const t of extraTargets) {
-          try {
-            fs.unlinkSync(t);
-          } catch {
-            /* already gone */
-          }
+        if (extraTargets.length !== extra.files.length || unlinkAll(extraTargets)) {
+          failed.push(extraId); // never delete outside the managed directory; or a file would not go: keep it tracked
+          for (const dep of extra.datumDeps ?? []) keptGrids.add(dep);
+          continue;
         }
         next = removeInstall(next, extraId);
         removed.push(extraId);
@@ -511,7 +526,7 @@ export function registerManagerRoutes(
       for (const declinedId of cascade.decline) mgr.autoDownload.decline(declinedId);
       mgr.onDataChanged?.();
       invalidatePublic();
-      res.json(removed.length > 0 ? { ok: true, removed } : { ok: true });
+      res.json({ ok: true, ...(removed.length > 0 ? { removed } : {}), ...(failed.length > 0 ? { failed } : {}) });
       return;
     }
 

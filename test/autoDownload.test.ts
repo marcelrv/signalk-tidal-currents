@@ -448,3 +448,19 @@ test('scheduler: decline / undecline persist and are idempotent; waterLevel() re
   assert.deepEqual(JSON.parse(fs.readFileSync(path.join(root, AUTO_DOWNLOAD_FILE), 'utf8')).declined, ['b']);
   assert.deepEqual(sched.status().declined, ['b']);
 });
+
+test('scheduler: the catch-up gets a live check that turns false when the switch goes off meanwhile', async () => {
+  const { root, manifestPath } = tmpDirs();
+  const now = () => 0;
+  const checks: Array<() => boolean> = [];
+  const sched = createAutoDownloadScheduler(
+    { catalog: fakeCatalog([], null, now), downloads: fakeDownloads(), manifestPath, dataDir: root },
+    { now, timers: false, catchUp: (_d, stillOn) => void checks.push(stillOn) },
+  );
+  sched.update({ includeWaterLevel: true });
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(checks.length, 1);
+  assert.equal(checks[0](), true);
+  sched.update({ includeWaterLevel: false });
+  assert.equal(checks[0](), false);
+});

@@ -19,7 +19,7 @@ import { CatalogClient } from './catalog.js';
 import { CatalogDocument, CatalogSource, DatumConversion, StaticCatalogFile, TemplateCatalogFile, isTemplateFile } from './catalogTypes.js';
 import { DownloadEngine, DownloadJob, FileSelector } from './downloads.js';
 import { InstallManifest, InstallOrigin, ManifestInstall, readManifest, writeManifestAtomic } from './manifest.js';
-import { createDiskGate } from './storage.js';
+import { DiskBudget, createDiskBudget } from './storage.js';
 import { waterLevelEligibility } from './waterLevelDatum.js';
 
 export interface CompanionEligibility {
@@ -232,9 +232,12 @@ export function planCascade(manifest: InstallManifest, deletedId: string, doc: C
   if (deleted.type === 'grib2-waterlevel' && deleted.origin === 'companion') plan.decline.push(deleted.id);
 
   const gone = new Set([deletedId, ...plan.remove]);
-  const used = new Set(manifest.installs.filter((i) => i.type === 'grib2-waterlevel' && !gone.has(i.id)).flatMap((i) => i.datumDeps ?? []));
+  // A grid is in use when a remaining water-level install lists it OR resolves
+  // to it in today's catalog (the catalog may have changed since it was recorded).
+  const users = manifest.installs.filter((i) => i.type === 'grib2-waterlevel' && !gone.has(i.id));
   for (const g of remaining) {
-    if (g.type === 'grib2-datum-separation' && g.origin === 'dependency' && !gone.has(g.id) && !used.has(g.id)) plan.remove.push(g.id);
+    if (g.type !== 'grib2-datum-separation' || g.origin !== 'dependency' || gone.has(g.id)) continue;
+    if (!users.some((u) => waterLevelUsesGrid(u, g.id, doc))) plan.remove.push(g.id);
   }
   return plan;
 }
@@ -247,6 +250,8 @@ export interface CompanionDeps {
   manifestPath: string;
   /** For the shared 90% disk check. */
   dataDir: string;
+  /** The plugin-wide disk budget; absent = a private one per call. */
+  diskBudget?: DiskBudget;
 }
 
 /**
@@ -286,19 +291,28 @@ function waterLevelUsesGrid(w: ManifestInstall, gridId: string, doc: CatalogDocu
  * will make. A job the catalog no longer allows is skipped. A grid is started
  * only when its water-level install exists or was started here.
  */
-export async function startCompanionItems(deps: CompanionDeps, items: CompanionItem[], doc: CatalogDocument): Promise<string[]> {
+export async function startCompanionItems(
+  deps: CompanionDeps,
+  items: CompanionItem[],
+  doc: CatalogDocument,
+  stillWanted: () => boolean = () => true,
+): Promise<string[]> {
   const todo = items.filter((i) => !deps.downloads.hasInFlight(i.sourceId, i.selector));
   if (todo.length === 0) return [];
-  const gate = await createDiskGate(deps.dataDir);
+  const gate = await (deps.diskBudget ?? createDiskBudget(deps.dataDir)).open();
   const installs = readManifest(deps.manifestPath).installs;
   const known = new Set(installs.map((i) => i.id));
   const started: string[] = [];
   for (const item of todo) {
+    // The switch may have been turned off while the disk was scanned.
+    if (!stillWanted()) break;
     if (deps.downloads.hasInFlight(item.sourceId, item.selector)) continue; // something else started it while the disk was scanned
     if (item.origin === 'dependency' && !item.forInstallIds.some((f) => known.has(f) || started.includes(f))) continue;
-    if (!gate.fits(companionSizeEstimate(item, installs, doc))) continue;
+    const estimate = companionSizeEstimate(item, installs, doc);
+    if (!gate.fits(estimate)) continue;
     try {
-      deps.downloads.start(item.sourceId, item.selector, { origin: item.origin });
+      const job = deps.downloads.start(item.sourceId, item.selector, { origin: item.origin });
+      gate.hold(job.id, estimate);
       started.push(plannedInstallId(item, doc));
     } catch {
       // Gone from the catalog since planning: not worth failing the rest.
@@ -330,11 +344,15 @@ export function plannedInstallId(item: CompanionItem, doc: CatalogDocument): str
 }
 
 /** Plans and starts the missing companions (one-off catch-up, and after a currents download). Returns the started install ids. */
-export async function startPlannedCompanions(deps: CompanionDeps, declined: readonly string[]): Promise<string[]> {
+export async function startPlannedCompanions(
+  deps: CompanionDeps,
+  declined: readonly string[],
+  stillWanted: () => boolean = () => true,
+): Promise<string[]> {
   const doc = deps.catalog.get().document;
   if (!doc) return [];
   const manifest = readManifest(deps.manifestPath);
-  return startCompanionItems(deps, planCompanions(manifest, doc, declined), doc);
+  return startCompanionItems(deps, planCompanions(manifest, doc, declined), doc, stillWanted);
 }
 
 /**
@@ -379,7 +397,7 @@ export async function onDownloadDone(
         }
       }
     }
-    await startCompanionItems(deps, planCompanions(manifest, doc, remaining), doc);
+    await startCompanionItems(deps, planCompanions(manifest, doc, remaining), doc, () => settings().includeWaterLevel);
     return;
   }
 

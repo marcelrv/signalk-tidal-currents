@@ -33,6 +33,7 @@ import { GRIB_EXT_RE, createGribSource, gribSlotCount } from './gribcurrents.js'
 import { HarmonicsData, findHarmonicFiles, loadHarmonicsDir } from './harmonics.js';
 import { ManagerReadRouterLike, ManagerRouterLike, ManagerState, registerManagerRoutes } from './managerApi.js';
 import { currentsInstalls, readManifest } from './manifest.js';
+import { createDiskBudget } from './storage.js';
 import { installStillNeeded, onDownloadDone, startPlannedCompanions } from './waterLevelCompanions.js';
 import {
   DEFAULT_PRIORITY,
@@ -321,6 +322,7 @@ function pluginConstructor(app: any) {
       });
       mgr.catalog = catalogClient;
       mgr.downloads = downloadEngine;
+      mgr.diskBudget = createDiskBudget(dataDir, downloadEngine);
       mgr.manifestPath = manifestPath;
 
       mgr.dataDir = dataDir;
@@ -452,7 +454,7 @@ function pluginConstructor(app: any) {
       autoDownload?.stop();
       autoDownload = createAutoDownloadScheduler(mgr, {
         log: (msg) => console.log(`[${PLUGIN_ID}] ${msg}`),
-        catchUp: (declined) => startPlannedCompanions(mgr, declined).then(() => undefined),
+        catchUp: (declined, stillOn) => startPlannedCompanions(mgr, declined, stillOn).then(() => undefined),
       });
       mgr.autoDownload = autoDownload;
 

@@ -79,20 +79,50 @@ export async function statStorage(dataDir: string): Promise<StorageStats> {
 export const DISK_FULL_THRESHOLD = 0.9;
 
 export interface DiskGate {
-  /** True (and the projection grows by `bytes`) when `bytes` still fit under the threshold; always true when the disk size is unknown. */
+  /** True when `bytes` more still fit under the threshold, counting every byte reserved by running jobs. Does not reserve. Always true when the disk size is unknown. */
   fits(bytes: number): boolean;
+  /** Reserves `bytes` for a job that was started (call only after `start()` succeeded); released when the job ends. */
+  hold(jobId: string, bytes: number): void;
 }
 
-/** One storage scan, then a running projection of what the downloads started so far will add. Shared by every path that starts downloads on its own (sweep, catch-up, follow-ups). */
-export async function createDiskGate(dataDir: string): Promise<DiskGate> {
-  const storage = await statStorage(dataDir);
-  let projectedUsedBytes = storage.totalBytes !== null && storage.freeBytes !== null ? storage.totalBytes - storage.freeBytes : null;
+/**
+ * ONE disk budget per plugin instance, shared by every path that starts
+ * downloads on its own (sweep, one-off catch-up, follow-ups after a finished
+ * download), so two of them cannot both spend the same free space. A job's
+ * bytes stay reserved until it ends (`downloads.onAnyDone`), after which its
+ * files are on disk and the next scan sees them. Reservations are counted on
+ * top of a fresh scan, which is conservative for a job that already wrote part
+ * of its file. Nothing runs until `open()` is called.
+ */
+export interface DiskBudget {
+  /** One storage scan; the returned gate checks against that scan plus the live reservations. */
+  open(): Promise<DiskGate>;
+}
+
+export function createDiskBudget(
+  dataDir: string,
+  downloads?: { onAnyDone(listener: (job: { id: string }) => void): () => void },
+): DiskBudget {
+  const held = new Map<string, number>();
+  downloads?.onAnyDone((job) => void held.delete(job.id));
+  const heldBytes = () => {
+    let sum = 0;
+    for (const b of held.values()) sum += b;
+    return sum;
+  };
   return {
-    fits(bytes) {
-      if (storage.totalBytes === null || projectedUsedBytes === null) return true;
-      if ((projectedUsedBytes + bytes) / storage.totalBytes > DISK_FULL_THRESHOLD) return false;
-      projectedUsedBytes += bytes;
-      return true;
+    async open() {
+      const storage = await statStorage(dataDir);
+      const baseUsed = storage.totalBytes !== null && storage.freeBytes !== null ? storage.totalBytes - storage.freeBytes : null;
+      return {
+        fits(bytes) {
+          if (storage.totalBytes === null || baseUsed === null) return true;
+          return (baseUsed + heldBytes() + bytes) / storage.totalBytes <= DISK_FULL_THRESHOLD;
+        },
+        hold(jobId, bytes) {
+          held.set(jobId, bytes);
+        },
+      };
     },
   };
 }

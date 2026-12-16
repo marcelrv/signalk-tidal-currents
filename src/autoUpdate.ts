@@ -24,7 +24,7 @@ import { CatalogClient } from './catalog.js';
 import { computeInstallStatus } from './datasetStatus.js';
 import { DownloadEngine, FileSelector } from './downloads.js';
 import { ManifestInstall, readManifest } from './manifest.js';
-import { createDiskGate } from './storage.js';
+import { DiskBudget, createDiskBudget } from './storage.js';
 import { CompanionItem, companionSizeEstimate, plannedInstallId, planCompanions } from './waterLevelCompanions.js';
 
 export interface AutoUpdateDeps {
@@ -34,6 +34,8 @@ export interface AutoUpdateDeps {
   /** The plugin's single configured Data Directory. */
   dataDir: string;
   /** Live water-level settings (the scheduler passes its own); absent = the switch is off. Read once per sweep, before the disk scan, to plan companions. */
+  /** The plugin-wide disk budget (shared with the companion start paths); absent = a private one for this sweep. */
+  diskBudget?: DiskBudget;
   waterLevel?: () => { includeWaterLevel: boolean; declined: string[] };
 }
 
@@ -79,7 +81,7 @@ export async function runAutoUpdateSweep(deps: AutoUpdateDeps, isCancelled: () =
     wlSettings?.includeWaterLevel && catalogDoc ? planCompanions(manifest, catalogDoc, wlSettings.declined) : [];
   if (candidates.length === 0 && companions.length === 0) return result;
 
-  const gate = await createDiskGate(deps.dataDir);
+  const gate = await (deps.diskBudget ?? createDiskBudget(deps.dataDir)).open();
   const fits = (bytes: number) => gate.fits(bytes);
 
   for (const install of candidates) {
@@ -96,7 +98,8 @@ export async function runAutoUpdateSweep(deps: AutoUpdateDeps, isCancelled: () =
       continue;
     }
     try {
-      deps.downloads.start(install.catalogSourceId, selectorOf(install), { refresh: true });
+      const job = deps.downloads.start(install.catalogSourceId, selectorOf(install), { refresh: true });
+      gate.hold(job.id, install.size_bytes);
       result.started.push(install.id);
     } catch {
       // Source removed from the catalog since install, or some other
@@ -123,7 +126,8 @@ export async function runAutoUpdateSweep(deps: AutoUpdateDeps, isCancelled: () =
       continue;
     }
     try {
-      deps.downloads.start(item.sourceId, item.selector, { origin: item.origin });
+      const job = deps.downloads.start(item.sourceId, item.selector, { origin: item.origin });
+      gate.hold(job.id, companionSizeEstimate(item, manifest.installs, catalogDoc!));
       result.started.push(id);
       startedIds.add(id);
     } catch {

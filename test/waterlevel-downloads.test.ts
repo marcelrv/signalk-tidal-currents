@@ -299,9 +299,17 @@ test('a refresh job whose install was deleted meanwhile is discarded (files remo
     assert.deepEqual(listDataFilesRecursive(s.root, /\.grb2$/), []);
 
     // Same for a static per-file grid.
+    // The catalog carries the real checksum of what the server sends, so the job verifies and finishes 'done'.
+    (s.doc.sources.find((x) => x.id === 'sep-grids')!.files[0] as any).sha256 = crypto
+      .createHash('sha256')
+      .update('grib-bytes')
+      .digest('hex');
     const g = s.engine.start('sep-grids', { filename: 'B_native_to_lat.grb2' }, { refresh: true });
-    await finish(s.engine, g.id);
+    const gridDone = await finish(s.engine, g.id);
+    assert.equal(gridDone.state, 'done', gridDone.error);
+    assert.equal(gridDone.resultInstallId, undefined);
     assert.deepEqual(readManifest(s.manifestPath).installs, []);
+    assert.deepEqual(listDataFilesRecursive(s.root, /\.grb2$/), [], 'no grid file left behind');
 
     // With the install present, a refresh replaces it and keeps its origin.
     writeManifestAtomic(
