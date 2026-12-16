@@ -1000,3 +1000,30 @@ test('SSE /downloads/:id/events on a terminal job closes at once and frees its p
     assert.ok(ended, 'stream ended after the snapshot');
   }
 });
+
+test('GET /datasets does not list a GRIB file under waterlevel/ as an orphan, and /priority has no water-level entries', async () => {
+  const { mgr, dataDir, manifestPath } = baseMgr();
+  fs.mkdirSync(path.join(dataDir, 'waterlevel', 'A'), { recursive: true });
+  fs.mkdirSync(path.join(dataDir, 'waterlevel', 'datum'), { recursive: true });
+  fs.writeFileSync(path.join(dataDir, 'waterlevel', 'A', 'a.grb2'), 'x');
+  fs.writeFileSync(path.join(dataDir, 'grib', 'cur.grb2'), 'x');
+  let manifest: InstallManifest = { manifest_version: 1, installs: [] };
+  const base = { catalogSourceId: 's', size_bytes: 1, downloaded_at: new Date().toISOString() };
+  manifest = upsertInstall(manifest, { ...base, id: 'cur', type: 'grib2', files: ['grib/cur.grb2'] });
+  manifest = upsertInstall(manifest, { ...base, id: 'wl', type: 'grib2-waterlevel', files: ['waterlevel/A/b.grb2'] });
+  manifest = upsertInstall(manifest, { ...base, id: 'sep', type: 'grib2-datum-separation', files: ['waterlevel/datum/s.grb2'] });
+  writeManifestAtomic(manifestPath, manifest);
+  const { router, call } = makeHarness();
+  registerManagerRoutes(router, mgr);
+
+  const datasets = (await call('GET', '/datasets')).body as any[];
+  assert.deepEqual(datasets.filter((d) => d.id.startsWith('orphan:')).length, 0, JSON.stringify(datasets));
+  // They are still listed as installs (Smart Cleanup / the UI need them).
+  assert.deepEqual(datasets.map((d) => d.id).sort(), ['cur', 'sep', 'wl']);
+
+  const priority = await call('GET', '/priority');
+  assert.deepEqual((priority.body as any).datasets, ['cur']);
+  // A stale persisted id of a water-level install is dropped too.
+  const put = await call('PUT', '/priority', { body: { datasets: ['wl', 'cur'] } });
+  assert.deepEqual((put.body as any).datasets, ['cur']);
+});

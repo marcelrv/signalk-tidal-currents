@@ -24,6 +24,7 @@ import * as path from 'path';
 import { Grib2Field, Grib2Grid, GridCell, isUsableWaterLevelField, locateGridCell, parseGrib2, sampleGrid } from './grib2.js';
 import { CurrentSample, KNOTS_TO_MS } from './predict.js';
 import { listDataFilesRecursive } from './utcef.js';
+import { WATERLEVEL_DIR } from './waterLevelDatum.js';
 
 const DEG2RAD = Math.PI / 180;
 const RAD2DEG = 180 / Math.PI;
@@ -285,7 +286,8 @@ export function buildGridSeries(all: TimeSlot[]): GridSeries[] {
 /** Parse every GRIB2 file in a directory (recursively — catalog filenames may carry subdir paths) into per-grid series. Pass a `cache` (owned by a long-lived source) to re-parse only files whose size/mtime changed. */
 export function loadGribDir(dir: string, cache?: GribFileCache): GribCurrentsData | null {
   if (!fs.existsSync(dir)) return null; // directory absent — GRIB source simply not configured
-  const entries = listDataFilesRecursive(dir, GRIB_EXT_RE);
+  // `waterlevel/` holds S-104 input, never currents: not walked, so its files are never decoded here.
+  const entries = listDataFilesRecursive(dir, GRIB_EXT_RE, 4, [WATERLEVEL_DIR]);
   if (entries.length === 0) {
     cache?.clear();
     return null;
@@ -678,7 +680,7 @@ export function createGribSource(dir: string, checkIntervalMs = 60_000): GribSou
 
   const currentSignature = (): string => {
     try {
-      return listDataFilesRecursive(dir, GRIB_EXT_RE)
+      return listDataFilesRecursive(dir, GRIB_EXT_RE, 4, [WATERLEVEL_DIR])
         .map((f) => {
           const st = fs.statSync(path.join(dir, f));
           return `${f}:${st.size}:${st.mtimeMs}`;

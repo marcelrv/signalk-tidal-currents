@@ -43,6 +43,7 @@ import {
   savePriorityOverrideAtomic,
 } from './priority.js';
 import { UTCEF_EXT_RE, createUtcefSource, listDataFilesRecursive } from './utcef.js';
+import { WATERLEVEL_DIR } from './waterLevelDatum.js';
 
 const PLUGIN_ID = 'signalk-tidal-currents';
 const DEG2RAD = Math.PI / 180;
@@ -335,7 +336,7 @@ function pluginConstructor(app: any) {
           } catch {
             // no manifest yet — keep the sentinel stamp
           }
-          const gribFiles = listDataFilesRecursive(dataDir, GRIB_EXT_RE);
+          const gribFiles = listDataFilesRecursive(dataDir, GRIB_EXT_RE, 4, [WATERLEVEL_DIR]);
           const utcefFiles = listDataFilesRecursive(dataDir, UTCEF_EXT_RE);
           stamp += `|${gribFiles.join(',')}|${utcefFiles.join(',')}|${currentDatasets.join(',')}|${currentPriority.join(',')}`;
           if (stamp !== rankStamp) {

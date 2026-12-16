@@ -70,6 +70,14 @@ export function waterLevelEligibility(datum: string | null | undefined, datumMet
   return { s100VerticalDatum: code, s104Eligible: true };
 }
 
+/**
+ * Top-level folder of the Data Directory that holds water-level and
+ * datum-separation downloads. Every GRIB-CURRENTS directory walk skips it (a
+ * water-level file there is never parsed, ranked or listed as an orphan), and
+ * water-level installs never enter the currents priority stack.
+ */
+export const WATERLEVEL_DIR = 'waterlevel';
+
 // ── router-data#45 vocabulary: file name tags and allowed datum_method pairs ──
 
 /** Catalog `vertical_datum` -> the tag a water-level file name carries (`<region_id>_wl_<tag>.grb2`, rule R1). */

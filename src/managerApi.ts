@@ -22,6 +22,7 @@ import { currentsInstalls, readManifest, removeInstall, upsertInstall, writeMani
 import { DEFAULT_PRIORITY, SourceType, isValidDatasetStack, isValidPriorityOrder, resolveDatasetStack } from './priority.js';
 import { StorageStats, cleanupCandidates, statStorage } from './storage.js';
 import { listDataFilesRecursive } from './utcef.js';
+import { WATERLEVEL_DIR } from './waterLevelDatum.js';
 
 /** Orphan-scan classification tag — same three labels the download engine's own subfolder convention uses, kept only for the `orphan:<tag>:<path>` id shape and the UI's type icon; not used to resolve a path (there's only one configured directory now). */
 export type OrphanTag = 'harmonic' | 'grib' | 'utcef';
@@ -196,7 +197,8 @@ function orphanDatasets(mgr: ManagerState): DatasetEntry[] {
   const scan = (tag: OrphanTag, pattern: RegExp, type: CatalogSourceType) => {
     let names: string[];
     try {
-      names = listDataFilesRecursive(mgr.dataDir, pattern);
+      // The GRIB (currents) pattern never lists `waterlevel/`: those files are not currents orphans.
+      names = listDataFilesRecursive(mgr.dataDir, pattern, 4, tag === 'grib' ? [WATERLEVEL_DIR] : []);
     } catch {
       return;
     }
