@@ -5,11 +5,11 @@
     "version": "0.1.0",
     "description": "S-111 surface currents and S-104 water level from the Tidal Currents plugin. `/coverage` is implemented; `/s111` and `/s104` are drafts (x-status: draft) and are NOT mounted yet. Vertical datum mapping is provisional (router-data#29)."
   },
-  "x-open-questions": [
-    "In-process handle (PropertyValues `currentsApi`) or HTTP: which does the chart provider use? Both run one handler and give identical answers.",
-    "Do separate grid and station files (one dataCodingFormat per file) suit the reader, or must a merged view be one file?",
-    "Instances with different time steps (GRIB 1 h, UTCEF 30 min), and an instance that is all FILL at times where another has data: does the reader combine them?",
-    "Root bounds of a file whose box crosses +-180: west > east (as /coverage reports it) or east + 360? Today the writer states -180..180."
+  "x-decisions": [
+    "Transport: the charts provider reads the in-process PropertyValue `tidalCurrentsS100` (`{ apiVersion, coverage(), s111(), s104() }`), which returns the same answers as these routes. HTTP stays for other clients and tests.",
+    "Files: grid and station data are separate files (one dataCodingFormat per file), as /coverage `files[]` splits them. The provider keys datasets by FILE NAME: every file answer must carry a distinct file name (see `Content-Disposition` on /s111 and /s104; `fileName` in the in-process answer).",
+    "Time axes: instances with different time steps (GRIB 1 h, UTCEF 30 min) in one file, and an instance that is FILL at a step where another has data, are fine for the provider's reader.",
+    "Bounds: a file whose box crosses +-180 states ISO 19115 bounds, west > east within -180..180 (as /coverage reports them). @dirkwa/s-100 1.4.1 writes that, root bounds included."
   ],
   "servers": [
     {
@@ -21,11 +21,11 @@
       "get": {
         "summary": "What S-100 data can be served for a box",
         "x-status": "implemented",
-        "x-open-questions": [
-          "In-process handle (PropertyValues `currentsApi`) or HTTP: which does the chart provider use? Both run one handler and give identical answers.",
-          "Do separate grid and station files (one dataCodingFormat per file) suit the reader, or must a merged view be one file?",
-          "Instances with different time steps (GRIB 1 h, UTCEF 30 min), and an instance that is all FILL at times where another has data: does the reader combine them?",
-          "Root bounds of a file whose box crosses +-180: west > east (as /coverage reports it) or east + 360? Today the writer states -180..180."
+        "x-decisions": [
+          "Transport: the charts provider reads the in-process PropertyValue `tidalCurrentsS100` (`{ apiVersion, coverage(), s111(), s104() }`), which returns the same answers as these routes. HTTP stays for other clients and tests.",
+          "Files: grid and station data are separate files (one dataCodingFormat per file), as /coverage `files[]` splits them. The provider keys datasets by FILE NAME: every file answer must carry a distinct file name (see `Content-Disposition` on /s111 and /s104; `fileName` in the in-process answer).",
+          "Time axes: instances with different time steps (GRIB 1 h, UTCEF 30 min) in one file, and an instance that is FILL at a step where another has data, are fine for the provider's reader.",
+          "Bounds: a file whose box crosses +-180 states ISO 19115 bounds, west > east within -180..180 (as /coverage reports them). @dirkwa/s-100 1.4.1 writes that, root bounds included."
         ],
         "description": "Metadata only: nothing is sampled. One `sources[]` entry per dataset that has data inside the box (a dataset with nothing in the box is not listed), in the user priority order (`rank` is the position), with the dataset's full extent, native resolution, time range and steps (ISO 8601 durations), depth, `nodesInBox`, version and ETag. A grid dataset whose slots have different depths is listed once per depth (same `id`, own `depth`, `time` (only the slots of that depth) and `nodesInBox`, filed in the matching `files[]` group): select a depth with the `depth` parameter of /s111; the time window alone does not select it. `files[]` says how the sources split into files: S-111 by layout (grid, stations) and depth, S-104 by vertical datum; a source that cannot be served (`s104Eligible: false`) is in no file. Data coding format: 2 = regular grid, 1 = fixed stations. Reflects changes at once (download, delete, priority). The ETag is in the body (`etag`); there is no HTTP ETag or 304 on this route. Also available in process: `coverage(bbox, { quantity })` on the separate `tidalCurrentsS100` PropertyValue (`apiVersion` 1), with the same JSON. Registered on `/plugins/signalk-tidal-currents` only, not on `/signalk/v2/api/currents`. With data loaded, a box without sources answers 200 with empty `files` and `sources`.\n\nWater level (S-104) is schema only for now: no source supplies it yet. Vertical datum vocabulary (router-data#45), with the S-100 code each maps to (PROVISIONAL, router-data#29): `msl` = 3, `lat` = 23, `mllw` = 12; `model_native`, `chs_cd`, `igld85`, `lwd` have no code yet (null, not eligible). `datum_method`: `raw`, `model_mdt`, `model_mean`, `provider_field`, `official_grid`, `tide_model_grid`. A source is S-104 eligible only when its datum has a code, is not `model_native` and the method is not `raw` (model level is refused until router-data#28). A missing datum is never defaulted.",
         "parameters": [
@@ -99,13 +99,13 @@
       "get": {
         "summary": "S-111 surface currents file (DRAFT, not mounted)",
         "x-status": "draft",
-        "x-open-questions": [
-          "In-process handle (PropertyValues `currentsApi`) or HTTP: which does the chart provider use? Both run one handler and give identical answers.",
-          "Do separate grid and station files (one dataCodingFormat per file) suit the reader, or must a merged view be one file?",
-          "Instances with different time steps (GRIB 1 h, UTCEF 30 min), and an instance that is all FILL at times where another has data: does the reader combine them?",
-          "Root bounds of a file whose box crosses +-180: west > east (as /coverage reports it) or east + 360? Today the writer states -180..180."
+        "x-decisions": [
+          "Transport: the charts provider reads the in-process PropertyValue `tidalCurrentsS100` (`{ apiVersion, coverage(), s111(), s104() }`), which returns the same answers as these routes. HTTP stays for other clients and tests.",
+          "Files: grid and station data are separate files (one dataCodingFormat per file), as /coverage `files[]` splits them. The provider keys datasets by FILE NAME: every file answer must carry a distinct file name (see `Content-Disposition` on /s111 and /s104; `fileName` in the in-process answer).",
+          "Time axes: instances with different time steps (GRIB 1 h, UTCEF 30 min) in one file, and an instance that is FILL at a step where another has data, are fine for the provider's reader.",
+          "Bounds: a file whose box crosses +-180 states ISO 19115 bounds, west > east within -180..180 (as /coverage reports them). @dirkwa/s-100 1.4.1 writes that, root bounds included."
         ],
-        "description": "DRAFT: not mounted yet (subproject 6). One HDF5 file for a box and a window: layout=grid (default) holds the gridded sources (GRIB), on their own nodes, cut to the box, no resampling: one instance per source, grid geometry and contiguous column run (a grid split at +-180 gives two), each carrying the source id; layout=stations holds the station sources (UTCEF, legacy stations with a flood/ebb axis), one instance per dataset. `/coverage` says which of the two a caller needs. A value is written only where the instance source answers (as /vector decides), else FILL. Speed knots, direction degrees true toward. One depth per file: a window that spans several depths of a dataset is refused unless `depth` selects one.",
+        "description": "DRAFT: not mounted yet (subproject 6). One HDF5 file for a box and a window: layout=grid (default) holds the gridded sources (GRIB), on their own nodes, cut to the box, no resampling: one instance per source, grid geometry and contiguous column run (a grid split at +-180 gives two), each carrying the source id; layout=stations holds the station sources (UTCEF, legacy stations with a flood/ebb axis), one instance per dataset. `/coverage` says which of the two a caller needs. A value is written only where the instance source answers (as /vector decides), else FILL. Speed knots, direction degrees true toward. One depth per file: a window that spans several depths of a dataset is refused unless `depth` selects one. The answer must carry a file name distinct from every other file of the same box (`Content-Disposition`), because the charts provider keys datasets by file name.",
         "parameters": [
           {
             "name": "bbox",
@@ -196,6 +196,12 @@
                 "schema": {
                   "type": "string"
                 }
+              },
+              "Content-Disposition": {
+                "description": "REQUIRED, DRAFT: `attachment; filename=\"<name>.h5\"` with a name that is DISTINCT per file (product, layout, depth, source and window, so the files of one /coverage `files[]` split never share a name): the charts provider keys datasets by file name. The in-process answer carries the same name as `fileName`.",
+                "schema": {
+                  "type": "string"
+                }
               }
             },
             "content": {
@@ -265,11 +271,11 @@
       "get": {
         "summary": "S-104 water level file (DRAFT, not mounted)",
         "x-status": "draft",
-        "x-open-questions": [
-          "In-process handle (PropertyValues `currentsApi`) or HTTP: which does the chart provider use? Both run one handler and give identical answers.",
-          "Do separate grid and station files (one dataCodingFormat per file) suit the reader, or must a merged view be one file?",
-          "Instances with different time steps (GRIB 1 h, UTCEF 30 min), and an instance that is all FILL at times where another has data: does the reader combine them?",
-          "Root bounds of a file whose box crosses +-180: west > east (as /coverage reports it) or east + 360? Today the writer states -180..180."
+        "x-decisions": [
+          "Transport: the charts provider reads the in-process PropertyValue `tidalCurrentsS100` (`{ apiVersion, coverage(), s111(), s104() }`), which returns the same answers as these routes. HTTP stays for other clients and tests.",
+          "Files: grid and station data are separate files (one dataCodingFormat per file), as /coverage `files[]` splits them. The provider keys datasets by FILE NAME: every file answer must carry a distinct file name (see `Content-Disposition` on /s111 and /s104; `fileName` in the in-process answer).",
+          "Time axes: instances with different time steps (GRIB 1 h, UTCEF 30 min) in one file, and an instance that is FILL at a step where another has data, are fine for the provider's reader.",
+          "Bounds: a file whose box crosses +-180 states ISO 19115 bounds, west > east within -180..180 (as /coverage reports them). @dirkwa/s-100 1.4.1 writes that, root bounds included."
         ],
         "description": "DRAFT: not mounted yet (subproject 8c, after router-data#27 and #28). Grid only; one vertical datum per file (merged: the highest-priority datum group, `/coverage` lists the others). Heights in metres above the datum. Mixed datums are refused.",
         "parameters": [
@@ -338,6 +344,12 @@
             "headers": {
               "ETag": {
                 "description": "Strong ETag of the answer: the contributing datasets (ids, versions, file sizes and mtimes), the source priority, the station reach and the normalised query. Changes right after a download, delete or priority change.",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Content-Disposition": {
+                "description": "REQUIRED, DRAFT: `attachment; filename=\"<name>.h5\"` with a name that is DISTINCT per file (product, layout, depth, source and window, so the files of one /coverage `files[]` split never share a name): the charts provider keys datasets by file name. The in-process answer carries the same name as `fileName`.",
                 "schema": {
                   "type": "string"
                 }

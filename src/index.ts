@@ -700,12 +700,12 @@ function pluginConstructor(app: any) {
   return plugin;
 }
 
-/** The four points still open with Dirk (tidal-currents#19); carried on every S-100 operation. */
-const S100_OPEN_QUESTIONS = [
-  'In-process handle (PropertyValues `currentsApi`) or HTTP: which does the chart provider use? Both run one handler and give identical answers.',
-  'Do separate grid and station files (one dataCodingFormat per file) suit the reader, or must a merged view be one file?',
-  'Instances with different time steps (GRIB 1 h, UTCEF 30 min), and an instance that is all FILL at times where another has data: does the reader combine them?',
-  'Root bounds of a file whose box crosses +-180: west > east (as /coverage reports it) or east + 360? Today the writer states -180..180.',
+/** What was agreed with the charts provider (tidal-currents#19); carried on every S-100 operation as `x-decisions`. */
+const S100_DECISIONS = [
+  'Transport: the charts provider reads the in-process PropertyValue `tidalCurrentsS100` (`{ apiVersion, coverage(), s111(), s104() }`), which returns the same answers as these routes. HTTP stays for other clients and tests.',
+  'Files: grid and station data are separate files (one dataCodingFormat per file), as /coverage `files[]` splits them. The provider keys datasets by FILE NAME: every file answer must carry a distinct file name (see `Content-Disposition` on /s111 and /s104; `fileName` in the in-process answer).',
+  "Time axes: instances with different time steps (GRIB 1 h, UTCEF 30 min) in one file, and an instance that is FILL at a step where another has data, are fine for the provider's reader.",
+  'Bounds: a file whose box crosses +-180 states ISO 19115 bounds, west > east within -180..180 (as /coverage reports them). @dirkwa/s-100 1.4.1 writes that, root bounds included.',
 ];
 
 const S100_BBOX_PARAM = {
@@ -770,6 +770,13 @@ const S100_FILE_RESPONSES = (product: string, badRequest: string) => ({
           'the station reach and the normalised query. Changes right after a download, delete or priority change.',
         schema: { type: 'string' },
       },
+      'Content-Disposition': {
+        description:
+          'REQUIRED, DRAFT: `attachment; filename="<name>.h5"` with a name that is DISTINCT per file (product, layout, depth, source and window, ' +
+          'so the files of one /coverage `files[]` split never share a name): the charts provider keys datasets by file name. ' +
+          'The in-process answer carries the same name as `fileName`.',
+        schema: { type: 'string' },
+      },
     },
     content: { 'application/x-hdf5': { schema: { type: 'string', format: 'binary' } } },
   },
@@ -801,7 +808,7 @@ const s100OpenApi = {
       'S-111 surface currents and S-104 water level from the Tidal Currents plugin. `/coverage` is implemented; ' +
       '`/s111` and `/s104` are drafts (x-status: draft) and are NOT mounted yet. Vertical datum mapping is provisional (router-data#29).',
   },
-  'x-open-questions': S100_OPEN_QUESTIONS,
+  'x-decisions': S100_DECISIONS,
   // The standalone document is served on its own, so its paths are relative to the plugin router.
   servers: [{ url: '/plugins/signalk-tidal-currents' }],
   paths: {
@@ -809,7 +816,7 @@ const s100OpenApi = {
       get: {
         summary: 'What S-100 data can be served for a box',
         'x-status': 'implemented',
-        'x-open-questions': S100_OPEN_QUESTIONS,
+        'x-decisions': S100_DECISIONS,
         description:
           'Metadata only: nothing is sampled. One `sources[]` entry per dataset that has data inside the box (a dataset with nothing in the box ' +
           "is not listed), in the user priority order (`rank` is the position), with the dataset's full extent, native resolution, time range and " +
@@ -853,14 +860,15 @@ const s100OpenApi = {
       get: {
         summary: 'S-111 surface currents file (DRAFT, not mounted)',
         'x-status': 'draft',
-        'x-open-questions': S100_OPEN_QUESTIONS,
+        'x-decisions': S100_DECISIONS,
         description:
           'DRAFT: not mounted yet (subproject 6). One HDF5 file for a box and a window: layout=grid (default) holds the gridded sources ' +
           '(GRIB), on their own nodes, cut to the box, no resampling: one instance per source, grid geometry and contiguous column run (a grid ' +
           'split at +-180 gives two), each carrying the source id; layout=stations holds the station sources ' +
           '(UTCEF, legacy stations with a flood/ebb axis), one instance per dataset. `/coverage` says which of the two a caller needs. ' +
           'A value is written only where the instance source answers (as /vector decides), else FILL. Speed knots, direction degrees true toward. ' +
-          'One depth per file: a window that spans several depths of a dataset is refused unless `depth` selects one.',
+          'One depth per file: a window that spans several depths of a dataset is refused unless `depth` selects one. ' +
+          'The answer must carry a file name distinct from every other file of the same box (`Content-Disposition`), because the charts provider keys datasets by file name.',
         parameters: [
           ...S100_FILE_PARAMS,
           S100_SOURCE_PARAM(
@@ -894,7 +902,7 @@ const s100OpenApi = {
       get: {
         summary: 'S-104 water level file (DRAFT, not mounted)',
         'x-status': 'draft',
-        'x-open-questions': S100_OPEN_QUESTIONS,
+        'x-decisions': S100_DECISIONS,
         description:
           'DRAFT: not mounted yet (subproject 8c, after router-data#27 and #28). Grid only; one vertical datum per file (merged: the ' +
           'highest-priority datum group, `/coverage` lists the others). Heights in metres above the datum. Mixed datums are refused.',

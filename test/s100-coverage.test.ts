@@ -1098,7 +1098,9 @@ test('openapi: /s111 and /s104 are drafts with the agreed parameters and respons
     assert.ok(op.responses['200'].content['application/x-hdf5']);
     assert.ok(op.responses['200'].headers.ETag);
     assert.ok(op.responses['503'].headers['Retry-After']);
-    assert.equal(op['x-open-questions'].length, 4);
+    assert.equal(op['x-open-questions'], undefined, 'the questions are settled');
+    assert.equal(op['x-decisions'].length, 4);
+    assert.match(op.responses['200'].headers['Content-Disposition'].description, /DISTINCT/);
   }
   assert.ok(spec.paths['/s111'].get.parameters.some((x: any) => x.name === 'step'));
   assert.deepEqual(spec.paths['/s104'].get.parameters.find((x: any) => x.name === 'layout').schema.enum, ['grid']);
