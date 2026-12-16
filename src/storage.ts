@@ -104,7 +104,13 @@ export function createDiskBudget(
   downloads?: { onAnyDone(listener: (job: { id: string }) => void): () => void },
 ): DiskBudget {
   const held = new Map<string, number>();
-  downloads?.onAnyDone((job) => void held.delete(job.id));
+  // Bytes of jobs that ended: a gate opened BEFORE they ended has a scan that
+  // does not contain their files yet, so it keeps counting them (see `open`).
+  let releasedTotal = 0;
+  downloads?.onAnyDone((job) => {
+    releasedTotal += held.get(job.id) ?? 0;
+    held.delete(job.id);
+  });
   const heldBytes = () => {
     let sum = 0;
     for (const b of held.values()) sum += b;
@@ -112,12 +118,14 @@ export function createDiskBudget(
   };
   return {
     async open() {
+      // Taken before the scan: a job that ends while it runs may or may not be in it, so count it (conservative).
+      const releasedAtOpen = releasedTotal;
       const storage = await statStorage(dataDir);
       const baseUsed = storage.totalBytes !== null && storage.freeBytes !== null ? storage.totalBytes - storage.freeBytes : null;
       return {
         fits(bytes) {
           if (storage.totalBytes === null || baseUsed === null) return true;
-          return (baseUsed + heldBytes() + bytes) / storage.totalBytes <= DISK_FULL_THRESHOLD;
+          return (baseUsed + heldBytes() + (releasedTotal - releasedAtOpen) + bytes) / storage.totalBytes <= DISK_FULL_THRESHOLD;
         },
         hold(jobId, bytes) {
           held.set(jobId, bytes);

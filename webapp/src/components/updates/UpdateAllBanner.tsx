@@ -151,7 +151,7 @@ export function UpdateAllBanner() {
           </p>
           <ul className="mb-4 list-inside list-disc text-xs text-muted">
             {updatable.map(({ dataset, source, row }) => (
-              <li key={dataset.id}>{row?.name ?? source!.name}</li>
+              <li key={dataset.id}>{row?.name ?? source?.name ?? dataset.name}</li>
             ))}
           </ul>
           <div className="flex justify-end gap-2">

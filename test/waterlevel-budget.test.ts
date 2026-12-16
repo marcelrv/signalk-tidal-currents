@@ -131,3 +131,38 @@ test('a catch-up whose switch went off while the disk was scanned starts nothing
   assert.deepEqual(await startPlannedCompanions({ ...deps, diskBudget: b.budget }, [], () => true), ['cur-wl:A:forecast']);
   assert.deepEqual(b.holds, [['j1', 10]]);
 });
+
+test('a job that ends after a gate was opened still counts against that gate until a fresh scan', async () => {
+  const listeners: Array<(j: { id: string }) => void> = [];
+  const budget = createDiskBudget(os.tmpdir(), {
+    onAnyDone: (l) => {
+      listeners.push(l);
+      return () => {};
+    },
+  });
+  await withStatfs(1000, 1000, async () => {
+    const early = await budget.open();
+    early.hold('j1', 500);
+    const gate = await budget.open(); // scan: 0 used + 500 held
+    assert.equal(gate.fits(400), true);
+    listeners.forEach((l) => l({ id: 'j1' })); // ends AFTER the scan: its files are not in `gate`'s numbers
+    assert.equal(gate.fits(500), false, 'its 500 bytes are not forgotten (500 + 500 > 900)');
+    assert.equal(gate.fits(400), true);
+    // A fresh scan sees the files on disk instead (here the mocked disk is still empty).
+    assert.equal((await budget.open()).fits(900), true);
+  });
+});
+
+test('the sweep re-reads the water-level switch before each companion start', async () => {
+  const s = setup(false);
+  let reads = 0;
+  const r = await runAutoUpdateSweep({
+    catalog: s.catalog,
+    downloads: s.e,
+    manifestPath: s.manifestPath,
+    dataDir: s.root,
+    waterLevel: () => ({ includeWaterLevel: ++reads === 1, declined: [] }), // on for planning, off by the first start
+  });
+  assert.deepEqual(r.started, []);
+  assert.deepEqual(s.started, []);
+});

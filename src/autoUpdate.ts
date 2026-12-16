@@ -112,6 +112,8 @@ export async function runAutoUpdateSweep(deps: AutoUpdateDeps, isCancelled: () =
   const startedIds = new Set(result.started);
   for (const item of companions) {
     if (isCancelled()) break;
+    // The switch may have gone off while the disk was scanned or earlier starts ran.
+    if (!deps.waterLevel?.().includeWaterLevel) break;
     const id = plannedInstallId(item, catalogDoc!);
     // A grid is only useful next to its water-level file: skip it when that
     // file was skipped or failed to start in this pass (it is planned again
