@@ -361,28 +361,59 @@ function currentSources(state: ApiState, ctx: ResolveCtx, box: BboxWrap): Source
   const fullOf = (layer: CtxLayer): CtxLayer =>
     ctx.fullLayers.find((f) => f.type === 'grib2' && f.stack === layer.stack && f.datasetId === layer.datasetId) ?? layer;
 
-  // UTCEF: one pass over the stations (request-scoped), grouped by dataset.
-  let utcefStats: Map<string, StationStats> | null = null;
-  const utcefStatsOf = (): Map<string, StationStats> => {
-    if (utcefStats) return utcefStats;
-    utcefStats = new Map();
+  // UTCEF: one pass over the stations (request-scoped), grouped by FILE; a dataset is then the merge of its files.
+  let utcefByFile: Map<string, StationStats> | null = null;
+  const utcefFileStats = (): Map<string, StationStats> => {
+    if (utcefByFile) return utcefByFile;
+    utcefByFile = new Map();
     const items = ctx.utcef!.currentStations;
     const inBox = new Set(ranksIn(ctx.utcefIndex!.points, box));
-    const labelOfFile = new Map<string, string>();
     for (let r = 0; r < items.length; r++) {
       const st = items[r];
       const key = st.file ?? '';
-      let id = labelOfFile.get(key);
-      if (id === undefined) labelOfFile.set(key, (id = datasetOfFile('utcef', st.file)));
-      let s = utcefStats.get(id);
-      if (!s) utcefStats.set(id, (s = { arcs: [], south: 90, north: -90, inBox: 0, files: new Set() }));
+      let s = utcefByFile.get(key);
+      if (!s) utcefByFile.set(key, (s = { arcs: [], south: 90, north: -90, inBox: 0, files: new Set() }));
       s.arcs.push({ start: st.longitude, width: 0 });
       if (st.latitude < s.south) s.south = st.latitude;
       if (st.latitude > s.north) s.north = st.latitude;
       if (inBox.has(r)) s.inBox++;
       if (st.file !== undefined) s.files.add(st.file);
     }
-    return utcefStats;
+    return utcefByFile;
+  };
+  const mergeStats = (parts: StationStats[]): StationStats => {
+    const m: StationStats = { arcs: [], south: 90, north: -90, inBox: 0, files: new Set() };
+    for (const p of parts) {
+      for (const a of p.arcs) m.arcs.push(a);
+      m.south = Math.min(m.south, p.south);
+      m.north = Math.max(m.north, p.north);
+      m.inBox += p.inBox;
+      for (const f of p.files) m.files.add(f);
+    }
+    return m;
+  };
+  /**
+   * A named (stack) dataset is built from its OWN files, as `sampleS111Stations({ source: id })` answers it, so a file
+   * two datasets share counts for both. The stack's own fallback labels (`utcef:<file>`, files no stack entry owns) are
+   * first-owner attribution, as the sampler's merged answer labels them.
+   */
+  const utcefStatsOfDataset = (files: ReadonlySet<string>): StationStats => {
+    const byFile = utcefFileStats();
+    return mergeStats([...files].map((f) => byFile.get(f)).filter((x): x is StationStats => !!x));
+  };
+  let unownedStats: Map<string, StationStats> | null = null;
+  const utcefUnownedStats = (): Map<string, StationStats> => {
+    if (unownedStats) return unownedStats;
+    const groups = new Map<string, StationStats[]>();
+    for (const [file, st] of utcefFileStats()) {
+      const id = datasetOfFile('utcef', file === '' ? undefined : file);
+      if (stackIndex.has(id)) continue; // owned by a stack dataset: that one describes it
+      let list = groups.get(id);
+      if (!list) groups.set(id, (list = []));
+      list.push(st);
+    }
+    unownedStats = new Map([...groups].map(([id, list]) => [id, mergeStats(list)]));
+    return unownedStats;
   };
 
   const stationsDto = (
@@ -445,17 +476,17 @@ function currentSources(state: ApiState, ctx: ResolveCtx, box: BboxWrap): Source
       }
     } else if (layer.type === 'utcef') {
       if (!ctx.utcef || !ctx.utcefIndex) continue;
-      const stats = utcefStatsOf();
-      const ids =
-        layer.datasetId !== undefined
-          ? [layer.datasetId]
-          : // A fallback layer: the datasets no stack layer listed, those with stations in the box, in stack order.
-            [...stats.keys()]
-              .filter((id) => (stats.get(id)?.inBox ?? 0) > 0)
-              .sort((a, b) => (stackIndex.get(a) ?? 1e9) - (stackIndex.get(b) ?? 1e9));
+      // A stack layer is its dataset, from its own files. A fallback layer: the files no stack entry owns, grouped
+      // as `utcef:<file>`, those with stations in the box.
+      const stats = layer.datasetId === undefined ? utcefUnownedStats() : undefined;
+      const ids = layer.datasetId !== undefined ? [layer.datasetId] : [...stats!.keys()].filter((id) => (stats!.get(id)?.inBox ?? 0) > 0);
       for (const id of ids) {
         if (seen.has(id)) continue;
-        const s = stats.get(id);
+        const s = stats
+          ? stats.get(id)
+          : utcefStatsOfDataset(
+              layer.files ?? new Set([...utcefFileStats().keys()].filter((f) => datasetOfFile('utcef', f === '' ? undefined : f) === id)),
+            );
         if (!s) continue;
         seen.add(id);
         order.push(() => {

@@ -1677,3 +1677,37 @@ test('coverage: listed exactly when the sampler writes a value, over many boxes 
     }
   assert.ok(seen[0] > 5 && seen[1] > 5, `both outcomes occur: ${seen}`);
 });
+
+// ── 14. A UTCEF file shared by two stack datasets belongs to both ──
+
+test('coverage: a UTCEF file two stack datasets share is listed for both, and each id samples that station', async () => {
+  const state = stateOf({
+    utcef: { 'shared.utcef': [['SH', 53.2, 5.2]], 'a-only.utcef': [['AO', 51, 3]], 'b-only.utcef': [['BO', 50, 2]] },
+    stack: [
+      { id: 'A', type: 'utcef', files: ['shared.utcef', 'a-only.utcef'] },
+      { id: 'B', type: 'utcef', files: ['shared.utcef', 'b-only.utcef'] },
+    ],
+  });
+  // The box holds only the shared station.
+  const c = await cover(state, '5,53,5.5,53.5');
+  assert.deepEqual(ids(c), ['A', 'B']);
+  for (const id of ['A', 'B']) assert.equal(sourceOf(c, id).nodesInBox, 1, id);
+  assert.deepEqual(c.files, [{ product: 'S-111', layout: 'stations', dataCodingFormat: 1, depth: null, sources: ['A', 'B'] }]);
+  for (const id of ['A', 'B']) {
+    const d = await sampleS111Stations(state, { box: box('5,53,5.5,53.5'), start: T0, end: T0 + HOUR, source: id });
+    assert.deepEqual(
+      d.instances.map((i) => [i.datasetId, i.stations?.ids]),
+      [[id, ['SH']]],
+      id,
+    );
+  }
+  // Each dataset's extent comes from its own files only.
+  const wide = await cover(state, '-10,40,10,60');
+  assert.deepEqual([sourceOf(wide, 'A').extent.south, sourceOf(wide, 'A').extent.north], [51, 53.2]);
+  assert.deepEqual([sourceOf(wide, 'B').extent.south, sourceOf(wide, 'B').extent.north], [50, 53.2]);
+  // A box with a station only the first dataset owns lists A alone.
+  assert.deepEqual(ids(await cover(state, '2.5,50.5,3.5,51.5')), ['A']);
+  // No stack: the files are first-owner `utcef:<file>` labels, each file once (not duplicated into datasets).
+  const bare = stateOf({ utcef: { 'shared.utcef': [['SH', 53.2, 5.2]], 'a-only.utcef': [['AO', 51, 3]] } });
+  assert.deepEqual(ids(await cover(bare, '-10,40,10,60')).sort(), ['utcef:a-only.utcef', 'utcef:shared.utcef']);
+});
