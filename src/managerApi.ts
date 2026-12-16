@@ -33,7 +33,7 @@ import {
 import { WATERLEVEL_DIR } from './waterLevelDatum.js';
 
 /** Orphan-scan classification tag — same three labels the download engine's own subfolder convention uses, kept only for the `orphan:<tag>:<path>` id shape and the UI's type icon; not used to resolve a path (there's only one configured directory now). */
-export type OrphanTag = 'harmonic' | 'grib' | 'utcef';
+export type OrphanTag = 'harmonic' | 'grib' | 'utcef' | 'waterlevel';
 
 interface MReq {
   params: Record<string, string>;
@@ -148,6 +148,8 @@ interface DatasetEntry {
   origin?: InstallOrigin;
   /** Water-level installs: install ids of the separation grids they use. */
   datumDeps?: string[];
+  /** Per-file installs (a datum grid): the catalog file, which a refresh re-selects. */
+  filename?: string;
   /** Water-level installs: the currents source and region the catalog links this file to. */
   companionOf?: { sourceId: string; regionId: string };
   contributor?: string;
@@ -236,6 +238,7 @@ function installedDatasets(mgr: ManagerState): DatasetEntry[] {
       sourceUrl: source?.url,
     };
     if (install.datumDeps) entry.datumDeps = install.datumDeps;
+    if (install.filename) entry.filename = install.filename;
     if (install.type === 'grib2-waterlevel' && catalogDoc) {
       const link = catalogFileOf(catalogDoc, install);
       if (link?.source.currents_source_id && link.file.currents_region_id) {
@@ -259,6 +262,16 @@ function installedDatasets(mgr: ManagerState): DatasetEntry[] {
  * anymore, and a manually-dropped file works from any subpath, not just the
  * download engine's own `harmonic`/`grib`/`utcef` convention.
  */
+/** True while a queued/active job belongs to a water-level or datum-separation source. */
+function waterLevelJobInFlight(mgr: ManagerState): boolean {
+  const sources = mgr.catalog.get().document?.sources ?? [];
+  return mgr.downloads.list().some((j) => {
+    if (j.state !== 'queued' && j.state !== 'active') return false;
+    const type = sources.find((s) => s.id === j.catalogSourceId)?.type;
+    return type === 'grib2-waterlevel' || type === 'grib2-datum-separation';
+  });
+}
+
 function orphanDatasets(mgr: ManagerState): DatasetEntry[] {
   const manifest = readManifest(mgr.manifestPath);
   const referenced = new Set(manifest.installs.flatMap((i) => i.files));
@@ -296,6 +309,35 @@ function orphanDatasets(mgr: ManagerState): DatasetEntry[] {
   scan('harmonic', /^HARMONIC(\.IDX)?$|^HARMONICS_NO_US(\.IDX)?$/i, 'harmonic');
   scan('grib', /\.(grb2|grib2|grb|grib)$/i, 'grib2');
   scan('utcef', /\.utcef(\.gz)?$/i, 'utcef');
+
+  // Water-level files nothing tracks (a failed delete, a copy by hand). Not
+  // part of the currents scan above, and one existsSync when there is no such
+  // folder. While a water-level or grid job runs, its finished files are on
+  // disk before the manifest names them, so nothing is listed then.
+  const wlDir = path.join(mgr.dataDir, WATERLEVEL_DIR);
+  if (fs.existsSync(wlDir) && !waterLevelJobInFlight(mgr)) {
+    for (const rel of listDataFilesRecursive(wlDir, /\.(grb2|grib2|grb|grib)$/i)) {
+      const f = `${WATERLEVEL_DIR}/${rel}`;
+      if (referenced.has(f)) continue;
+      let sizeBytes: number;
+      try {
+        sizeBytes = fs.statSync(path.join(mgr.dataDir, f)).size;
+      } catch {
+        continue;
+      }
+      results.push({
+        id: `orphan:waterlevel:${f}`,
+        catalogSourceId: null,
+        type: rel.startsWith('datum/') ? 'grib2-datum-separation' : 'grib2-waterlevel',
+        name: f,
+        files: [f],
+        sizeBytes,
+        downloadedAt: null,
+        status: 'active',
+        autoUpdate: false,
+      });
+    }
+  }
   return results;
 }
 
@@ -538,9 +580,9 @@ export function registerManagerRoutes(
       return;
     }
 
-    const orphanMatch = /^orphan:(harmonic|grib|utcef):(.+)$/.exec(id);
+    const orphanMatch = /^orphan:(harmonic|grib|utcef|waterlevel):(.+)$/.exec(id);
     if (orphanMatch) {
-      const [, , filename] = orphanMatch; // tag is no longer needed to resolve a path — one shared Data Directory now
+      const [, tag, filename] = orphanMatch; // one shared Data Directory: the tag only matters for water level, which is confined to waterlevel/
       // The filename comes from the URL param. Forward-slash subpaths are
       // legitimate (catalog downloads land in subdirs, and the orphan scan
       // reports them that way) — but reject backslashes, parent traversal,
@@ -551,6 +593,11 @@ export function registerManagerRoutes(
         return;
       }
       const target = path.join(mgr.dataDir, filename);
+      // A water-level orphan may only ever be a file under waterlevel/: this tag must not reach the currents data.
+      if (tag === 'waterlevel' && !isWithinManagedDir(target, path.join(mgr.dataDir, WATERLEVEL_DIR))) {
+        res.status(400).json({ error: 'refused: path outside the water-level directory' });
+        return;
+      }
       if (!isWithinManagedDir(target, mgr.dataDir)) {
         res.status(400).json({ error: 'refused: path outside the managed directory' });
         return;
@@ -673,6 +720,11 @@ export function registerManagerRoutes(
       // `refresh: true` = an Update of something installed: it keeps the
       // install's origin and never brings back a declined companion.
       const refresh = body.refresh === true;
+      // Datum grids are never installed by hand: they come with a water-level file and are only refreshed.
+      if (!refresh && mgr.catalog.get().document?.sources.find((s) => s.id === body.sourceId)?.type === 'grib2-datum-separation') {
+        res.status(400).json({ error: 'datum-separation grids are installed with their water-level file; only a refresh is accepted' });
+        return;
+      }
       const job = mgr.downloads.start(body.sourceId, selector, refresh ? { refresh: true } : { origin: 'user' });
       if (wlId && !refresh) mgr.autoDownload.undecline(wlId);
       res.json(job);

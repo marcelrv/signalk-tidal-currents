@@ -344,3 +344,31 @@ test('the job carries the requested origin; a refresh has none', async () => {
     assert.equal(engine.start('cur-wl', { region_id: 'C' }, { refresh: true }).origin, undefined);
   });
 });
+
+test('a refresh of a datum grid keeps origin dependency and its datumDeps-listing water level is untouched', async () => {
+  await withServer(async (baseUrl) => {
+    const s = setup(baseUrl);
+    unhash(s.doc);
+    writeManifestAtomic(
+      s.manifestPath,
+      upsertInstall(
+        { manifest_version: 1, installs: [] },
+        {
+          id: 'sep-grids:B_native_to_lat.grb2',
+          catalogSourceId: 'sep-grids',
+          type: 'grib2-datum-separation',
+          files: ['waterlevel/datum/B_native_to_lat.grb2'],
+          size_bytes: 1,
+          downloaded_at: '2026-01-01T00:00:00Z',
+          filename: 'B_native_to_lat.grb2',
+          origin: 'dependency',
+        },
+      ),
+    );
+    const j = s.engine.start('sep-grids', { filename: 'B_native_to_lat.grb2' }, { refresh: true });
+    assert.equal((await finish(s.engine, j.id)).state, 'done');
+    const [i] = readManifest(s.manifestPath).installs;
+    assert.equal(i.origin, 'dependency');
+    assert.equal(i.filename, 'B_native_to_lat.grb2');
+  });
+});

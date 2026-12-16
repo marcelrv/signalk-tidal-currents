@@ -1083,7 +1083,7 @@ test('SSE /downloads/:id/events on a terminal job closes at once and frees its p
   }
 });
 
-test('GET /datasets does not list a GRIB file under waterlevel/ as an orphan, and /priority has no water-level entries', async () => {
+test('a GRIB file under waterlevel/ is never a currents orphan, and /priority has no water-level entries', async () => {
   const { mgr, dataDir, manifestPath } = baseMgr();
   fs.mkdirSync(path.join(dataDir, 'waterlevel', 'A'), { recursive: true });
   fs.mkdirSync(path.join(dataDir, 'waterlevel', 'datum'), { recursive: true });
@@ -1099,9 +1099,20 @@ test('GET /datasets does not list a GRIB file under waterlevel/ as an orphan, an
   registerManagerRoutes(router, mgr);
 
   const datasets = (await call('GET', '/datasets')).body as any[];
-  assert.deepEqual(datasets.filter((d) => d.id.startsWith('orphan:')).length, 0, JSON.stringify(datasets));
+  // Never a currents (grib) orphan; the stray file is a water-level orphan of its own kind.
+  assert.deepEqual(datasets.filter((d) => d.id.startsWith('orphan:grib:')).length, 0, JSON.stringify(datasets));
+  assert.deepEqual(
+    datasets.filter((d) => d.id.startsWith('orphan:')).map((d) => d.id),
+    ['orphan:waterlevel:waterlevel/A/a.grb2'],
+  );
   // They are still listed as installs (Smart Cleanup / the UI need them).
-  assert.deepEqual(datasets.map((d) => d.id).sort(), ['cur', 'sep', 'wl']);
+  assert.deepEqual(
+    datasets
+      .filter((d) => !d.id.startsWith('orphan:'))
+      .map((d) => d.id)
+      .sort(),
+    ['cur', 'sep', 'wl'],
+  );
 
   const priority = await call('GET', '/priority');
   assert.deepEqual((priority.body as any).datasets, ['cur']);
@@ -1354,4 +1365,82 @@ test('DELETE cascade: a grid the retained companion resolves to through the cata
   const res = await h.call('DELETE', '/datasets/:id', { params: { id: 'cur-grib:B:forecast' } });
   assert.deepEqual(res.body, { ok: true, failed: ['cur-wl:B:forecast'] });
   assert.ok(readManifest(h.manifestPath).installs.some((i) => i.id === 'sep-grids:B_native_to_lat.grb2'));
+});
+
+// ── orphans under waterlevel/, grid refresh ──
+
+test('orphans under waterlevel/ are listed (grids as datum separation), tracked files and .part files are not, and they stay out of the priority stack', async () => {
+  const h = wlHarness([wlI('A')]);
+  const put = (rel: string) => {
+    fs.mkdirSync(path.dirname(path.join(h.dataDir, rel)), { recursive: true });
+    fs.writeFileSync(path.join(h.dataDir, rel), 'x');
+  };
+  put('waterlevel/B/stray.grb2');
+  put('waterlevel/datum/stray_grid.grb2');
+  put('waterlevel/B/job.grb2.part');
+  const datasets = ((await h.call('GET', '/datasets', {})).body as any[]).filter((d) => d.id.startsWith('orphan:'));
+  assert.deepEqual(datasets.map((d) => [d.id, d.type]).sort(), [
+    ['orphan:waterlevel:waterlevel/B/stray.grb2', 'grib2-waterlevel'],
+    ['orphan:waterlevel:waterlevel/datum/stray_grid.grb2', 'grib2-datum-separation'],
+  ]);
+  const priority = await h.call('GET', '/priority');
+  assert.ok(!(priority.body as any).datasets.some((d: string) => d.startsWith('orphan:')));
+});
+
+test('no orphan scan of waterlevel/ when the folder is absent, and none while a water-level job is running', async () => {
+  const none = wlHarness([curI('A')]);
+  let lists = 0;
+  const realList = none.mgr.downloads.list;
+  none.mgr.downloads.list = () => {
+    lists++;
+    return realList();
+  };
+  await none.call('GET', '/datasets', {});
+  assert.equal(lists, 0, 'folder absent: not even the job list is read');
+
+  const busy = wlHarness([]);
+  fs.mkdirSync(path.join(busy.dataDir, 'waterlevel/B'), { recursive: true });
+  fs.writeFileSync(path.join(busy.dataDir, 'waterlevel/B/half.grb2'), 'x');
+  busy.mgr.downloads.list = () => [{ id: 'j', catalogSourceId: 'cur-wl', state: 'active', bytes: 0, totalBytes: null }];
+  const res = (await busy.call('GET', '/datasets', {})).body as any[];
+  assert.deepEqual(
+    res.filter((d) => d.id.startsWith('orphan:')),
+    [],
+  );
+});
+
+test('DELETE an orphan under waterlevel/ removes the file; traversal, absolute and backslash paths and paths outside waterlevel/ are refused', async () => {
+  const h = wlHarness([]);
+  fs.mkdirSync(path.join(h.dataDir, 'waterlevel/B'), { recursive: true });
+  fs.writeFileSync(path.join(h.dataDir, 'waterlevel/B/stray.grb2'), 'x');
+  fs.writeFileSync(path.join(h.dataDir, 'grib/cur.grb2'), 'x');
+  for (const bad of ['../grib/x.grb2', '/etc/passwd', 'waterlevel\\B\\x.grb2', 'waterlevel/../grib/cur.grb2', 'grib/cur.grb2']) {
+    const r = await h.call('DELETE', '/datasets/:id', { params: { id: `orphan:waterlevel:${bad}` } });
+    assert.equal(r.statusCode, 400, bad);
+  }
+  assert.ok(fs.existsSync(path.join(h.dataDir, 'grib/cur.grb2')));
+  const ok = await h.call('DELETE', '/datasets/:id', { params: { id: 'orphan:waterlevel:waterlevel/B/stray.grb2' } });
+  assert.equal(ok.statusCode, 200);
+  assert.ok(!fs.existsSync(path.join(h.dataDir, 'waterlevel/B/stray.grb2')));
+});
+
+test('POST /downloads for a separation grid is refresh-only; /datasets carries the grid filename', async () => {
+  const started: Array<[string, unknown, unknown]> = [];
+  const h = wlHarness([gridI({ origin: 'dependency' })]);
+  h.mgr.downloads = {
+    ...h.mgr.downloads,
+    start: (sourceId, selector, options) => {
+      started.push([sourceId, selector, options]);
+      return { id: 'j', catalogSourceId: sourceId, state: 'queued', bytes: 0, totalBytes: null };
+    },
+  };
+  const plain = await h.call('POST', '/downloads', { body: { sourceId: 'sep-grids', filename: 'B_native_to_lat.grb2' } });
+  assert.equal(plain.statusCode, 400);
+  assert.deepEqual(started, []);
+  const refresh = await h.call('POST', '/downloads', { body: { sourceId: 'sep-grids', filename: 'B_native_to_lat.grb2', refresh: true } });
+  assert.equal(refresh.statusCode, 200);
+  assert.deepEqual(started[0][1], { region_id: undefined, type: undefined, variant: undefined, filename: 'B_native_to_lat.grb2' });
+  assert.deepEqual(started[0][2], { refresh: true });
+  const ds = ((await h.call('GET', '/datasets', {})).body as any[]).find((d) => d.id === 'sep-grids:B_native_to_lat.grb2');
+  assert.equal(ds.filename, 'B_native_to_lat.grb2');
 });
