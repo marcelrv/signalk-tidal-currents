@@ -2,7 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 /**
- * `GET /coverage` (subproject 3 of docs/s100-design.md): which S-100 data the
+ * `GET /coverage` and `coverage()` on the in-process `tidalCurrentsS100` handle (src/currentsS100Api.ts; subproject 3
+ * of docs/s100-design.md): which S-100 data the
  * plugin can serve for a box, in the user's priority order. Metadata only:
  * nothing is sampled, no prediction is made.
  *
@@ -43,7 +44,7 @@ import * as path from 'node:path';
 
 import type { ApiState, DatasetVersion, Req, Res } from './api.js';
 import { BboxWrap, createResolveCtxForBox, normalizeLon, parseBboxWrap } from './bbox.js';
-import type { CoverageBboxDto, CoverageDepthDto, CoverageDto, CoverageFileDto, CoverageSourceDto } from './currentsApi.js';
+import type { CoverageBboxDto, CoverageDepthDto, CoverageDto, CoverageFileDto, CoverageSourceDto } from './currentsS100Api.js';
 import { GridSeries, gribSubsetSeries } from './gribcurrents.js';
 import { isVectorCapable } from './predict.js';
 import { CtxLayer, ResolveCtx, stationReachKm } from './resolve.js';

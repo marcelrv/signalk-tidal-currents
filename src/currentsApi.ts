@@ -18,7 +18,7 @@
  * and rejects while the plugin is stopped, so it never serves stale data.
  */
 
-import { ApiState, Req, Res, handleCoverage, handleStationTimeline, handleStations } from './api.js';
+import { ApiState, Req, Res, handleStationTimeline, handleStations } from './api.js';
 import { CurrentSample } from './predict.js';
 
 /** PropertyValues name the handle is emitted under. */
@@ -50,116 +50,11 @@ export interface CurrentTimelineDto {
   timeline: CurrentSample[];
 }
 
-/** S-100 vertical depth of a current source / file: metres below datum 3 (MSL); `null` = surface values. */
-export interface CoverageDepthDto {
-  kind: 'heightOrDepth';
-  depth: number;
-  verticalDatum: 3;
-}
-
-/** Bounds of the requested box. `west > east` (`crosses`) = a box running east across +-180. */
-export interface CoverageBboxDto {
-  west: number;
-  south: number;
-  east: number;
-  north: number;
-  crosses: boolean;
-}
-
-/** One data source (dataset) that reaches the box. See the OpenAPI `CoverageSource` schema. */
-export interface CoverageSourceDto {
-  /** Stack entry id: a manifest install id, `orphan:grib:<file>`, `orphan:utcef:<file>`, or `legacy:harmonic`. */
-  id: string;
-  /** 0-based position in `sources[]` (the user's priority order). */
-  rank: number;
-  kind: 'gribForecast' | 'harmonicPrediction';
-  quantity: 'current' | 'waterLevel';
-  /** S-100 dataDynamicity: 5 = forecast, 2 = astronomical prediction. */
-  dataDynamicity: 5 | 2;
-  layout: 'grid' | 'stations';
-  /** S-100 dataCodingFormat: 2 = regular grid, 1 = fixed stations. */
-  dataCodingFormat: 2 | 1;
-  /** The dataset's full extent, longitudes in -180..180; a dataset crossing +-180 has `west > east`. */
-  extent: { west: number; south: number; east: number; north: number };
-  /** GRIB cell size in degrees (finest series); null for stations. */
-  resolution: { dLon: number; dLat: number } | null;
-  /** Current grids and stations only (absent for water level): null = surface. */
-  depth?: CoverageDepthDto | null;
-  time: {
-    start: string | null;
-    end: string | null;
-    /** ISO 8601 durations of the distinct intervals between consecutive valid times, e.g. ["PT1H","PT3H"]. */
-    steps: string[];
-    count?: number;
-    defaultStep?: string;
-  };
-  /** Grids: nodes inside the box at stride 1 (as the sampler plans them). Stations: stations inside the box. */
-  nodesInBox: number;
-  version?: { cycle?: string; downloadedAt?: string; sha256?: string };
-  lastUpdated: string | null;
-  etag: string;
-  /** Water level only. */
-  datum?: string | null;
-  datumMethod?: string | null;
-  s100VerticalDatum?: number | null;
-  s104Eligible?: boolean;
-  notEligibleReason?: string;
-}
-
-/** One file `/s111` or `/s104` would answer with. */
-export type CoverageFileDto =
-  | {
-      product: 'S-111';
-      layout: 'grid' | 'stations';
-      dataCodingFormat: 2 | 1;
-      /** null = surface. */
-      depth: CoverageDepthDto | null;
-      /** Source ids, priority order. */
-      sources: string[];
-    }
-  | {
-      product: 'S-104';
-      layout: 'grid';
-      dataCodingFormat: 2;
-      verticalDatum: number;
-      sources: string[];
-    };
-
-/** Body of `GET /coverage` (and result of `getCoverage`). */
-export interface CoverageDto {
-  bbox: CoverageBboxDto;
-  /** Strong ETag of this answer: changes with the data, the priority order, the station reach, the box and the quantity. */
-  etag: string;
-  /** Limits of one `/s111` / `/s104` answer: values = nodes x steps, maxSteps per instance. */
-  budget: { values: number; maxSteps: number };
-  files: CoverageFileDto[];
-  /** In the user's priority order. */
-  sources: CoverageSourceDto[];
-}
-
 export interface CurrentsApiV1 {
   readonly version: 1;
   readonly providerId: string;
   findStations(latitude: number, longitude: number, limit?: number): Promise<CurrentStationDto[]>;
   getTimeline(stationId: string, startIso: string, endIso: string, stepMinutes?: number): Promise<CurrentTimelineDto>;
-  /**
-   * What S-100 data (S-111 currents, S-104 water level) the plugin can serve for a box: the same JSON as
-   * `GET /plugins/signalk-tidal-currents/coverage?bbox=west,south,east,north[&quantity=]`. `west > east` is a box
-   * crossing +-180. Metadata only, nothing is sampled. Rejects with `CurrentsApiError` 400 (bad box or quantity)
-   * or 503 (plugin stopped, or no data loaded). Optional: absent on plugin versions without S-100 output.
-   */
-  getCoverage?(
-    bbox: { west: number; south: number; east: number; north: number },
-    opts?: { quantity?: 'current' | 'waterLevel' },
-  ): Promise<CoverageDto>;
-  /**
-   * Declared for the contract, NOT implemented yet: `getS111` / `getS104` (the file bytes plus `etag`, `source` and
-   * `dataCodingFormat`) land with subproject 6 (`/s111`) and 8c (`/s104`), `onChange` (listener for data, priority
-   * and stack changes, returns an unsubscribe function) with subproject 7. Consumers must feature-detect them.
-   */
-  getS111?(...args: unknown[]): Promise<unknown>;
-  getS104?(...args: unknown[]): Promise<unknown>;
-  onChange?(listener: (event: unknown) => void): () => void;
 }
 
 /** Rejection reason of a handle method: the HTTP status and JSON body the matching route would send. */
@@ -220,7 +115,7 @@ export function invoke(
 }
 
 /** Only the keys that were given — an absent key must reach the handler as absent, exactly like an omitted query parameter. */
-function definedOnly(q: Record<string, unknown>): Record<string, unknown> {
+export function definedOnly(q: Record<string, unknown>): Record<string, unknown> {
   return Object.fromEntries(Object.entries(q).filter(([, v]) => v !== undefined));
 }
 
@@ -245,16 +140,6 @@ export function createCurrentsApi(state: ApiState, isRunning: () => boolean): Cu
         { id: String(stationId) },
         definedOnly({ start: startIso, end: endIso, step: stepMinutes }),
       ) as Promise<CurrentTimelineDto>;
-    },
-    getCoverage(bbox: { west: number; south: number; east: number; north: number }, opts?: { quantity?: 'current' | 'waterLevel' }) {
-      if (!isRunning()) return notRunning();
-      const b = bbox ?? ({} as Partial<typeof bbox>);
-      return invoke(
-        (st, req, res) => handleCoverage(st, req, res, isRunning),
-        state,
-        {},
-        definedOnly({ bbox: `${b.west},${b.south},${b.east},${b.north}`, quantity: opts?.quantity }),
-      ) as Promise<CoverageDto>;
     },
   });
 }

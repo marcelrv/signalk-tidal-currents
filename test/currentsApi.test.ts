@@ -17,6 +17,7 @@ import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { registerRoutes, ApiState } from '../dist/api.js';
+import { S100_API_PROPERTY, TidalCurrentsS100ApiV1 } from '../dist/currentsS100Api.js';
 import { CURRENTS_API_PROPERTY, CurrentsApiError, CurrentsApiV1, createCurrentsApi, invoke } from '../dist/currentsApi.js';
 import { loadHarmonicsDir } from '../dist/harmonics.js';
 import { pluginConstructor } from '../dist/index.js';
@@ -234,18 +235,59 @@ test('plugin: emits currentsApi once; the handle follows stop/start', async () =
 
   plugin.start(options);
   try {
-    assert.equal(emitted.length, 1);
-    assert.equal(emitted[0].name, CURRENTS_API_PROPERTY);
+    assert.deepEqual(
+      emitted.map((e) => e.name),
+      [CURRENTS_API_PROPERTY, S100_API_PROPERTY],
+    );
+    assert.equal(S100_API_PROPERTY, 'tidalCurrentsS100');
     const api = emitted[0].value as CurrentsApiV1;
+    const s100 = emitted[1].value as TidalCurrentsS100ApiV1;
+    assert.equal(s100.apiVersion, 1);
+    assert.equal(typeof (api as unknown as Record<string, unknown>).getCoverage, 'undefined');
+    const cov = await s100.coverage({ west: 4, south: 52, east: 6, north: 54 });
+    assert.equal(cov.bbox.west, 4);
     assert.ok((await api.findStations(53.2, 5.2)).length > 0);
 
     plugin.stop();
     assert.equal((await rejection(api.findStations(53.2, 5.2))).status, 503);
+    assert.equal((await rejection(s100.coverage({ west: 4, south: 52, east: 6, north: 54 }))).status, 503, 'stopped');
 
     plugin.start(options); // config save = stop + start
-    assert.equal(emitted.length, 1, 'never re-emitted: the server caps PropertyValues per name');
+    assert.equal(emitted.length, 2, 'never re-emitted: the server caps PropertyValues per name');
+    assert.equal((await s100.coverage({ west: 4, south: 52, east: 6, north: 54 })).bbox.east, 6, 'valid again after restart');
     assert.ok((await api.findStations(53.2, 5.2)).length > 0, 'same handle works again after restart');
   } finally {
+    plugin.stop();
+  }
+});
+
+test('plugin: a throwing emit of one property does not block the other; a failed emit is retried on the next start', async () => {
+  const dataDir = fs.mkdtempSync(path.join(ROOT, 'plugin-'));
+  for (const f of ['HARMONIC', 'HARMONIC.IDX']) fs.copyFileSync(path.join(FIXTURES, f), path.join(dataDir, f));
+  const emitted: string[] = [];
+  let failS100 = true;
+  const app = {
+    emitPropertyValue: (name: string) => {
+      if (name === S100_API_PROPERTY && failS100) throw new Error('boom');
+      emitted.push(name);
+    },
+    setPluginStatus: () => {},
+    setPluginError: () => {},
+    handleMessage: () => {},
+  };
+  const plugin = pluginConstructor(app);
+  const options = { dataDir, publishDelta: false, catalogUrl: 'http://127.0.0.1:9/catalog.json' };
+  const warn = console.warn;
+  console.warn = () => {};
+  try {
+    plugin.start(options);
+    assert.deepEqual(emitted, [CURRENTS_API_PROPERTY]);
+    plugin.stop();
+    failS100 = false;
+    plugin.start(options);
+    assert.deepEqual(emitted, [CURRENTS_API_PROPERTY, S100_API_PROPERTY], 'currentsApi is not emitted twice; the S-100 handle follows');
+  } finally {
+    console.warn = warn;
     plugin.stop();
   }
 });

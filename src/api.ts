@@ -448,7 +448,7 @@ export function handleStationTimeline(state: ApiState, req: Req, res: Res): void
 /**
  * `GET /coverage` (S-100): a stub that loads `s100Coverage.js` on its first
  * request, so nothing S-100 is imported, parsed or kept in memory for a user
- * who never calls it. The in-process `getCoverage` runs this same function.
+ * who never calls it. The in-process `tidalCurrentsS100.coverage` (src/currentsS100Api.ts) runs this same function.
  * The handler itself answers every 4xx/5xx, so a rejection here is a bug (500
  * with a fixed message; the cause is logged). `stillRunning` (the handle's
  * `running` flag) is checked again after the lazy import, right before the

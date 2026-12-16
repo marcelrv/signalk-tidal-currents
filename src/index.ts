@@ -26,6 +26,7 @@ import * as path from 'path';
 
 import { registerRoutes, registerS100Routes, resolveVector, resolvedStationName, ApiState, RouterLike } from './api.js';
 import { CURRENTS_API_PROPERTY, createCurrentsApi } from './currentsApi.js';
+import { S100_API_PROPERTY, createS100Api } from './currentsS100Api.js';
 import { AUTO_DOWNLOAD_CHOICES, AutoDownloadController, createAutoDownloadScheduler } from './autoDownload.js';
 import { createCatalogClient } from './catalog.js';
 import { DownloadEngine, cancelAllJobs, createDownloadEngine } from './downloads.js';
@@ -141,6 +142,11 @@ function pluginConstructor(app: any) {
   let running = false;
   const currentsApi = createCurrentsApi(state, () => running);
   let currentsApiEmitted = false;
+  // Separate in-process handle for the S-100 side (src/currentsS100Api.ts, property `tidalCurrentsS100`):
+  // same lifecycle as `currentsApi`. Creating it is one tiny frozen object; the S-100 code behind it loads on
+  // the first `coverage()` call.
+  const s100Api = createS100Api(state, () => running);
+  let s100ApiEmitted = false;
 
   // A stable object reference (like `state` above), mutated in place by
   // start() rather than reassigned — registerWithRouter/the v2 mount shim
@@ -610,6 +616,14 @@ function pluginConstructor(app: any) {
           console.warn(`[${PLUGIN_ID}] could not emit ${CURRENTS_API_PROPERTY}: ${e}`);
         }
       }
+      if (!s100ApiEmitted && typeof app.emitPropertyValue === 'function') {
+        try {
+          app.emitPropertyValue(S100_API_PROPERTY, s100Api);
+          s100ApiEmitted = true;
+        } catch (e) {
+          console.warn(`[${PLUGIN_ID}] could not emit ${S100_API_PROPERTY}: ${e}`);
+        }
+      }
     },
 
     stop() {
@@ -805,7 +819,7 @@ const s100OpenApi = {
           '`files[]` says how the sources split into files: S-111 by layout (grid, stations) and depth, S-104 by vertical datum; ' +
           'a source that cannot be served (`s104Eligible: false`) is in no file. Data coding format: 2 = regular grid, 1 = fixed stations. ' +
           'Reflects changes at once (download, delete, priority). The ETag is in the body (`etag`); there is no HTTP ETag or 304 on this route. ' +
-          'Also available in process: `getCoverage(bbox, { quantity })` on the `currentsApi` handle, with the same JSON. ' +
+          'Also available in process: `coverage(bbox, { quantity })` on the separate `tidalCurrentsS100` PropertyValue (`apiVersion` 1), with the same JSON. ' +
           'Registered on `/plugins/signalk-tidal-currents` only, not on `/signalk/v2/api/currents`. ' +
           'With data loaded, a box without sources answers 200 with empty `files` and `sources`.\n\n' +
           'Water level (S-104) is schema only for now: no source supplies it yet. Vertical datum vocabulary (router-data#45), ' +

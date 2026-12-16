@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 /**
- * `GET /coverage` and `getCoverage` (src/s100Coverage.ts, the stub in
- * src/api.ts, src/currentsApi.ts) and the S-100 OpenAPI draft in src/index.ts.
+ * `GET /coverage` and the in-process `tidalCurrentsS100.coverage` (src/s100Coverage.ts, the stub in
+ * src/api.ts, src/currentsS100Api.ts) and the S-100 OpenAPI draft in src/index.ts.
  * Synthetic fixtures only.
  */
 
@@ -19,7 +19,8 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import { ApiState, DatasetVersion, handleCoverage, registerS100Routes, stationReachKm } from '../dist/api.js';
 import { BboxWrap, createResolveCtxForBox, parseBboxWrap } from '../dist/bbox.js';
-import { CoverageDto, CoverageSourceDto, CurrentsApiError, CurrentsApiV1, createCurrentsApi } from '../dist/currentsApi.js';
+import { CurrentsApiError, createCurrentsApi } from '../dist/currentsApi.js';
+import { CoverageDto, CoverageSourceDto, createS100Api } from '../dist/currentsS100Api.js';
 import { createGribSource } from '../dist/gribcurrents.js';
 import { findHarmonicFiles, loadHarmonicsDir } from '../dist/harmonics.js';
 import { pluginConstructor, s100OpenApi } from '../dist/index.js';
@@ -717,7 +718,7 @@ test('plugin: /coverage follows a priority change, a new file (data-changed path
 
 // ── 7. HTTP vs handle ──
 
-test('getCoverage and GET /coverage answer with the same JSON; the handle rejects like the route', async () => {
+test('tidalCurrentsS100.coverage and GET /coverage answer with the same JSON; the handle rejects like the route', async () => {
   const state = stateOf({
     grib: { 'a.grb2': A([0, 1, 4]), 'x.grb2': series(10, 178, 1, 5, [0, 1]) },
     utcef: { 'u.utcef': [['S1', 53.0, 5.0]] },
@@ -730,12 +731,17 @@ test('getCoverage and GET /coverage answer with the same JSON; the handle reject
     ],
   });
   let running = true;
-  const api = createCurrentsApi(state, () => running) as CurrentsApiV1;
-  assert.equal(typeof api.getCoverage, 'function');
-  assert.equal(api.version, 1);
-  assert.equal(api.getS111, undefined, 'declared, not implemented');
-  assert.equal(api.getS104, undefined);
+  const api = createS100Api(state, () => running);
+  assert.equal(typeof api.coverage, 'function');
+  assert.equal(api.apiVersion, 1);
+  assert.equal(api.providerId, 'signalk-tidal-currents');
+  assert.ok(Object.isFrozen(api));
+  assert.equal(api.s111, undefined, 'declared, not implemented');
+  assert.equal(api.s104, undefined);
   assert.equal(api.onChange, undefined);
+  // currentsApi is back to the pre-S-100 surface.
+  const legacy = createCurrentsApi(state, () => running) as unknown as Record<string, unknown>;
+  for (const k of ['getCoverage', 'getS111', 'getS104', 'onChange']) assert.equal(legacy[k], undefined, k);
   const http = httpCoverage(state);
   for (const [b, q] of [
     ['4.5,52.5,6,54', undefined],
@@ -745,7 +751,7 @@ test('getCoverage and GET /coverage answer with the same JSON; the handle reject
     ['20,20,21,21', undefined],
   ] as const) {
     const [w, s, e, n] = b.split(',').map(Number);
-    const viaHandle = await api.getCoverage!({ west: w, south: s, east: e, north: n }, q ? { quantity: q } : undefined);
+    const viaHandle = await api.coverage({ west: w, south: s, east: e, north: n }, q ? { quantity: q } : undefined);
     const viaHttp = await http(q ? { bbox: b, quantity: q } : { bbox: b });
     assert.equal(viaHttp.code, 200);
     assert.deepEqual(viaHandle, viaHttp.body, `${b} ${q}`);
@@ -760,21 +766,21 @@ test('getCoverage and GET /coverage answer with the same JSON; the handle reject
     }
     assert.fail('expected a rejection');
   };
-  const bad = await rejection(api.getCoverage!({ west: 5, south: 53, east: 5, north: 54 }));
+  const bad = await rejection(api.coverage({ west: 5, south: 53, east: 5, north: 54 }));
   const badHttp = await http({ bbox: '5,53,5,54' });
   assert.equal(bad.status, 400);
   assert.deepEqual([bad.status, bad.body], [badHttp.code, badHttp.body]);
-  const badQ = await rejection(api.getCoverage!({ west: 4, south: 52, east: 6, north: 54 }, { quantity: 'foo' as never }));
+  const badQ = await rejection(api.coverage({ west: 4, south: 52, east: 6, north: 54 }, { quantity: 'foo' as never }));
   const badQHttp = await http({ bbox: '4,52,6,54', quantity: 'foo' });
   assert.deepEqual([badQ.status, badQ.body], [badQHttp.code, badQHttp.body]);
-  const nan = await rejection(api.getCoverage!({ west: NaN, south: 0, east: 1, north: 1 }));
+  const nan = await rejection(api.coverage({ west: NaN, south: 0, east: 1, north: 1 }));
   assert.equal(nan.status, 400);
-  const noData = createCurrentsApi({ data: null, error: 'no data here' }, () => true) as CurrentsApiV1;
-  const nd = await rejection(noData.getCoverage!({ west: 4, south: 52, east: 6, north: 54 }));
+  const noData = createS100Api({ data: null, error: 'no data here' }, () => true);
+  const nd = await rejection(noData.coverage!({ west: 4, south: 52, east: 6, north: 54 }));
   assert.equal(nd.status, 503);
   assert.deepEqual(nd.body, { error: 'no current data loaded' }, 'a fixed public message, not the startup error');
   running = false;
-  assert.equal((await rejection(api.getCoverage!({ west: 4, south: 52, east: 6, north: 54 }))).status, 503);
+  assert.equal((await rejection(api.coverage({ west: 4, south: 52, east: 6, north: 54 }))).status, 503);
 });
 
 // ── 8. Errors ──
@@ -831,9 +837,9 @@ test('isoDuration', () => {
 
 const SRC = path.join(HERE, '..', 'src');
 
-test('zero cost (static): index.ts, api.ts and currentsApi.ts have no non-type import of S-100 code', () => {
+test('zero cost (static): index.ts, api.ts, currentsApi.ts and currentsS100Api.ts have no non-type import of S-100 code', () => {
   const offenders: string[] = [];
-  for (const file of ['index.ts', 'api.ts', 'currentsApi.ts']) {
+  for (const file of ['index.ts', 'api.ts', 'currentsApi.ts', 'currentsS100Api.ts']) {
     const text = fs.readFileSync(path.join(SRC, file), 'utf8');
     // Strip comments so prose cannot hide or fake an import.
     const code = text.replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/.*$/gm, '');
@@ -852,7 +858,7 @@ test('zero cost (static): index.ts, api.ts and currentsApi.ts have no non-type i
 });
 
 test(
-  'zero cost (runtime): no S-100 module is loaded until /coverage is called',
+  'zero cost (runtime): no S-100 module is loaded until /coverage (or the in-process coverage) is called',
   { skip: typeof (module as { register?: unknown }).register !== 'function' && 'module.register needs Node >= 18.19' },
   () => {
     // A resolve/load hook (module.register) in a child process records every module URL the loader loads, in order,
@@ -876,9 +882,10 @@ test(
       `
 import fs from 'node:fs';
 const mark = (m) => fs.appendFileSync(process.env.LOAD_LOG, 'MARK ' + m + '\\n');
+const emitted = {};
 const { pluginConstructor } = await import(process.env.INDEX_URL);
 mark('imported');
-const plugin = pluginConstructor({ setPluginStatus() {}, setPluginError() {}, handleMessage() {}, emitPropertyValue() {} });
+const plugin = pluginConstructor({ setPluginStatus() {}, setPluginError() {}, handleMessage() {}, emitPropertyValue(n, v) { emitted[n] = v; } });
 const handlers = new Map();
 const reg = (m) => (p, h) => void handlers.set(m + ' ' + p, h);
 const group = { get: reg('GET'), post: reg('POST'), put: reg('PUT'), delete: reg('DELETE') };
@@ -894,6 +901,8 @@ await call('GET /vector', { latitude: '53.2', longitude: '5.2' });
 mark('served');
 const r = await call('GET /coverage', { bbox: '4.5,52.5,6,54' });
 mark('covered ' + r.code + ' ' + r.body.sources.length);
+const h = await emitted.tidalCurrentsS100.coverage({ west: 4.5, south: 52.5, east: 6, north: 54 });
+mark('handle ' + (JSON.stringify(h) === JSON.stringify(r.body)));
 plugin.stop();
 process.exit(0);
 `,
@@ -922,6 +931,12 @@ process.exit(0);
       'the first /coverage loads s100Coverage.js',
     );
     assert.ok(!lines.some((l) => /s100Writer/.test(l)), 'the writer is never loaded for /coverage');
+    // The handle module is part of the always-loaded core (named so the s100 pattern does not match it) and imports no S-100 code.
+    assert.ok(
+      lines.slice(0, served).some((l) => /\/currentsS100Api\.js$/.test(l)),
+      'the tiny handle module loads at start',
+    );
+    assert.equal(lines[at('handle')], 'MARK handle true', 'the in-process coverage equals the HTTP answer');
   },
 );
 
@@ -1328,15 +1343,15 @@ test('coverage: nodesInBox equals the sampler for a multi-geometry dataset and f
   }
 });
 
-test('coverage: a plugin getCoverage rechecks the running flag after the lazy import', async () => {
+test('coverage: the S-100 handle rechecks the running flag after the lazy import', async () => {
   const state = stateOf({ grib: { 'a.grb2': A() }, stack: stackOf('a') });
   let running = true;
-  const api = createCurrentsApi(state, () => running) as CurrentsApiV1;
-  const pending = api.getCoverage!({ west: 4.5, south: 52.5, east: 6, north: 54 });
+  const api = createS100Api(state, () => running);
+  const pending = api.coverage({ west: 4.5, south: 52.5, east: 6, north: 54 });
   running = false; // stopped while the module import is pending (the import always yields once)
   await assert.rejects(pending, (e: unknown) => e instanceof CurrentsApiError && e.status === 503 && /not running/.test(e.message));
   running = true;
-  assert.equal((await api.getCoverage!({ west: 4.5, south: 52.5, east: 6, north: 54 })).sources.length, 1);
+  assert.equal((await api.coverage({ west: 4.5, south: 52.5, east: 6, north: 54 })).sources.length, 1);
 });
 
 test('coverage: an internal failure is a fixed 500, the cause is logged, and a failing answer is never an unhandled rejection', async () => {

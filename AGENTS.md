@@ -119,7 +119,7 @@ harmonic currents — see `specs/utcef-specification.md` in `router-data`).
   that runs for a non-S-100 user pulls it in.
 - `src/s100Coverage.ts` — `GET /coverage` (plugin router only, behind
   `router.access('readonly')`; NOT on the `/signalk/v2/api/currents` mount) and
-  `getCoverage(bbox, {quantity?})` on the in-process handle: one JSON answer
+  `coverage(bbox, {quantity?})` on the separate in-process handle `tidalCurrentsS100` (`src/currentsS100Api.ts`): one JSON answer
   from one handler (`handleCoverage` stub in `api.ts` does
   `await import('./s100Coverage.js')`, so nothing S-100 loads, or stays in
   memory, until the first request; a test pins this with a loader hook).
@@ -138,7 +138,7 @@ harmonic currents — see `specs/utcef-specification.md` in `router-data`).
   only: `waterLevelEligibility` is the pure rule (datum vocabulary of
   router-data#45; codes provisional, router-data#29), `buildCoverage` takes
   optional `waterLevelSources`; nothing supplies them yet. The OpenAPI draft
-  (`/coverage`, `/s111`, `/s104`, with the open questions for Dirk) is the
+  (`/coverage`, `/s111`, `/s104`, with Dirk's settled decisions from #19) is the
   exported `s100OpenApi` in `index.ts`; `npm run openapi:dump` writes it to
   `docs/s100-openapi.json`.
 - `src/s100Sample.ts` — `sampleS111Grid(state, {box, start, end, source?,
@@ -355,6 +355,19 @@ lon, limit?), getTimeline(id, startIso, endIso, stepMinutes?) }`; both
   at 1000 values per name, so never emit on a data reload or a restart. Bump
   `CURRENTS_API_VERSION` (and document it) only for a change that would break
   a consumer; adding a method or a JSON field is not one.
+- `src/currentsS100Api.ts` — the SEPARATE in-process handle for S-100, property
+  **`tidalCurrentsS100`** (`S100_API_PROPERTY`, `apiVersion` 1): `{ apiVersion,
+  providerId, coverage(bbox, {quantity?}) }` (types only, not on the object:
+  `s111`, `s104`, `onChange` for subprojects 6/7; `/s111` answers must carry a
+  DISTINCT `fileName`, the charts provider keys datasets by file name). It
+  calls `handleCoverage` (the api.ts stub: lazy import of `s100Coverage.js`,
+  `running` re-check after it) through `invoke`, so the JSON is the HTTP JSON.
+  Same lifecycle as `currentsApi`: ONE frozen object per plugin instance,
+  gated on `running`, emitted once in `start()` after `currentsApi` (each emit
+  in its own try/catch; a failed emit is retried on the next start). It must
+  import NO S-100 runtime code and is deliberately not named `s100*` (the
+  zero-cost test's S-100 module pattern; the test asserts it loads at start).
+  The `Coverage*Dto` types live here. `currentsApi` has no S-100 methods.
 - `src/api.ts` — REST routes, express-free (`RouterLike` shim). Mounted at
   `/plugins/signalk-tidal-currents` (via `registerWithRouter`) **and**
   `/signalk/v2/api/currents` (via an app.get prefix shim in `start()`).

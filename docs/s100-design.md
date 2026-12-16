@@ -33,7 +33,7 @@ yet.
 | Fixed-station layout with one HDF5 group per station                           | rejected                              | 3× larger than one group per time step (182 vs 59 MB, NorKyst).                                                                                                                                          |
 | Separate "S-100 only" plugin mode                                              | not needed                            | Downloads/refresh are shared; `Publish environment.current` already turns off deltas; the overlay only runs when opened.                                                                                 |
 | Merge forecast and astronomical prediction into one feature instance           | rejected                              | S-111 marks `dataDynamicity` per instance. One instance per source in one file instead.                                                                                                                  |
-| HTTP/SSE as the only link to the charts provider                               | replaced                              | Both plugins run in one server process. Over HTTP the caller needs the server's port, TLS setup and a token when security is on. The in-process `currentsApi` handle avoids that and the loopback copy.  |
+| HTTP/SSE as the only link to the charts provider                               | replaced                              | Both plugins run in one server process. Over HTTP the caller needs the server's port, TLS setup and a token when security is on. The in-process handle (`tidalCurrentsS100`) avoids that and the loopback copy.  |
 | Resample every source onto one bbox lattice                                    | rejected                              | Double interpolation for GRIB, shifted coastline masks, and a fine nest inside a coarse grid blows up the node count. Each gridded source keeps its own native nodes.                                    |
 | Grid and station instances in one S-111 file                                   | impossible                            | `dataCodingFormat` is a container attribute; `@dirkwa/s-100` throws `series of one file must all be on grids or all at stations`.                                                                        |
 | Yield with `setImmediate` inside the writer                                    | impossible                            | The writer's `values(time)` callback is synchronous and h5wasm deflate runs on the calling thread. Sampling yields on the main thread; encoding runs in a child process.                                        |
@@ -152,9 +152,11 @@ Order: OpenAPI and the in-process contract first, then `/coverage`, then
 
 1. **Contract.** OpenAPI in `src/index.ts` (next to `/grid`, ~line 639)
    for `/coverage`, `/s111`, later `/s104`, and the same operations on
-   the in-process handle (`src/currentsApi.ts`): `getCoverage`, `getS111`,
-   `getS104` (returning the bytes plus `etag`, `source`, `dataCodingFormat`)
-   and `onChange(listener) → unsubscribe`. Both call one handler, as
+   a separate in-process PropertyValue `tidalCurrentsS100`
+   (`src/currentsS100Api.ts`, `{ apiVersion, coverage, s111, s104, onChange }`,
+   agreed with Dirk on #19; `currentsApi` stays as it was): `coverage`,
+   `s111`, `s104` (returning the bytes plus `etag`, `source`, `dataCodingFormat`
+   and a distinct `fileName`) and `onChange(listener) → unsubscribe`. Both call one handler, as
    `findStations` / `getTimeline` do today, so HTTP and in-process answers
    are identical by construction. Additive to contract version 1, no bump.
    The HTTP routes are for external tools and tests. They go on the
@@ -304,7 +306,7 @@ Order: OpenAPI and the in-process contract first, then `/coverage`, then
 - Same-ETag requests in flight share one generation; a fifth queued
   request gets `503`.
 - `/s104` refuses a source without a datum and never mixes datums.
-- In-process `getS111` returns the same bytes as `GET /s111`.
+- In-process `s111` returns the same bytes as `GET /s111`.
 - Writer missing or old Node → `501`, the rest of the plugin unaffected.
 - Round trip through Dirk's reader (and GDAL/s100py in CI if cheap).
 - Benchmark gate (see "No cost for users who do not use S-100").
@@ -392,11 +394,11 @@ numbers refer to "Plugin implementation plan" above.
 | 0   | Benchmark baseline               | `test/bench.ts` covers `/vector`, `/timeline`, `/grid`; plugin RSS after start. Numbers recorded on the dev server and a Pi.                                             | Gives the before numbers; every later PR reruns it and stays within noise.                                                            | none                   |
 | 1   | Dataset identity in the resolver | `Layer.datasetId`; fallback-layer answers mapped to a dataset by the answering file (step 2).                                                                            | Unit tests: install, orphan and fallback layers give the right id. Benchmark unchanged.                                               | 0                      |
 | 2   | Antimeridian boxes               | `parseBboxWrap`, split into two boxes, layer pruning on both halves (step 5).                                                                                            | Unit tests: boxes either side of ±180°, pruning, longitudes stay in -180..180.                                                        | none                   |
-| 3   | `/coverage` and the contract     | JSON `/coverage`, `getCoverage` on the in-process handle, OpenAPI for all S-100 routes, and the instance type shared by 4 and 5 (steps 1, 3).                            | Fixture tests: priority order, extents, native resolution, coding format. HTTP and in-process give identical JSON.                    | 1, 2                   |
+| 3   | `/coverage` and the contract     | JSON `/coverage`, `coverage` on the `tidalCurrentsS100` handle, OpenAPI for all S-100 routes, and the instance type shared by 4 and 5 (steps 1, 3).                            | Fixture tests: priority order, extents, native resolution, coding format. HTTP and in-process give identical JSON.                    | 1, 2                   |
 | 4a  | Sampling engine, GRIB            | Instances on the source's own nodes, ownership per (node, time), no land nodes, yields between steps, budget and `413`. Output: typed arrays, no HDF5 (step 4).          | Values equal `/vector` at sea nodes; no land values; 72 h GRIB in a 7-day window hands over; antimeridian split; budget.              | 1, 2                   |
 | 4b  | Sampling engine, UTCEF, stations | Each station predicted once per time step; `layout=stations`; UTCEF grids from router-data#29 (step 4).                                                                  | Station values equal `/vector`; counters show no per-value `resolveAt`; Pi timing for the budget.                                     | 4a                     |
 | 5   | Writer integration               | `@dirkwa/s-100` optional, loaded on first use; lazy child process (temp-file data path, streamed result), idle kill after 60 s; `precision`; `501` without writer or on Node < 22.18 (step 4). | Synthetic instances through the child, read back with Dirk's reader; `501` cases; child exits when idle; RSS without requests flat. | the instance type in 3 |
-| 6   | `/s111` endpoint                 | Joins 4 and 5: `getS111`, ETag and `304`, one generation at a time, queue of 4, shared results for the same ETag, `503` when full (step 4).                              | End to end: ETag changes after download, delete or priority change; shared runs; `503`; HTTP and in-process give the same bytes.      | 3, 4a, 5               |
+| 6   | `/s111` endpoint                 | Joins 4 and 5: `s111`, ETag and `304`, one generation at a time, queue of 4, shared results for the same ETag, `503` when full (step 4).                              | End to end: ETag changes after download, delete or priority change; shared runs; `503`; HTTP and in-process give the same bytes.      | 3, 4a, 5               |
 | 7   | Change events                    | `onChange` and SSE from `onDataChanged`; no work without a listener (step 6).                                                                                            | Events after download, delete, priority change; nothing computed without a listener.                                                  | 1, 3                   |
 | 8a  | Water-level GRIB loader          | Own loader for discipline 10 / category 3; `loadGribDir` skips those files without a warning (step 7).                                                                   | Synthetic GRIB tests; current tests unchanged.                                                                                        | none                   |
 | 8b  | Datum from the data              | Vertical datum read from the downloaded files or a sidecar; unknown datum refused (step 7).                                                                              | Fixtures with and without a datum.                                                                                                    | 8a, router-data#27/#28 |
