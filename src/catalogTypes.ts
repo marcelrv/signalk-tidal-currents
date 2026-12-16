@@ -297,6 +297,11 @@ function validateSeparationFile(raw: any, sourceId: string, warnings: string[]):
     warnings.push(`${where}: datum_method missing, unknown or raw — dropped`);
     return null;
   }
+  // Spec §10: the method must be allowed for the datum it converts from or to.
+  if (!datumMethodPairAllowed(f.from_datum, f.datum_method) && !datumMethodPairAllowed(f.to_datum, f.datum_method)) {
+    warnings.push(`${where}: datum_method "${f.datum_method}" is allowed for neither "${f.from_datum}" nor "${f.to_datum}" — dropped`);
+    return null;
+  }
   return f;
 }
 
@@ -356,9 +361,26 @@ function validateWaterLevelSource(raw: any, warnings: string[]): CatalogSource |
   }
   const rawFiles: any[] = Array.isArray(raw.files) ? raw.files : [];
   const files: CatalogFile[] = [];
+  const seenRegions = new Set<string>();
   for (const f of rawFiles) {
     const v = waterLevel ? validateWaterLevelFile(f, raw, id, warnings) : validateSeparationFile(f, id, warnings);
-    if (v) files.push(v);
+    if (!v) continue;
+    if (waterLevel) {
+      // Spec 9.1/9.5: one file per region, and it describes the currents region of the same id.
+      const t = v as TemplateCatalogFile;
+      if (t.currents_region_id !== t.region_id) {
+        warnings.push(
+          `source "${id}" file "${t.region_id}": currents_region_id "${t.currents_region_id}" differs from region_id — dropped`,
+        );
+        continue;
+      }
+      if (seenRegions.has(t.region_id)) {
+        warnings.push(`source "${id}" file "${t.region_id}": duplicate region_id — dropped`);
+        continue;
+      }
+      seenRegions.add(t.region_id);
+    }
+    files.push(v);
   }
   if (files.length === 0) {
     warnings.push(`source "${id}": no valid files left — dropped`);
@@ -418,6 +440,17 @@ export function validateCatalogDocument(raw: unknown): { document: CatalogDocume
     const s = sources[i];
     if (s.type === 'grib2-waterlevel' && !grib2Ids.has(s.currents_source_id ?? '')) {
       warnings.push(`source "${s.id}": currents_source_id "${s.currents_source_id}" is not a grib2 source of this catalog — dropped`);
+      sources.splice(i, 1);
+    }
+  }
+  // Every lookup is by source id (first match): a water-level or separation source must never hide
+  // a currents source, so an id used twice drops the water-level/separation ones. Currents stay.
+  const idCount = new Map<string, number>();
+  for (const s of sources) idCount.set(s.id, (idCount.get(s.id) ?? 0) + 1);
+  for (let i = sources.length - 1; i >= 0; i--) {
+    const s = sources[i];
+    if ((s.type === 'grib2-waterlevel' || s.type === 'grib2-datum-separation') && (idCount.get(s.id) ?? 0) > 1) {
+      warnings.push(`source "${s.id}": id is used by another source — dropped`);
       sources.splice(i, 1);
     }
   }

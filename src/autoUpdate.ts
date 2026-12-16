@@ -81,7 +81,8 @@ export async function runAutoUpdateSweep(deps: AutoUpdateDeps, isCancelled: () =
     if (install.autoUpdate === false) return false; // opted out
     const source = catalogDoc?.sources.find((s) => s.id === install.catalogSourceId);
     const status = computeInstallStatus(install, source, filesExist(install, deps.dataDir));
-    return status.status === 'update-available';
+    // A datum grid whose file is gone (status error) is refreshed too: the water level using it cannot convert without it.
+    return status.status === 'update-available' || (status.status === 'error' && install.type === 'grib2-datum-separation');
   });
   // Water-level companions (8d) are planned only while the switch is on: one
   // boolean read, no extra work otherwise. They go through the same disk and

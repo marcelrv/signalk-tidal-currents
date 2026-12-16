@@ -95,6 +95,8 @@ export interface DiskGate {
  * of its file. Nothing runs until `open()` is called.
  */
 export interface DiskBudget {
+  /** Reserves `bytes` for a job right after it was started, without a scan (a manual download: reserved, never refused). Released when the job ends. */
+  reserve(jobId: string, bytes: number): void;
   /** One storage scan; the returned gate checks against that scan plus the live reservations. */
   open(): Promise<DiskGate>;
 }
@@ -117,6 +119,9 @@ export function createDiskBudget(
     return sum;
   };
   return {
+    reserve(jobId, bytes) {
+      held.set(jobId, bytes);
+    },
     async open() {
       // Taken before the scan: a job that ends while it runs may or may not be in it, so count it (conservative).
       const releasedAtOpen = releasedTotal;

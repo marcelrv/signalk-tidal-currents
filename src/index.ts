@@ -118,7 +118,8 @@ const AUTO_DOWNLOAD_NOT_STARTED: AutoDownloadController = {
     throw new Error('plugin not started');
   },
   waterLevel: () => ({ includeWaterLevel: false, declined: [] }),
-  decline: () => true,
+  // Nothing can be saved while stopped: a delete that must decline then answers 503 instead of deleting.
+  decline: () => false,
   undecline: () => true,
   tick: async () => {},
   stop: () => {},
@@ -825,5 +826,5 @@ const openApiSpec = {
 
 // Both named and default exports — Signal K's importOrRequire() uses
 // module.default for ESM plugins.
-export { pluginConstructor };
+export { pluginConstructor, AUTO_DOWNLOAD_NOT_STARTED };
 export default pluginConstructor;

@@ -247,13 +247,16 @@ test('planCascade: a grid goes with the last water-level install that lists it, 
   });
 });
 
-test('planCascade: deleting a companion by hand declines it; a user install is not declined; an unknown id plans nothing', () => {
+test('planCascade: deleting a companion by hand declines it; a user install is declined too while its currents region is installed; an unknown id plans nothing', () => {
   const doc = waterLevelCatalog();
   assert.deepEqual(planCascade(manifestOf(cur('A'), wl('A', { origin: 'companion' })), 'cur-wl:A:forecast', doc), {
     remove: [],
     decline: ['cur-wl:A:forecast'],
   });
-  assert.deepEqual(planCascade(manifestOf(cur('A'), wl('A')), 'cur-wl:A:forecast', doc), { remove: [], decline: [] });
+  assert.deepEqual(planCascade(manifestOf(cur('A'), wl('A')), 'cur-wl:A:forecast', doc), { remove: [], decline: ['cur-wl:A:forecast'] });
+  // No currents region installed (or no catalog link known): nothing would bring it back, nothing to decline.
+  assert.deepEqual(planCascade(manifestOf(wl('A')), 'cur-wl:A:forecast', doc), { remove: [], decline: [] });
+  assert.deepEqual(planCascade(manifestOf(cur('A'), wl('A')), 'cur-wl:A:forecast', null), { remove: [], decline: [] });
   assert.deepEqual(planCascade(manifestOf(cur('A')), 'nope', doc), { remove: [], decline: [] });
 });
 
@@ -280,6 +283,11 @@ function harness(...installs: ManifestInstall[]) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'signalk-tidal-wl-companions-'));
   const manifestPath = path.join(root, 'install-manifest.json');
   writeManifestAtomic(manifestPath, manifestOf(...installs));
+  for (const i of installs)
+    for (const f of i.files) {
+      fs.mkdirSync(path.dirname(path.join(root, f)), { recursive: true });
+      fs.writeFileSync(path.join(root, f), 'x');
+    }
   const { engine, started } = fakeEngine();
   return {
     root,
@@ -315,7 +323,7 @@ test('switch off: a finished currents download queues nothing and reads nothing 
     () => {},
   );
   assert.deepEqual(started, []);
-  assert.equal(manifestReads, 0);
+  assert.ok(manifestReads <= 1, 'one read at most (for the grids of existing water levels); no planning');
 });
 
 test('switch on: a finished currents download starts its water level; B also starts its grid, after it; C starts nothing', async () => {
@@ -503,6 +511,7 @@ test('a plan that went stale while the disk was scanned does not restart a compa
   const racing = (mutate: (manifestPath: string) => void, declined: () => string[] = () => []) => {
     const h = harness(cur('A'));
     const diskBudget = {
+      reserve: () => {},
       open: async () => {
         mutate(h.manifestPath);
         return { fits: () => true, hold: () => {} };
@@ -523,4 +532,69 @@ test('a plan that went stale while the disk was scanned does not restart a compa
 
   const untouched = racing(() => {});
   assert.deepEqual(await startPlannedCompanions(untouched.deps, []), ['cur-wl:A:forecast']);
+});
+
+const settingsOf = (includeWaterLevel: boolean, declined: string[]) => () => ({ includeWaterLevel, declined });
+
+test('a deliberate currents install clears its companion decline even with the switch off, and reads nothing when nothing is declined', async () => {
+  const off = harness(cur('A'));
+  const cleared: string[] = [];
+  await onDownloadDone(
+    off.deps,
+    { ...done('cur-grib', 'cur-grib:A:forecast'), origin: 'user' },
+    settingsOf(false, ['cur-wl:A:forecast', 'cur-wl:B:forecast']),
+    (id) => cleared.push(id),
+  );
+  assert.deepEqual(cleared, ['cur-wl:A:forecast'], 'only the region just installed');
+  assert.deepEqual(off.started, [], 'switch off: nothing is started for it');
+  // A refresh does not bring it back.
+  const again: string[] = [];
+  await onDownloadDone(
+    off.deps,
+    { ...done('cur-grib', 'cur-grib:A:forecast'), origin: 'user', refresh: true },
+    settingsOf(false, ['cur-wl:A:forecast']),
+    (id) => again.push(id),
+  );
+  assert.deepEqual(again, []);
+});
+
+test('a deliberate water-level job clears its own decline only once it succeeded', async () => {
+  const h = harness(wl('A'));
+  const cleared: string[] = [];
+  const job = { ...done('cur-wl', 'cur-wl:A:forecast'), origin: 'user' as const };
+  await onDownloadDone(h.deps, { ...job, state: 'error' }, settingsOf(false, ['cur-wl:A:forecast']), (id) => cleared.push(id));
+  assert.equal(cleared.length, 0, 'a failed job keeps the decline');
+  await onDownloadDone(h.deps, job, settingsOf(false, ['cur-wl:A:forecast']), (id) => cleared.push(id));
+  assert.deepEqual(cleared, ['cur-wl:A:forecast']);
+  const refreshCleared: string[] = [];
+  await onDownloadDone(h.deps, { ...job, refresh: true }, settingsOf(false, ['cur-wl:A:forecast']), (id) => refreshCleared.push(id));
+  assert.deepEqual(refreshCleared, []);
+});
+
+test('any finished job repairs a missing grid (or one whose file is gone) of an existing water level, with the switch off; nothing without a water level', async () => {
+  const missing = harness(wl('B'), cur('A'));
+  await onDownloadDone(missing.deps, done('cur-grib', 'cur-grib:A:forecast'), settingsOf(false, []), () => {});
+  assert.deepEqual(missing.started, [{ sourceId: 'sep-grids', selector: { filename: 'B_native_to_lat.grb2' }, origin: 'dependency' }]);
+
+  const gone = harness(wl('B'), grid());
+  fs.rmSync(path.join(gone.root, grid().files[0]));
+  await onDownloadDone(gone.deps, done('unknown-source', 'x'), settingsOf(false, []), () => {});
+  assert.equal(gone.started.length, 0, 'unknown source: nothing');
+  await onDownloadDone(gone.deps, done('cur-grib', 'cur-grib:A:forecast'), settingsOf(false, []), () => {});
+  assert.deepEqual(gone.started, [{ sourceId: 'sep-grids', selector: { filename: 'B_native_to_lat.grb2' }, origin: 'dependency' }]);
+
+  const none = harness(cur('A'));
+  await onDownloadDone(none.deps, done('cur-grib', 'cur-grib:A:forecast'), settingsOf(false, []), () => {});
+  assert.deepEqual(none.started, []);
+
+  // A finished refresh of the water level itself starts the grid the same way (the Repair button).
+  const repair = harness(wl('B', { datumDeps: [GRID_B] }));
+  await onDownloadDone(repair.deps, { ...done('cur-wl', 'cur-wl:B:forecast'), refresh: true }, settingsOf(false, []), () => {});
+  assert.deepEqual(repair.started, [{ sourceId: 'sep-grids', selector: { filename: 'B_native_to_lat.grb2' }, origin: 'dependency' }]);
+});
+
+test('a finished grid makes datumDeps exactly what the catalog resolves to: a renamed grid replaces the old id', async () => {
+  const h = harness(wl('B', { datumDeps: ['sep-grids:old_name.grb2'] }), grid());
+  await onDownloadDone(h.deps, done('sep-grids', GRID_B), settingsOf(false, []), () => {});
+  assert.deepEqual(readManifest(h.manifestPath).installs.find((i) => i.id === 'cur-wl:B:forecast')!.datumDeps, [GRID_B]);
 });

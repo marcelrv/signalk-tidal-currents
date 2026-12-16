@@ -718,7 +718,7 @@ export function createDownloadEngine(opts: DownloadEngineOptions): DownloadEngin
     // this install's own files) on every platform, not just POSIX.
     let regionDir = templateFile.region_id.replace(/[^A-Za-z0-9._-]+/g, '-');
     // `waterlevel/datum/` belongs to the separation grids: a region of that name must not share it.
-    if (source.type === 'grib2-waterlevel' && regionDir === 'datum') regionDir = 'datum-region';
+    if (source.type === 'grib2-waterlevel' && regionDir.toLowerCase() === 'datum') regionDir = 'datum-region';
 
     let chosen: { ymd: string; hh: string; iso: string } | null = null;
     let names: string[] = [];

@@ -312,6 +312,7 @@ test('a grid refresh reserves and checks the CURRENT catalog size, not the insta
   const fitsAsked: number[] = [];
   const held: number[] = [];
   const diskBudget = {
+    reserve: () => {},
     open: async () => ({ fits: (b: number) => (fitsAsked.push(b), true), hold: (_id: string, b: number) => void held.push(b) }),
   };
   const r = await runAutoUpdateSweep({ ...s.deps(ON), diskBudget });
@@ -346,4 +347,23 @@ test('a companion declined (or installed) after the plan was made is not started
   });
   assert.deepEqual(r2.started, []);
   assert.deepEqual(installedLater.started, []);
+});
+
+test('a datum grid whose file is gone (status error) is refreshed by the sweep; another install with a missing file is not', async () => {
+  const grid: ManifestInstall = {
+    id: 'sep-grids:B_native_to_lat.grb2',
+    catalogSourceId: 'sep-grids',
+    type: 'grib2-datum-separation',
+    files: ['waterlevel/datum/B_native_to_lat.grb2'],
+    size_bytes: 1,
+    downloaded_at: FRESH(),
+    filename: 'B_native_to_lat.grb2',
+    origin: 'dependency',
+  };
+  const s = setup([wlB(), grid, cur('A')]);
+  fs.rmSync(path.join(s.root, grid.files[0]));
+  fs.rmSync(path.join(s.root, 'grib/A/f.grb2'));
+  const r = await runAutoUpdateSweep(s.deps());
+  assert.deepEqual(r.started, [grid.id]);
+  assert.equal(s.started[0].refresh, true);
 });

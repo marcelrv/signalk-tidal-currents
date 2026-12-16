@@ -352,3 +352,43 @@ test('a water-level file with empty or missing forecast_hours is dropped (a refr
   );
   assert.ok(warnings.some((w) => /empty forecast_hours/.test(w)));
 });
+
+test('a water-level or separation source never hides a currents source with the same id (duplicate first in the array)', () => {
+  const raw: any = rawCatalogFixture('catalog-1.1.0-waterlevel.json');
+  const wlDup = JSON.parse(JSON.stringify(raw.sources.find((x: any) => x.id === 'cur-wl')));
+  wlDup.id = 'cur-grib';
+  raw.sources.unshift(wlDup);
+  const { document, warnings } = validateCatalogDocument(raw);
+  assert.deepEqual(
+    document.sources.map((s) => `${s.id}:${s.type}`),
+    ['cur-grib:grib2', 'cur-wl:grib2-waterlevel', 'sep-grids:grib2-datum-separation'],
+  );
+  assert.ok(warnings.some((w) => /"cur-grib": id is used by another source/.test(w)));
+});
+
+test('a separation file needs a datum_method allowed for its from or to datum', () => {
+  const raw: any = rawCatalogFixture('catalog-1.1.0-waterlevel.json');
+  const sep = raw.sources.find((x: any) => x.id === 'sep-grids');
+  Object.assign(sep.files[0], { from_datum: 'msl', to_datum: 'lat', datum_method: 'provider_field' });
+  const { document, warnings } = validateCatalogDocument(raw);
+  assert.deepEqual(
+    document.sources.find((s) => s.id === 'sep-grids')!.files.map((f: any) => f.filename),
+    [sep.files[1].filename],
+  );
+  assert.ok(warnings.some((w) => /allowed for neither/.test(w)));
+});
+
+test('a water-level file must have a unique region_id that equals its currents_region_id', () => {
+  const raw: any = rawCatalogFixture('catalog-1.1.0-waterlevel.json');
+  const files = raw.sources.find((x: any) => x.id === 'cur-wl').files;
+  files.find((f: any) => f.region_id === 'B').currents_region_id = 'A';
+  const dup = JSON.parse(JSON.stringify(files.find((f: any) => f.region_id === 'A')));
+  files.push(dup);
+  const { document, warnings } = validateCatalogDocument(raw);
+  assert.deepEqual(
+    document.sources.find((s) => s.id === 'cur-wl')!.files.map((f: any) => f.region_id),
+    ['A', 'C'],
+  );
+  assert.ok(warnings.some((w) => /differs from region_id/.test(w)));
+  assert.ok(warnings.some((w) => /duplicate region_id/.test(w)));
+});

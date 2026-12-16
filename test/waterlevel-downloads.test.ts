@@ -515,3 +515,17 @@ test('a template whose hours expand to one URL downloads it once; different URLs
     assert.equal(readManifest(s.manifestPath).installs[0].files.length, file.forecast_hours.length);
   });
 });
+
+test('the "datum" region directory remap ignores case', async () => {
+  await withServer(async (baseUrl) => {
+    const s = setup(baseUrl);
+    (s.doc.sources.find((x) => x.id === 'cur-wl')!.files[0] as any).region_id = 'Datum';
+    const j = s.engine.start('cur-wl', { region_id: 'Datum' });
+    assert.equal((await finish(s.engine, j.id)).state, 'done');
+    const [i] = readManifest(s.manifestPath).installs;
+    assert.ok(
+      i.files.every((f) => f.startsWith('waterlevel/datum-region/')),
+      i.files.join(),
+    );
+  });
+});

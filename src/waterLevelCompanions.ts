@@ -15,6 +15,9 @@
  * only (`currents_source_id` + `currents_region_id`); nothing is guessed.
  */
 
+import * as fs from 'fs';
+import * as path from 'path';
+
 import { CatalogClient } from './catalog.js';
 import { CatalogDocument, CatalogSource, DatumConversion, StaticCatalogFile, TemplateCatalogFile, isTemplateFile } from './catalogTypes.js';
 import { DownloadEngine, DownloadJob, FileSelector } from './downloads.js';
@@ -120,6 +123,16 @@ export function catalogFileOf(doc: CatalogDocument, install: ManifestInstall): {
     .filter(isTemplateFile)
     .find((f) => f.region_id === install.regionId && f.type === install.fileType && f.variant === install.variant);
   return source && file ? { source, file } : null;
+}
+
+/** The manifest as far as it is really on disk: a datum grid whose file is gone counts as not installed (it needs repairing). */
+export function presentManifest(manifest: InstallManifest, dataDir: string): InstallManifest {
+  return {
+    ...manifest,
+    installs: manifest.installs.filter(
+      (i) => i.type !== 'grib2-datum-separation' || i.files.every((f) => fs.existsSync(path.join(dataDir, f))),
+    ),
+  };
 }
 
 /**
@@ -255,7 +268,17 @@ export function planCascade(manifest: InstallManifest, deletedId: string, doc: C
       }
     }
   }
-  if (deleted.type === 'grib2-waterlevel' && deleted.origin === 'companion') plan.decline.push(deleted.id);
+  if (deleted.type === 'grib2-waterlevel') {
+    // Deleted by hand while its currents region is still installed: decline it, whoever installed it,
+    // or the next plan would download it again as a companion.
+    const found = doc ? catalogFileOf(doc, deleted) : null;
+    const regionInstalled =
+      found !== null &&
+      remaining.some(
+        (i) => i.type === 'grib2' && i.catalogSourceId === found.source.currents_source_id && i.regionId === found.file.currents_region_id,
+      );
+    if (deleted.origin === 'companion' || regionInstalled) plan.decline.push(deleted.id);
+  }
 
   const gone = new Set([deletedId, ...plan.remove]);
   // A grid is in use when a remaining water-level install lists it OR resolves
@@ -334,7 +357,7 @@ export async function startCompanionItems(
     if (!stillWanted()) break;
     if (deps.downloads.hasInFlight(item.sourceId, item.selector)) continue; // something else started it while the disk was scanned
     // Installed and declined state are read live: the plan (and the disk scan) may predate a delete.
-    const installs = readManifest(deps.manifestPath).installs;
+    const installs = presentManifest(readManifest(deps.manifestPath), deps.dataDir).installs;
     const known = new Set(installs.map((i) => i.id));
     const plannedId = plannedInstallId(item, doc);
     if (known.has(plannedId)) continue;
@@ -383,20 +406,35 @@ export async function startPlannedCompanions(
 ): Promise<string[]> {
   const doc = deps.catalog.get().document;
   if (!doc) return [];
-  const manifest = readManifest(deps.manifestPath);
+  const manifest = presentManifest(readManifest(deps.manifestPath), deps.dataDir);
   return startCompanionItems(deps, planCompanions(manifest, doc, declined), doc, stillWanted);
 }
 
 /**
- * Reacts to a finished job (`onAnyDone`). Does nothing for a failed job and
- * for jobs of any other type. A currents job with the switch on starts the
- * plan, and when it was a deliberate install (`origin: 'user'`, never a
- * refresh) clears that region's `declined` ids first. A water-level job
- * records the grid it uses (`datumDeps`, also when the grid is already there)
- * and starts the grid when it is missing, whatever the switch says: a
- * water-level file the user downloaded by hand must be usable. A finished
- * grid is added to `datumDeps` of every installed water-level file that
- * resolves to it.
+ * Repairs the datum grids that water-level installs lack (never downloaded, skipped for disk, file gone),
+ * whatever the water-level switch says: a water level the user has must be usable. Plans nothing, and
+ * starts nothing, when there is no water-level install.
+ */
+async function repairMissingGrids(deps: CompanionDeps, doc: CatalogDocument): Promise<void> {
+  const manifest = readManifest(deps.manifestPath);
+  if (!manifest.installs.some((i) => i.type === 'grib2-waterlevel')) return;
+  const items = planMissingGrids(presentManifest(manifest, deps.dataDir), doc);
+  if (items.length > 0) await startCompanionItems(deps, items, doc);
+}
+
+/**
+ * Reacts to a finished job (`onAnyDone`). Does nothing for a failed job.
+ *  - A currents job: a deliberate install (`origin: 'user'`, never a refresh)
+ *    clears that region's `declined` ids, also with the switch off. With the
+ *    switch on it then starts the plan.
+ *  - A water-level job records the grid it uses (`datumDeps`, also when the
+ *    grid is already there) and starts the grid when it is missing, whatever
+ *    the switch says. A deliberate (`origin: 'user'`) one clears its own
+ *    decline now that it really is installed.
+ *  - A finished grid is added to `datumDeps` of every installed water-level
+ *    file that resolves to it (replacing ids that no longer resolve).
+ *  - Whatever else finishes, the grids water-level installs still lack are
+ *    planned (switch independent; nothing happens without a water-level install).
  */
 export async function onDownloadDone(
   deps: CompanionDeps,
@@ -411,32 +449,41 @@ export async function onDownloadDone(
 
   if (source.type === 'grib2') {
     const { includeWaterLevel, declined } = settings();
-    if (!includeWaterLevel) return;
-    const manifest = readManifest(deps.manifestPath);
-    const done = manifest.installs.find((i) => i.id === job.resultInstallId);
     let remaining = declined;
+    let manifest: InstallManifest | null = null;
     // Only a deliberate install brings a declined companion back; the
-    // auto-download refresh of the same region must not.
-    if (job.origin === 'user' && done?.regionId !== undefined) {
-      for (const wl of doc.sources) {
-        if (wl.type !== 'grib2-waterlevel' || wl.currents_source_id !== done.catalogSourceId) continue;
-        for (const file of wl.files.filter(isTemplateFile)) {
-          const id = templateInstallId(wl.id, file);
-          if (file.currents_region_id === done.regionId && remaining.includes(id)) {
-            undecline(id);
-            remaining = remaining.filter((d) => d !== id);
+    // auto-download refresh of the same region must not. Nothing is read when nothing is declined.
+    if (job.origin === 'user' && !job.refresh && declined.length > 0) {
+      manifest = readManifest(deps.manifestPath);
+      const done = manifest.installs.find((i) => i.id === job.resultInstallId);
+      if (done?.regionId !== undefined) {
+        for (const wl of doc.sources) {
+          if (wl.type !== 'grib2-waterlevel' || wl.currents_source_id !== done.catalogSourceId) continue;
+          for (const file of wl.files.filter(isTemplateFile)) {
+            const id = templateInstallId(wl.id, file);
+            if (file.currents_region_id === done.regionId && remaining.includes(id)) {
+              undecline(id);
+              remaining = remaining.filter((d) => d !== id);
+            }
           }
         }
       }
     }
+    if (!includeWaterLevel) {
+      await repairMissingGrids(deps, doc);
+      return;
+    }
+    manifest = presentManifest(manifest ?? readManifest(deps.manifestPath), deps.dataDir);
     await startCompanionItems(deps, planCompanions(manifest, doc, remaining), doc, () => settings().includeWaterLevel);
     return;
   }
 
   if (source.type === 'grib2-waterlevel') {
-    const manifest = readManifest(deps.manifestPath);
-    const install = manifest.installs.find((i) => i.id === job.resultInstallId);
+    const raw = readManifest(deps.manifestPath);
+    const install = raw.installs.find((i) => i.id === job.resultInstallId);
     if (!install) return;
+    if (job.origin === 'user' && !job.refresh && settings().declined.includes(install.id)) undecline(install.id);
+    const manifest = presentManifest(raw, deps.dataDir);
     const found = catalogFileOf(doc, install);
     const via = found ? companionEligibility(found.source, found.file, doc).via : undefined;
     const wanted = via ? [separationInstallId(via.gridSourceId, via.gridFilename)] : undefined;
@@ -444,7 +491,7 @@ export async function onDownloadDone(
       const updated: ManifestInstall = { ...install };
       if (wanted) updated.datumDeps = wanted;
       else delete updated.datumDeps;
-      writeManifestAtomic(deps.manifestPath, { ...manifest, installs: manifest.installs.map((i) => (i.id === install.id ? updated : i)) });
+      writeManifestAtomic(deps.manifestPath, { ...raw, installs: raw.installs.map((i) => (i.id === install.id ? updated : i)) });
     }
     if (via && !manifest.installs.some((i) => i.id === wanted![0])) {
       const item: CompanionItem = {
@@ -459,19 +506,21 @@ export async function onDownloadDone(
   }
 
   if (source.type === 'grib2-datum-separation' && job.resultInstallId) {
-    // A grid planned for an EXISTING water-level install: nothing lists it yet,
-    // and an unlisted dependency grid is pruned by the next unrelated delete.
+    // A grid planned for an EXISTING water-level install: its datumDeps become exactly what the catalog
+    // resolves to now (a renamed grid replaces the old id, which then is no longer in use).
     const gridId = job.resultInstallId;
     const manifest = readManifest(deps.manifestPath);
     let changed = false;
     const installs = manifest.installs.map((w) => {
-      if (w.type !== 'grib2-waterlevel' || w.datumDeps?.includes(gridId)) return w;
+      if (w.type !== 'grib2-waterlevel') return w;
       const link = catalogFileOf(doc, w);
       const via = link ? companionEligibility(link.source, link.file, doc).via : undefined;
       if (!via || separationInstallId(via.gridSourceId, via.gridFilename) !== gridId) return w;
+      if (w.datumDeps?.length === 1 && w.datumDeps[0] === gridId) return w;
       changed = true;
-      return { ...w, datumDeps: [...(w.datumDeps ?? []), gridId] };
+      return { ...w, datumDeps: [gridId] };
     });
     if (changed) writeManifestAtomic(deps.manifestPath, { ...manifest, installs });
   }
+  await repairMissingGrids(deps, doc);
 }

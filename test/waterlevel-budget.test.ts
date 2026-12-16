@@ -81,7 +81,7 @@ const curA = (): ManifestInstall => ({
 
 function stubBudget() {
   const holds: Array<[string, number]> = [];
-  const budget: DiskBudget = { open: async () => ({ fits: () => true, hold: (id, b) => void holds.push([id, b]) }) };
+  const budget: DiskBudget = { reserve: () => {}, open: async () => ({ fits: () => true, hold: (id, b) => void holds.push([id, b]) }) };
   return { budget, holds };
 }
 

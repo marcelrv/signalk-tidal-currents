@@ -15,7 +15,7 @@ import * as path from 'path';
 import { ApiState } from './api.js';
 import { AutoDownloadController, AutoDownloadInterval, isValidInterval } from './autoDownload.js';
 import { CatalogClient, CatalogState } from './catalog.js';
-import { CatalogDocument, CatalogFile, CatalogSourceType, isTemplateFile } from './catalogTypes.js';
+import { CatalogDocument, CatalogFile, CatalogSource, CatalogSourceType, StaticCatalogFile, isTemplateFile } from './catalogTypes.js';
 import { computeInstallStatus } from './datasetStatus.js';
 import { DownloadEngine, DownloadJob, FileSelector } from './downloads.js';
 import { InstallOrigin, currentsInstalls, readManifest, removeInstall, upsertInstall, writeManifestAtomic } from './manifest.js';
@@ -28,6 +28,7 @@ import {
   companionEligibility,
   planCascade,
   selectedTemplateInstallId,
+  templateInstallId,
   waterLevelUsesGrid,
 } from './waterLevelCompanions.js';
 import { WATERLEVEL_DIR } from './waterLevelDatum.js';
@@ -150,6 +151,8 @@ interface DatasetEntry {
   datumDeps?: string[];
   /** Per-file installs (a datum grid): the catalog file, which a refresh re-selects. */
   filename?: string;
+  /** Datum grids: a water-level install still needs it (listed in its datumDeps, or the catalog resolves it there). Same rule as the delete refusal. */
+  inUse?: boolean;
   /** Water-level installs: the currents source and region the catalog links this file to. */
   companionOf?: { sourceId: string; regionId: string };
   contributor?: string;
@@ -239,6 +242,9 @@ function installedDatasets(mgr: ManagerState): DatasetEntry[] {
     };
     if (install.datumDeps) entry.datumDeps = install.datumDeps;
     if (install.filename) entry.filename = install.filename;
+    if (install.type === 'grib2-datum-separation') {
+      entry.inUse = manifest.installs.some((u) => u.type === 'grib2-waterlevel' && waterLevelUsesGrid(u, install.id, catalogDoc));
+    }
     if (install.type === 'grib2-waterlevel' && catalogDoc) {
       const link = catalogFileOf(catalogDoc, install);
       if (link?.source.currents_source_id && link.file.currents_region_id) {
@@ -280,7 +286,8 @@ function waterLevelJobInFlight(mgr: ManagerState): boolean {
  */
 function waterLevelOrphanRefusal(mgr: ManagerState, filename: string, target: string): { status: number; error: string } | null {
   if (!/\.(grb2|grib2|grb|grib)$/i.test(filename)) return { status: 409, error: 'refused: not a GRIB file' };
-  if (readManifest(mgr.manifestPath).installs.some((i) => i.files.includes(filename))) {
+  const lower = filename.toLowerCase();
+  if (readManifest(mgr.manifestPath).installs.some((i) => i.files.some((f) => f.toLowerCase() === lower))) {
     return { status: 409, error: 'refused: this file is an installed dataset now, delete it from the installed list' };
   }
   if (waterLevelJobInFlight(mgr)) return { status: 409, error: 'refused: a water-level download is running, try again when it is done' };
@@ -295,6 +302,27 @@ function waterLevelOrphanRefusal(mgr: ManagerState, filename: string, target: st
     // Folder or parent gone: nothing to delete, the idempotent path below answers ok.
   }
   return null;
+}
+
+/** Size to reserve for a manual download: the catalog size of static files; for a template the previous install's size, else the linked currents install's, else 0. */
+function manualReserveBytes(mgr: ManagerState, source: CatalogSource, selector: FileSelector): number {
+  const statics = source.files.filter((f): f is StaticCatalogFile => !isTemplateFile(f));
+  if (statics.length === source.files.length) {
+    const picked = selector.filename !== undefined ? statics.filter((f) => f.filename === selector.filename) : statics;
+    return picked.reduce((sum, f) => sum + (Number.isFinite(f.size_bytes) ? f.size_bytes : 0), 0);
+  }
+  const installs = readManifest(mgr.manifestPath).installs;
+  const id = selectedTemplateInstallId(source, selector);
+  const previous = id ? installs.find((i) => i.id === id) : undefined;
+  if (previous) return previous.size_bytes;
+  const file = source.files.filter(isTemplateFile).find((f) => templateInstallId(source.id, f) === id);
+  if (source.type === 'grib2-waterlevel' && file) {
+    return (
+      installs.find((i) => i.type === 'grib2' && i.catalogSourceId === source.currents_source_id && i.regionId === file.currents_region_id)
+        ?.size_bytes ?? 0
+    );
+  }
+  return 0;
 }
 
 function orphanDatasets(mgr: ManagerState): DatasetEntry[] {
@@ -646,7 +674,8 @@ export function registerManagerRoutes(
       const target = path.join(mgr.dataDir, filename);
       // What a path is decides the rules, not the tag: anything under waterlevel/ is water-level data
       // (the in-flight, installed and symlink safeguards apply), and a water-level tag never reaches other data.
-      const underWaterLevel = filename.startsWith(`${WATERLEVEL_DIR}/`);
+      // Case-insensitive: on a case-folding file system `Waterlevel/` is the same folder.
+      const underWaterLevel = filename.toLowerCase().startsWith(`${WATERLEVEL_DIR}/`);
       if (underWaterLevel !== (tag === 'waterlevel')) {
         res.status(400).json({
           error: underWaterLevel ? 'refused: tag does not match a water-level path' : 'refused: path outside the water-level directory',
@@ -783,9 +812,7 @@ export function registerManagerRoutes(
     }
     const selector: FileSelector = { region_id: body.region_id, type: body.type, variant: body.variant, filename: body.filename };
     try {
-      // Installing a water-level file by hand brings back one the user had declined.
       const source = mgr.catalog.get().document?.sources.find((s) => s.id === body.sourceId);
-      const wlId = source?.type === 'grib2-waterlevel' ? selectedTemplateInstallId(source, selector) : null;
       // `refresh: true` = an Update of something installed: it keeps the
       // install's origin and never brings back a declined companion.
       const refresh = body.refresh === true;
@@ -802,7 +829,9 @@ export function registerManagerRoutes(
         }
       }
       const job = mgr.downloads.start(body.sourceId, selector, refresh ? { refresh: true } : { origin: 'user' });
-      if (wlId && !refresh) mgr.autoDownload.undecline(wlId);
+      // A decline is cleared when this job succeeds (onDownloadDone), not now: a failed download must not lose it.
+      // The bytes are reserved on the shared budget (never refused: a manual download is the user's call).
+      if (source) mgr.diskBudget?.reserve(job.id, manualReserveBytes(mgr, source, selector));
       res.json(job);
     } catch (e) {
       res.status(404).json({ error: e instanceof Error ? e.message : String(e) });
