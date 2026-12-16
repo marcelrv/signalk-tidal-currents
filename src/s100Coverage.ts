@@ -48,7 +48,7 @@ import type { CoverageBboxDto, CoverageDepthDto, CoverageDto, CoverageFileDto, C
 import { GridSeries, gribSubsetSeries } from './gribcurrents.js';
 import { isVectorCapable } from './predict.js';
 import { CtxLayer, ResolveCtx, stationReachKm } from './resolve.js';
-import { S100_DEFAULT_BUDGET, S100_MAX_STEPS, gridHasDefinedNodeInBox, gridNodesInBox } from './s100Sample.js';
+import { S100_DEFAULT_BUDGET, S100_MAX_STEPS, gridHasValueInBox, gridNodesInBox } from './s100Sample.js';
 import { S100_DEFAULT_STEP_MS, ranksIn } from './s100SampleStations.js';
 import { LEGACY_HARMONIC_ID } from './s100Types.js';
 
@@ -524,8 +524,8 @@ function currentSources(state: ApiState, ctx: ResolveCtx, box: BboxWrap): Source
         north = Math.max(north, g.lat0 + (g.nj - 1) * g.dj);
         const here = gridNodesInBox(g, box);
         nodes += here;
-        // Listed only if a value can exist in the box (the sampler's own sea test), not just a node.
-        if (here > 0 && !defined) defined = gridHasDefinedNodeInBox(slots === series.slots ? series : { ...series, slots }, box);
+        // Listed only if the sampler would write a value in the box (a node's own stored u and v at this depth), not just a node.
+        if (here > 0 && !defined) defined = gridHasValueInBox(slots === series.slots ? series : { ...series, slots }, box);
         if (!finest || g.di * g.dj < finest.di * finest.dj) finest = g;
         for (const s of slots) times.add(s.time);
       }

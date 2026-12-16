@@ -1559,3 +1559,100 @@ test('coverage: unstacked files that share valid times are each listed with thei
     assert.equal(res.instances[0].grid!.columns * res.instances[0].grid!.rows, s.nodesInBox);
   }
 });
+
+// ── 13. The data-presence check reads the stored node values (what the sampler writes) ──
+
+/** u/v fields of one n x n grid for forecast hours; `defined(row, col)` false = NaN in both u and v at that node. */
+const masked = (la1: number, lo1: number, d: number, n: number, hours: number[], defined: (row: number, col: number) => boolean): Fields =>
+  hours.flatMap((h) =>
+    uvFields(la1, lo1, d, n, {
+      u: Array.from({ length: n * n }, (_, k) => (defined(Math.floor(k / n), k % n) ? 0.4 : NaN)),
+      v: Array.from({ length: n * n }, (_, k) => (defined(Math.floor(k / n), k % n) ? 0.2 : NaN)),
+      forecastHours: h,
+    }),
+  );
+
+/** Coverage lists `id` in the box, and the sampler (the given depth) finds values there: both must agree. */
+async function listedAndSampled(state: ApiState, bbox: string, id: string, depth?: number): Promise<[boolean, boolean]> {
+  const c = await cover(state, bbox);
+  const listed = c.sources.some((s) => s.id === id && (depth === undefined || (s.depth?.depth ?? 0) === depth));
+  let sampled = true;
+  try {
+    await sampleS111Grid(state, { box: box(bbox), start: T0, end: T0 + 3 * HOUR, source: id, ...(depth === undefined ? {} : { depth }) });
+  } catch (e) {
+    if (!(e instanceof S100RequestError)) throw e;
+    sampled = false;
+  }
+  return [listed, sampled];
+}
+
+test('coverage: a node whose own stored values are NaN is not listed even when a neighbour has data (renormalised interpolation)', async () => {
+  // Only column 1 of row 0 (lat 52.9, lon 5.0) is inside the box; its own u and v are NaN, column 2 is defined.
+  const state = stateOf({ grib: { 'a.grb2': masked(52.9, 4.9, 0.1, 7, [0, 1, 2], (r, c) => !(r === 0 && c === 1)) }, stack: stackOf('a') });
+  const one = '4.95,52.85,5.05,52.95';
+  const r = await httpCoverage(state)({ bbox: one });
+  assert.equal(r.code, 200);
+  assert.deepEqual([r.body.sources, r.body.files], [[], []]);
+  await assert.rejects(sampleS111Grid(state, { box: box(one), start: T0, end: T0 + HOUR, source: 'A' }), S100RequestError);
+  // The box that also holds column 2 lists it and the sampler writes values.
+  assert.deepEqual(await listedAndSampled(state, '4.95,52.85,5.15,52.95', 'A'), [true, true]);
+});
+
+test('coverage: with several depths a box is listed for the depths that have values there only', async () => {
+  // 20 m (hours 0-1): defined in the north-east corner only; 5 m (hours 2-3): everywhere.
+  const state = stateOf({
+    grib: {
+      'm.grb2': [
+        ...atDepth(
+          masked(52.9, 4.9, 0.1, 7, [0, 1], (r, c) => r >= 4 && c >= 4),
+          20,
+        ),
+        ...atDepth(A([2, 3]), 5),
+      ],
+    },
+    stack: [{ id: 'MIX', type: 'grib2', files: ['m.grb2'] }],
+  });
+  const sw = '4.85,52.85,5.05,53.05';
+  const ne = '5.25,53.25,5.55,53.55';
+  const depthsIn = async (b: string) => (await cover(state, b)).sources.map((s) => s.depth?.depth);
+  assert.deepEqual(await depthsIn(sw), [5], 'no 20 m value in the south-west');
+  assert.deepEqual(await depthsIn(ne), [5, 20]);
+  assert.deepEqual(await listedAndSampled(state, sw, 'MIX', 20), [false, false]);
+  assert.deepEqual(await listedAndSampled(state, sw, 'MIX', 5), [true, true]);
+  assert.deepEqual(await listedAndSampled(state, ne, 'MIX', 20), [true, true]);
+});
+
+test('coverage: listed exactly when the sampler writes a value, over many boxes (stride 1, 0..360 grids, crossing boxes)', async () => {
+  // Deterministic scatter of NaN nodes, the same in every slot.
+  const hole = (r: number, c: number): boolean => (r * 7 + c * 13) % 5 === 0 || (r > 2 && c < 2);
+  const state = stateOf({
+    grib: {
+      'a.grb2': masked(52.9, 4.9, 0.1, 7, [0, 1, 2], (r, c) => !hole(r, c)),
+      'x.grb2': masked(10, 178, 1, 5, [0, 1, 2], (r, c) => !hole(r, c)), // 178..182: crosses +-180, stored beyond 180
+      'z.grb2': masked(10, 358, 1, 5, [0, 1, 2], (r, c) => !hole(r, c)), // 358..362: a 0..360 grid across the prime meridian
+    },
+    stack: stackOf('a', 'x', 'z'),
+  });
+  let seen = [0, 0];
+  const probe = async (id: string, b: string) => {
+    const [listed, sampled] = await listedAndSampled(state, b, id);
+    assert.equal(listed, sampled, `${id} in ${b}: listed ${listed}, sampler ${sampled}`);
+    seen[listed ? 0 : 1]++;
+  };
+  for (let r = 0; r < 6; r++)
+    for (let c = 0; c < 6; c++) {
+      const la = (52.9 + r * 0.1).toFixed(2);
+      const lo = (4.9 + c * 0.1).toFixed(2);
+      await probe('A', `${lo},${la},${(+lo + 0.12).toFixed(2)},${(+la + 0.12).toFixed(2)}`);
+    }
+  for (let r = 0; r < 4; r++)
+    for (let c = 0; c < 4; c++) {
+      const wrap = (x: number): string => (x > 180 ? x - 360 : x).toFixed(1);
+      await probe('X', `${wrap(178 + c - 0.1)},${(10 + r - 0.1).toFixed(1)},${wrap(178 + c + 0.1)},${(10 + r + 0.1).toFixed(1)}`);
+      await probe(
+        'Z',
+        `${(-2 + c - 0.1).toFixed(1)},${(10 + r - 0.1).toFixed(1)},${(-2 + c + 0.1).toFixed(1)},${(10 + r + 0.1).toFixed(1)}`,
+      );
+    }
+  assert.ok(seen[0] > 5 && seen[1] > 5, `both outcomes occur: ${seen}`);
+});

@@ -265,18 +265,31 @@ export function gridNodesInBox(g: GridSeries['grid'], box: BboxWrap, stride = 1)
 }
 
 /**
- * Does the series define a value at some node the sampler plans for this grid in the box (the same rows and columns
- * as `gridNodesInBox`, tested with the sampler's own sea test)? Stops at the first defined node. A land-only or
- * never-defined box answers false, which is exactly when sampling it finds no values.
+ * Would the sampler write a value at some node of this grid in the box? True exactly when one of the nodes it plans
+ * (the same rows and columns as `gridNodesInBox`) has BOTH its own stored u and v non-NaN in at least one of
+ * `series.slots` (pass a series whose `slots` are the entry's depth: `{ ...series, slots }`). The sampler writes a
+ * value only from the node's own stored pair, never an interpolated one, so a node whose own values are NaN does not
+ * count even when a neighbour has a value (the sea test `gribSeriesDefinedAt` renormalises over the cell's corners and
+ * would accept it). No interpolation and no `gribSeriesDefinedAt` here: typed-array reads with an early exit, at
+ * most nodes x slots (an all-NaN depth is the worst case). `series.cellMask` (built over every slot of the series,
+ * so a superset of any depth subset) is only a cheap pre-filter: bit 0 is clear when no corner of the node's cell
+ * has a value in any slot, and a node with its own pair always has bit 0 set.
  */
-export function gridHasDefinedNodeInBox(series: GridSeries, box: BboxWrap, stride = 1): boolean {
+export function gridHasValueInBox(series: GridSeries, box: BboxWrap, stride = 1): boolean {
   const g = series.grid;
   const rows = rowIndexes(g, box, stride);
-  if (rows.length === 0) return false;
+  if (rows.length === 0 || series.slots.length === 0) return false;
   const runs = columnRuns(g, box, stride);
-  for (const j of rows) {
-    const lat = g.lat0 + j * g.dj;
-    for (const run of runs) for (const c of run) if (gribSeriesDefinedAt(series, lat, c.lon)) return true;
+  // Candidate node indexes (stored row-major index), pre-filtered by the cell mask.
+  const cand: number[] = [];
+  for (const j of rows) for (const run of runs) for (const c of run) if (series.cellMask[j * g.ni + c.k] & 1) cand.push(j * g.ni + c.k);
+  if (cand.length === 0) return false;
+  for (const slot of series.slots) {
+    const { u, v } = slot;
+    for (let n = 0; n < cand.length; n++) {
+      const idx = cand[n];
+      if (!Number.isNaN(u[idx]) && !Number.isNaN(v[idx])) return true;
+    }
   }
   return false;
 }
