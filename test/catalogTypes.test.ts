@@ -147,8 +147,15 @@ test('a schema 1.1.0 document keeps valid water-level and separation sources and
   assert.equal(document.sources[2].files.length, 2);
 });
 
+/** Makes the currents source of the fixture list these regions too (a water-level file must name one of its regions). */
+function withCurrentsRegions(raw: any, ids: string[]): void {
+  const cur = raw.sources[0];
+  for (const id of ids) cur.files.push({ ...cur.files[0], region_id: id, type: 'forecast', variant: undefined });
+}
+
 test('a water-level file takes its datum from the source when it has none, and the file wins when both are set', () => {
   const raw = rawCatalogFixture('catalog-1.1.0-waterlevel.json');
+  withCurrentsRegions(raw, ['E']);
   const wl = raw.sources[1];
   wl.vertical_datum = 'msl';
   wl.datum_method = 'model_mdt';
@@ -182,6 +189,7 @@ test('water-level file checks: vocabulary, method pair and a missing method each
 
 test('rule R1 compares the last path segment of the url_template with <region_id>_wl_<tag>.grb2', () => {
   const raw = rawCatalogFixture('catalog-1.1.0-waterlevel.json');
+  withCurrentsRegions(raw, ['X', 'Y']);
   const wl = raw.sources[1];
   const base = wl.files[0];
   wl.files = [
@@ -391,4 +399,34 @@ test('a water-level file must have a unique region_id that equals its currents_r
   );
   assert.ok(warnings.some((w) => /differs from region_id/.test(w)));
   assert.ok(warnings.some((w) => /duplicate region_id/.test(w)));
+});
+
+test('water-level files need a polygon boundary, an absolute expandable URL and a region of the linked currents source', () => {
+  const raw: any = rawCatalogFixture('catalog-1.1.0-waterlevel.json');
+  withCurrentsRegions(raw, ['N', 'U', 'Q']);
+  const files = raw.sources.find((x: any) => x.id === 'cur-wl').files;
+  const base = files.find((f: any) => f.region_id === 'A');
+  files.push(
+    { ...base, region_id: 'N', currents_region_id: 'N', url_template: 'https://x.invalid/N_wl_lat.grb2', boundary_geometry: undefined },
+    { ...base, region_id: 'U', currents_region_id: 'U', url_template: 'not a url/{HH}/U_wl_lat.grb2' },
+    { ...base, region_id: 'Q', currents_region_id: 'Q', url_template: 'file:///etc/Q_wl_lat.grb2' },
+    { ...base, region_id: 'W', currents_region_id: 'W', url_template: 'https://x.invalid/W_wl_lat.grb2' },
+  );
+  const { document, warnings } = validateCatalogDocument(raw);
+  assert.deepEqual(
+    (document.sources.find((x) => x.id === 'cur-wl')!.files as any[]).map((f) => f.region_id),
+    ['A', 'B', 'C'],
+  );
+  assert.ok(warnings.some((w) => /boundary_geometry/.test(w)));
+  assert.equal(warnings.filter((w) => /absolute http/.test(w)).length, 2);
+  assert.ok(warnings.some((w) => /"W": currents_region_id is not a region/.test(w)));
+});
+
+test('a separation source drops a file whose filename is already used in the same source', () => {
+  const raw: any = rawCatalogFixture('catalog-1.1.0-waterlevel.json');
+  const sep = raw.sources.find((x: any) => x.id === 'sep-grids');
+  sep.files.push({ ...sep.files[0], region_id: 'Z2' });
+  const { document, warnings } = validateCatalogDocument(raw);
+  assert.equal(document.sources.find((x) => x.id === 'sep-grids')!.files.length, 2);
+  assert.ok(warnings.some((w) => /duplicate filename/.test(w)));
 });

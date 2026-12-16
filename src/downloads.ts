@@ -271,13 +271,13 @@ function fillTemplate(template: string, ymd: string, hh: string, forecastHour: n
     .replace(/\{hour:03d\}/g, pad3(forecastHour));
 }
 
-/** A separation grid's `filename` becomes a path under waterlevel/datum/: no traversal, no absolute or backslash path. */
 /** Folder name for one separation source: readable, and collision-resistant (distinct ids that sanitize alike stay apart). */
 export function separationDirName(sourceId: string): string {
   const readable = sourceId.replace(/[^A-Za-z0-9._-]+/g, '-').replace(/^\.+$/, '_');
   return `${readable}-${crypto.createHash('sha256').update(sourceId).digest('hex').slice(0, 8)}`;
 }
 
+/** A separation grid's `filename` becomes a path under waterlevel/datum/: no traversal, no absolute or backslash path. */
 function assertSafeFilename(name: string | undefined): void {
   if (!name || name.includes('\\') || name.startsWith('/') || name.split('/').includes('..')) throw new Error(`invalid filename "${name}"`);
 }

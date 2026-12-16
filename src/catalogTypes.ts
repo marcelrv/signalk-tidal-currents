@@ -202,6 +202,21 @@ function looksLikeCatalogFile(v: any): boolean {
   return isCatalogFile(v);
 }
 
+/** Does the template, with sample values for its placeholders, make an absolute http(s)/ftp URL? */
+function expandsToAbsoluteUrl(template: string): boolean {
+  try {
+    const url = new URL(
+      template
+        .replace(/\{YYYYMMDD\}/g, '20260101')
+        .replace(/\{HH\}/g, '00')
+        .replace(/\{hour:03d\}/g, '000'),
+    );
+    return ['http:', 'https:', 'ftp:'].includes(url.protocol) && url.hostname !== '';
+  } catch {
+    return false;
+  }
+}
+
 function validateDatumConversions(raw: any, where: string, warnings: string[]): DatumConversion[] | undefined {
   if (raw === undefined) return undefined;
   if (!Array.isArray(raw)) {
@@ -264,6 +279,14 @@ function validateWaterLevelFile(raw: any, source: any, sourceId: string, warning
   const actual = lastPathSegment(raw.url_template);
   if (actual !== expected) {
     warnings.push(`${where}: url_template ends in "${actual}", expected "${expected}" — dropped`);
+    return null;
+  }
+  if (!isGeoJsonGeometry(raw.boundary_geometry)) {
+    warnings.push(`${where}: boundary_geometry is missing or not a Polygon/MultiPolygon — dropped`);
+    return null;
+  }
+  if (!expandsToAbsoluteUrl(raw.url_template)) {
+    warnings.push(`${where}: url_template does not expand to an absolute http(s)/ftp URL — dropped`);
     return null;
   }
   if (!Array.isArray(raw.forecast_hours) || raw.forecast_hours.length === 0) {
@@ -362,6 +385,7 @@ function validateWaterLevelSource(raw: any, warnings: string[]): CatalogSource |
   const rawFiles: any[] = Array.isArray(raw.files) ? raw.files : [];
   const files: CatalogFile[] = [];
   const seenRegions = new Set<string>();
+  const seenFilenames = new Set<string>();
   for (const f of rawFiles) {
     const v = waterLevel ? validateWaterLevelFile(f, raw, id, warnings) : validateSeparationFile(f, id, warnings);
     if (!v) continue;
@@ -379,6 +403,15 @@ function validateWaterLevelSource(raw: any, warnings: string[]): CatalogSource |
         continue;
       }
       seenRegions.add(t.region_id);
+    }
+    if (!waterLevel) {
+      // A filename names the grid's install and its file on disk: it must be unique within the source.
+      const name = (v as StaticCatalogFile).filename;
+      if (seenFilenames.has(name)) {
+        warnings.push(`source "${id}" file "${name}": duplicate filename — dropped`);
+        continue;
+      }
+      seenFilenames.add(name);
     }
     files.push(v);
   }
@@ -440,6 +473,26 @@ export function validateCatalogDocument(raw: unknown): { document: CatalogDocume
     const s = sources[i];
     if (s.type === 'grib2-waterlevel' && !grib2Ids.has(s.currents_source_id ?? '')) {
       warnings.push(`source "${s.id}": currents_source_id "${s.currents_source_id}" is not a grib2 source of this catalog — dropped`);
+      sources.splice(i, 1);
+    }
+  }
+  // Spec 9.5: a water-level file describes a region of the linked currents source.
+  for (let i = sources.length - 1; i >= 0; i--) {
+    const s = sources[i];
+    if (s.type !== 'grib2-waterlevel') continue;
+    const currents = sources.find((c) => c.type === 'grib2' && c.id === s.currents_source_id);
+    const regions = new Set((currents?.files ?? []).filter(isTemplateFile).map((f) => f.region_id));
+    s.files = s.files.filter((f) => {
+      const ok = isTemplateFile(f) && regions.has(f.currents_region_id ?? '');
+      if (!ok) {
+        warnings.push(
+          `source "${s.id}" file "${(f as TemplateCatalogFile).region_id}": currents_region_id is not a region of "${s.currents_source_id}" — dropped`,
+        );
+      }
+      return ok;
+    });
+    if (s.files.length === 0) {
+      warnings.push(`source "${s.id}": no valid files left — dropped`);
       sources.splice(i, 1);
     }
   }
