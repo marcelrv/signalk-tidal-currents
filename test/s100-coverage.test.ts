@@ -1633,7 +1633,7 @@ test('coverage: listed exactly when the sampler writes a value, over many boxes 
     },
     stack: stackOf('a', 'x', 'z'),
   });
-  let seen = [0, 0];
+  const seen = [0, 0];
   const probe = async (id: string, b: string) => {
     const [listed, sampled] = await listedAndSampled(state, b, id);
     assert.equal(listed, sampled, `${id} in ${b}: listed ${listed}, sampler ${sampled}`);
