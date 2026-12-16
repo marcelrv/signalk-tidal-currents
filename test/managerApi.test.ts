@@ -1444,3 +1444,74 @@ test('POST /downloads for a separation grid is refresh-only; /datasets carries t
   const ds = ((await h.call('GET', '/datasets', {})).body as any[]).find((d) => d.id === 'sep-grids:B_native_to_lat.grb2');
   assert.equal(ds.filename, 'B_native_to_lat.grb2');
 });
+
+test('orphan listing is empty while a grid job runs, even when its source has left the catalog (type recorded on the job)', async () => {
+  const h = wlHarness([]);
+  fs.mkdirSync(path.join(h.dataDir, 'waterlevel/datum'), { recursive: true });
+  fs.writeFileSync(path.join(h.dataDir, 'waterlevel/datum/half.grb2'), 'x');
+  h.mgr.downloads.list = () => [
+    { id: 'j', catalogSourceId: 'sep-grids', state: 'active', bytes: 0, totalBytes: null, sourceType: 'grib2-datum-separation' },
+  ];
+  assert.deepEqual(
+    ((await h.call('GET', '/datasets', {})).body as any[]).filter((d) => d.id.startsWith('orphan:')),
+    [],
+  );
+  h.mgr.catalog = fakeWaterLevelCatalog({ ...waterLevelCatalog(), sources: [] });
+  assert.deepEqual(
+    ((await h.call('GET', '/datasets', {})).body as any[]).filter((d) => d.id.startsWith('orphan:')),
+    [],
+    'source gone from the catalog',
+  );
+  h.mgr.downloads.list = () => [];
+  assert.equal(((await h.call('GET', '/datasets', {})).body as any[]).filter((d) => d.id.startsWith('orphan:')).length, 1);
+});
+
+test('DELETE orphan:waterlevel refuses (409) an installed file, a non-GRIB file and a running water-level job; a symlinked folder is refused', async () => {
+  const h = wlHarness([gridI({ origin: 'dependency' })]);
+  const del = (p: string) => h.call('DELETE', '/datasets/:id', { params: { id: `orphan:waterlevel:${p}` } });
+  // Stale UI: the path became an installed grid.
+  assert.equal((await del('waterlevel/datum/B_native_to_lat.grb2')).statusCode, 409);
+  assert.ok(fs.existsSync(path.join(h.dataDir, 'waterlevel/datum/B_native_to_lat.grb2')));
+  // .part of a running job and any other non-GRIB file.
+  fs.writeFileSync(path.join(h.dataDir, 'waterlevel/datum/x.grb2.part'), 'x');
+  fs.writeFileSync(path.join(h.dataDir, 'waterlevel/notes.txt'), 'x');
+  assert.equal((await del('waterlevel/datum/x.grb2.part')).statusCode, 409);
+  assert.equal((await del('waterlevel/notes.txt')).statusCode, 409);
+  assert.ok(fs.existsSync(path.join(h.dataDir, 'waterlevel/datum/x.grb2.part')));
+  // A job is writing there.
+  fs.writeFileSync(path.join(h.dataDir, 'waterlevel/stray.grb2'), 'x');
+  h.mgr.downloads.list = () => [
+    { id: 'j', catalogSourceId: 'cur-wl', state: 'queued', bytes: 0, totalBytes: null, sourceType: 'grib2-waterlevel' },
+  ];
+  assert.equal((await del('waterlevel/stray.grb2')).statusCode, 409);
+  h.mgr.downloads.list = () => [];
+  assert.equal((await del('waterlevel/stray.grb2')).statusCode, 200);
+
+  // A symlinked subfolder pointing out of waterlevel/ is refused (skipped where symlinks cannot be made).
+  const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'signalk-tidal-outside-'));
+  fs.writeFileSync(path.join(outside, 'victim.grb2'), 'x');
+  try {
+    fs.symlinkSync(outside, path.join(h.dataDir, 'waterlevel/link'), 'dir');
+  } catch {
+    return;
+  }
+  const r = await del('waterlevel/link/victim.grb2');
+  assert.equal(r.statusCode, 400);
+  assert.ok(fs.existsSync(path.join(outside, 'victim.grb2')));
+});
+
+test('POST /downloads refresh of a datum grid that is not installed is a 404 (it must not overwrite a hand-copied file)', async () => {
+  const h = wlHarness([]);
+  const res = await h.call('POST', '/downloads', { body: { sourceId: 'sep-grids', filename: 'B_native_to_lat.grb2', refresh: true } });
+  assert.equal(res.statusCode, 404);
+});
+
+test('only files directly under waterlevel/datum/ are datum grids', async () => {
+  const h = wlHarness([]);
+  fs.mkdirSync(path.join(h.dataDir, 'waterlevel/datum/sub'), { recursive: true });
+  fs.writeFileSync(path.join(h.dataDir, 'waterlevel/datum/g.grb2'), 'x');
+  fs.writeFileSync(path.join(h.dataDir, 'waterlevel/datum/sub/n.grb2'), 'x');
+  const types = Object.fromEntries(((await h.call('GET', '/datasets', {})).body as any[]).map((d) => [d.name, d.type]));
+  assert.equal(types['waterlevel/datum/g.grb2'], 'grib2-datum-separation');
+  assert.equal(types['waterlevel/datum/sub/n.grb2'], 'grib2-waterlevel');
+});

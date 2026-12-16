@@ -38,45 +38,47 @@ export function WaterLevelSection({ onSelected }: { onSelected?: () => void }) {
   return (
     <section aria-label="Water level" className="flex flex-col gap-2">
       <h3 className="text-sm font-semibold">Water level</h3>
-      <ul className="flex flex-col gap-1.5">
-        {installs.map((d) => {
-          const row = rowForDataset(rows, d);
-          const name = row?.name ?? d.name;
-          const tag = companionTag(d);
-          // A grid that is stale or whose file is gone is said so: the water level may not convert until it is refreshed.
-          const deps = (d.datumDeps ?? []).map((id) => {
-            const g = grids.get(id);
-            if (!g) return `${id} (missing)`;
-            return g.status === 'update-available'
-              ? `${g.name} (update available)`
-              : g.status === 'error'
-                ? `${g.name} (file missing)`
-                : g.name;
-          });
-          return (
-            <li key={d.id} className="flex items-center gap-1 rounded-xl border border-border bg-surface px-2 py-1">
-              <button
-                type="button"
-                onClick={() => {
-                  if (row) {
-                    select(row.key);
-                    onSelected?.();
-                  }
-                }}
-                className="flex min-h-11 min-w-0 flex-1 flex-col justify-center rounded-lg px-1.5 text-left"
-              >
-                <span className="truncate text-sm font-medium leading-tight">{name}</span>
-                <span className="truncate text-xs text-muted">
-                  {formatBytes(d.sizeBytes)}
-                  {tag && ` · ${tag}`}
-                </span>
-                {deps.length > 0 && <span className="truncate text-[11px] text-muted opacity-80">Datum grid: {deps.join(', ')}</span>}
-              </button>
-              <DeleteDatasetButton id={d.id} name={name} sizeBytes={d.sizeBytes} />
-            </li>
-          );
-        })}
-      </ul>
+      {installs.length > 0 && (
+        <ul className="flex flex-col gap-1.5">
+          {installs.map((d) => {
+            const row = rowForDataset(rows, d);
+            const name = row?.name ?? d.name;
+            const tag = companionTag(d);
+            // A grid that is stale or whose file is gone is said so: the water level may not convert until it is refreshed.
+            const deps = (d.datumDeps ?? []).map((id) => {
+              const g = grids.get(id);
+              if (!g) return `${id} (missing)`;
+              return g.status === 'update-available'
+                ? `${g.name} (update available)`
+                : g.status === 'error'
+                  ? `${g.name} (file missing)`
+                  : g.name;
+            });
+            return (
+              <li key={d.id} className="flex items-center gap-1 rounded-xl border border-border bg-surface px-2 py-1">
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (row) {
+                      select(row.key);
+                      onSelected?.();
+                    }
+                  }}
+                  className="flex min-h-11 min-w-0 flex-1 flex-col justify-center rounded-lg px-1.5 text-left"
+                >
+                  <span className="truncate text-sm font-medium leading-tight">{name}</span>
+                  <span className="truncate text-xs text-muted">
+                    {formatBytes(d.sizeBytes)}
+                    {tag && ` · ${tag}`}
+                  </span>
+                  {deps.length > 0 && <span className="truncate text-[11px] text-muted opacity-80">Datum grid: {deps.join(', ')}</span>}
+                </button>
+                <DeleteDatasetButton id={d.id} name={name} sizeBytes={d.sizeBytes} />
+              </li>
+            );
+          })}
+        </ul>
+      )}
       {orphans.length > 0 && (
         <>
           <h4 className="text-xs font-semibold text-muted">Unmanaged water-level files</h4>
@@ -96,7 +98,9 @@ export function WaterLevelSection({ onSelected }: { onSelected?: () => void }) {
           </ul>
         </>
       )}
-      <p className="text-xs text-muted">Not part of the currents priority above; its order comes with a later update.</p>
+      {installs.length > 0 && (
+        <p className="text-xs text-muted">Not part of the currents priority above; its order comes with a later update.</p>
+      )}
     </section>
   );
 }

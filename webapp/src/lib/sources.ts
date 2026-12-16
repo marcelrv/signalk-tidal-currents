@@ -90,8 +90,15 @@ export function downloadSelector(
 }
 
 /** `sourceId` + `regionId` (+ `fileType`, + `variant`) together, for keying per-download-job state — a source can have several downloads in flight at once, each needing its own key. */
-export function downloadKeyFor(sourceId: string, regionId?: string, fileType?: 'forecast' | 'nowcast', variant?: string): string {
-  if (!regionId) return sourceId;
+export function downloadKeyFor(
+  sourceId: string,
+  regionId?: string,
+  fileType?: 'forecast' | 'nowcast',
+  variant?: string,
+  filename?: string,
+): string {
+  // A per-file install (a datum grid) has no region: the file name tells the grids of one source apart.
+  if (!regionId) return filename ? `${sourceId}#${filename}` : sourceId;
   const base = fileType ? `${sourceId}:${regionId}:${fileType}` : `${sourceId}:${regionId}`;
   return variant ? `${base}:${variant}` : base;
 }

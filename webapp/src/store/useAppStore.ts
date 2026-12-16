@@ -349,7 +349,7 @@ export const useAppStore = create<AppState>((set, get) => {
     jobIdBySource: {},
     startDownload: async (sourceId, selector, options) => {
       const job = await write(() => api.startDownload(sourceId, selector, options));
-      const key = downloadKeyFor(sourceId, selector?.region_id, selector?.type, selector?.variant);
+      const key = downloadKeyFor(sourceId, selector?.region_id, selector?.type, selector?.variant, selector?.filename);
       set((s) => ({
         downloads: { ...s.downloads, [job.id]: job },
         jobIdBySource: { ...s.jobIdBySource, [key]: job.id },

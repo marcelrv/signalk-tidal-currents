@@ -255,6 +255,16 @@ function installedDatasets(mgr: ManagerState): DatasetEntry[] {
   });
 }
 
+/** True while a queued/active job belongs to a water-level or datum-separation source. */
+function waterLevelJobInFlight(mgr: ManagerState): boolean {
+  const sources = mgr.catalog.get().document?.sources ?? [];
+  return mgr.downloads.list().some((j) => {
+    if (j.state !== 'queued' && j.state !== 'active') return false;
+    const type = j.sourceType ?? sources.find((s) => s.id === j.catalogSourceId)?.type;
+    return type === 'grib2-waterlevel' || type === 'grib2-datum-separation';
+  });
+}
+
 /**
  * Legacy/manually-dropped files not tracked by the manifest (e.g. the
  * auto-downloaded OpenCPN pair). All three patterns scan the SAME single
@@ -262,14 +272,29 @@ function installedDatasets(mgr: ManagerState): DatasetEntry[] {
  * anymore, and a manually-dropped file works from any subpath, not just the
  * download engine's own `harmonic`/`grib`/`utcef` convention.
  */
-/** True while a queued/active job belongs to a water-level or datum-separation source. */
-function waterLevelJobInFlight(mgr: ManagerState): boolean {
-  const sources = mgr.catalog.get().document?.sources ?? [];
-  return mgr.downloads.list().some((j) => {
-    if (j.state !== 'queued' && j.state !== 'active') return false;
-    const type = sources.find((s) => s.id === j.catalogSourceId)?.type;
-    return type === 'grib2-waterlevel' || type === 'grib2-datum-separation';
-  });
+/**
+ * Why a `orphan:waterlevel:` delete must not go ahead, or null. The UI list can
+ * be stale: the path may have become an installed file, a job may be writing
+ * it, and it must be a GRIB file (never a `.part` of a running job). The real
+ * location is compared too, so a symlink inside waterlevel/ cannot reach out.
+ */
+function waterLevelOrphanRefusal(mgr: ManagerState, filename: string, target: string): { status: number; error: string } | null {
+  if (!/\.(grb2|grib2|grb|grib)$/i.test(filename)) return { status: 409, error: 'refused: not a GRIB file' };
+  if (readManifest(mgr.manifestPath).installs.some((i) => i.files.includes(filename))) {
+    return { status: 409, error: 'refused: this file is an installed dataset now, delete it from the installed list' };
+  }
+  if (waterLevelJobInFlight(mgr)) return { status: 409, error: 'refused: a water-level download is running, try again when it is done' };
+  try {
+    const wl = fs.realpathSync(path.join(mgr.dataDir, WATERLEVEL_DIR));
+    const root = fs.realpathSync(mgr.dataDir);
+    const parent = fs.realpathSync(path.dirname(target));
+    if (!isWithinManagedDir(parent, wl) || !isWithinManagedDir(wl, root)) {
+      return { status: 400, error: 'refused: path outside the water-level directory' };
+    }
+  } catch {
+    // Folder or parent gone: nothing to delete, the idempotent path below answers ok.
+  }
+  return null;
 }
 
 function orphanDatasets(mgr: ManagerState): DatasetEntry[] {
@@ -328,7 +353,7 @@ function orphanDatasets(mgr: ManagerState): DatasetEntry[] {
       results.push({
         id: `orphan:waterlevel:${f}`,
         catalogSourceId: null,
-        type: rel.startsWith('datum/') ? 'grib2-datum-separation' : 'grib2-waterlevel',
+        type: /^datum\/[^/]+$/.test(rel) ? 'grib2-datum-separation' : 'grib2-waterlevel',
         name: f,
         files: [f],
         sizeBytes,
@@ -602,6 +627,13 @@ export function registerManagerRoutes(
         res.status(400).json({ error: 'refused: path outside the managed directory' });
         return;
       }
+      if (tag === 'waterlevel') {
+        const refused = waterLevelOrphanRefusal(mgr, filename, target);
+        if (refused) {
+          res.status(refused.status).json({ error: refused.error });
+          return;
+        }
+      }
       // Idempotent: a file already removed outside the plugin (the list the
       // UI shows can predate that) has reached the requested state — answer
       // ok so the caller refreshes instead of retrying a delete that can
@@ -721,9 +753,16 @@ export function registerManagerRoutes(
       // install's origin and never brings back a declined companion.
       const refresh = body.refresh === true;
       // Datum grids are never installed by hand: they come with a water-level file and are only refreshed.
-      if (!refresh && mgr.catalog.get().document?.sources.find((s) => s.id === body.sourceId)?.type === 'grib2-datum-separation') {
-        res.status(400).json({ error: 'datum-separation grids are installed with their water-level file; only a refresh is accepted' });
-        return;
+      if (mgr.catalog.get().document?.sources.find((s) => s.id === body.sourceId)?.type === 'grib2-datum-separation') {
+        if (!refresh) {
+          res.status(400).json({ error: 'datum-separation grids are installed with their water-level file; only a refresh is accepted' });
+          return;
+        }
+        // A refresh needs the install it refreshes: it must not overwrite (and later delete) a file copied there by hand.
+        if (!readManifest(mgr.manifestPath).installs.some((i) => i.id === `${body.sourceId}:${body.filename}`)) {
+          res.status(404).json({ error: 'no such datum grid is installed' });
+          return;
+        }
       }
       const job = mgr.downloads.start(body.sourceId, selector, refresh ? { refresh: true } : { origin: 'user' });
       if (wlId && !refresh) mgr.autoDownload.undecline(wlId);

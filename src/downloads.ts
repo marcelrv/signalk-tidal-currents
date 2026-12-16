@@ -76,6 +76,8 @@ export interface DownloadJob {
   origin?: InstallOrigin;
   /** True for a refresh of an existing install: if that install is gone when the job ends, the result is discarded instead of becoming a new one. */
   refresh?: boolean;
+  /** Type of the catalog source when the job was queued (it may leave the catalog while the job runs). */
+  sourceType?: CatalogSourceType;
 }
 
 export interface FileSelector {
@@ -679,7 +681,9 @@ export function createDownloadEngine(opts: DownloadEngineOptions): DownloadEngin
     // the manifest's `files` entry, which must match listDataFilesRecursive's
     // forward-slash-joined keys (used to restrict per-dataset lookups to
     // this install's own files) on every platform, not just POSIX.
-    const regionDir = templateFile.region_id.replace(/[^A-Za-z0-9._-]+/g, '-');
+    let regionDir = templateFile.region_id.replace(/[^A-Za-z0-9._-]+/g, '-');
+    // `waterlevel/datum/` belongs to the separation grids: a region of that name must not share it.
+    if (source.type === 'grib2-waterlevel' && regionDir === 'datum') regionDir = 'datum-region';
 
     let chosen: { ymd: string; hh: string; iso: string } | null = null;
     let names: string[] = [];
@@ -822,6 +826,7 @@ export function createDownloadEngine(opts: DownloadEngineOptions): DownloadEngin
 
       const id = crypto.randomUUID();
       const job: DownloadJob = { id, catalogSourceId: sourceId, state: 'queued', bytes: 0, totalBytes: null };
+      job.sourceType = source.type;
       if (options?.origin) job.origin = options.origin;
       if (options?.refresh) job.refresh = true;
       jobs.set(id, job);

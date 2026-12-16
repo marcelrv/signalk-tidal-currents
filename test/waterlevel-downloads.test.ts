@@ -13,7 +13,7 @@ import * as path from 'node:path';
 import { computeInstallStatus } from '../dist/datasetStatus.js';
 import { createDownloadEngine, selectorsOverlap, DownloadEngine } from '../dist/downloads.js';
 import { installStillNeeded } from '../dist/waterLevelCompanions.js';
-import { readManifest, upsertInstall, writeManifestAtomic } from '../dist/manifest.js';
+import { ManifestInstall, readManifest, upsertInstall, writeManifestAtomic } from '../dist/manifest.js';
 import { listDataFilesRecursive } from '../dist/utcef.js';
 import { fakeCatalog, waterLevelCatalogAt } from './waterlevel-fixture.js';
 import * as crypto from 'node:crypto';
@@ -349,26 +349,59 @@ test('a refresh of a datum grid keeps origin dependency and its datumDeps-listin
   await withServer(async (baseUrl) => {
     const s = setup(baseUrl);
     unhash(s.doc);
-    writeManifestAtomic(
-      s.manifestPath,
-      upsertInstall(
-        { manifest_version: 1, installs: [] },
-        {
-          id: 'sep-grids:B_native_to_lat.grb2',
-          catalogSourceId: 'sep-grids',
-          type: 'grib2-datum-separation',
-          files: ['waterlevel/datum/B_native_to_lat.grb2'],
-          size_bytes: 1,
-          downloaded_at: '2026-01-01T00:00:00Z',
-          filename: 'B_native_to_lat.grb2',
-          origin: 'dependency',
-        },
-      ),
-    );
+    const wlInstall: ManifestInstall = {
+      id: 'cur-wl:B:forecast',
+      catalogSourceId: 'cur-wl',
+      type: 'grib2-waterlevel',
+      files: ['waterlevel/B/f.grb2'],
+      size_bytes: 1,
+      downloaded_at: '2026-01-01T00:00:00Z',
+      regionId: 'B',
+      fileType: 'forecast',
+      datumDeps: ['sep-grids:B_native_to_lat.grb2'],
+    };
+    const gridInstall: ManifestInstall = {
+      id: 'sep-grids:B_native_to_lat.grb2',
+      catalogSourceId: 'sep-grids',
+      type: 'grib2-datum-separation',
+      files: ['waterlevel/datum/B_native_to_lat.grb2'],
+      size_bytes: 1,
+      downloaded_at: '2026-01-01T00:00:00Z',
+      filename: 'B_native_to_lat.grb2',
+      origin: 'dependency',
+    };
+    writeManifestAtomic(s.manifestPath, { manifest_version: 1, installs: [wlInstall, gridInstall] });
     const j = s.engine.start('sep-grids', { filename: 'B_native_to_lat.grb2' }, { refresh: true });
     assert.equal((await finish(s.engine, j.id)).state, 'done');
-    const [i] = readManifest(s.manifestPath).installs;
+    const installs = readManifest(s.manifestPath).installs;
+    const i = installs.find((x) => x.id === gridInstall.id)!;
     assert.equal(i.origin, 'dependency');
     assert.equal(i.filename, 'B_native_to_lat.grb2');
+    assert.deepEqual(
+      installs.find((x) => x.id === wlInstall.id),
+      wlInstall,
+      'the water level is untouched',
+    );
+  });
+});
+
+test('a water-level region whose directory name is "datum" does not land in the grid directory', async () => {
+  await withServer(async (baseUrl) => {
+    const s = setup(baseUrl);
+    (s.doc.sources.find((x) => x.id === 'cur-wl')!.files[0] as any).region_id = 'datum';
+    const j = s.engine.start('cur-wl', { region_id: 'datum' });
+    assert.equal((await finish(s.engine, j.id)).state, 'done');
+    const [i] = readManifest(s.manifestPath).installs;
+    assert.ok(
+      i.files.every((f) => f.startsWith('waterlevel/datum-region/')),
+      i.files.join(),
+    );
+  });
+});
+
+test('a job records its source type when queued', async () => {
+  await withServer(async (baseUrl) => {
+    const { engine } = setup(baseUrl);
+    assert.equal(engine.start('sep-grids', { filename: 'B_native_to_lat.grb2' }, { refresh: true }).sourceType, 'grib2-datum-separation');
   });
 });
