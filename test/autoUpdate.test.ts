@@ -34,7 +34,7 @@ function fakeCatalogClient(sources: CatalogSource[]): CatalogClient {
     sourceUrl: 'https://example.org/x.json',
     warnings: [],
   };
-  return { get: () => state, refresh: async () => state };
+  return { get: () => state, refresh: async () => state, isStale: () => false };
 }
 
 function region() {

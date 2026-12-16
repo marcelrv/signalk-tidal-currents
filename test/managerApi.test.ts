@@ -85,6 +85,7 @@ function fakeCatalogClient(sources: CatalogSource[] = [], opts: { refreshFails?:
     : { status: 'empty', document: null, fetchedAt: null, error: null, sourceUrl: 'https://example.org/catalog.json', warnings: [] };
   return {
     get: () => state,
+    isStale: () => false,
     refresh: async () => {
       if (opts.refreshFails) return { ...state, status: state.document ? 'cached' : 'error', error: 'network down' };
       return state;
@@ -358,6 +359,7 @@ test('GET /datasets exposes expiry countdown fields for an expiry-method install
       warnings: [],
     }),
     refresh: async () => mgr.catalog.get(),
+    isStale: () => false,
   };
   fs.writeFileSync(path.join(dataDir, 'grib', 'f.grb2'), 'x');
   writeManifestAtomic(
@@ -419,6 +421,7 @@ test('GET /datasets reports a negative remainingHours once past max_age_hours, s
       warnings: [],
     }),
     refresh: async () => mgr.catalog.get(),
+    isStale: () => false,
   };
   fs.writeFileSync(path.join(dataDir, 'grib', 'f.grb2'), 'x');
   writeManifestAtomic(
@@ -803,6 +806,7 @@ test('non-admins get generic error texts (no paths, no catalog URL) on every job
       warnings: [],
     }),
     refresh: async () => mgr.catalog.get(),
+    isStale: () => false,
   } as CatalogClient;
   const handlers = new Map<string, (req: any, res: any) => void>();
   registerManagerRoutes({ get: (p, h) => handlers.set(p, h), post: () => {}, put: () => {}, delete: () => {} }, mgr);
@@ -954,6 +958,7 @@ test('non-admin shared reads (/datasets, /storage, /priority) are invalidated by
   mgr.catalog = {
     get: () => ({ status: 'cached', document: null, fetchedAt, error: null, sourceUrl: '', warnings: [] }),
     refresh: async () => mgr.catalog.get(),
+    isStale: () => false,
   } as CatalogClient;
   await count();
   fs.writeFileSync(path.join(dataDir, 'grib', 'd.grb2'), Buffer.alloc(8));
@@ -1043,6 +1048,7 @@ test('securityEnabled: a missing principal is NOT admin (fails closed)', async (
       warnings: [],
     }),
     refresh: async () => mgr.catalog.get(),
+    isStale: () => false,
   } as CatalogClient;
   const { router, call } = makeHarness();
   registerManagerRoutes(router, mgr, router, { securityEnabled: () => true });

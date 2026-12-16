@@ -52,7 +52,7 @@ function fakeCatalogClient(sources: CatalogSource[]): CatalogClient {
     sourceUrl: 'https://example.org/catalog.json',
     warnings: [],
   };
-  return { get: () => state, refresh: async () => state };
+  return { get: () => state, refresh: async () => state, isStale: () => false };
 }
 
 /** A minimal method+path router (supports ":param" single-segment params, the only pattern this API uses) dispatching onto real http req/res objects. */

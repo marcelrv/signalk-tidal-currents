@@ -76,6 +76,7 @@ function fakeCatalog(sources: CatalogSource[], fetchedAt: string | null, now: ()
   const client: CatalogClient & { refreshes: number } = {
     refreshes: 0,
     get: () => state,
+    isStale: () => false,
     refresh: async () => {
       client.refreshes++;
       state = { ...state, fetchedAt: new Date(now()).toISOString(), document: { ...state.document!, sources: afterRefresh } };

@@ -35,7 +35,11 @@ test(
   async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'signalk-tidal-currents-catalog-live-'));
     try {
-      const client = createCatalogClient({ url: CATALOG_URL, cacheFile: path.join(dir, 'catalog-cache.json') });
+      const client = createCatalogClient({
+        url: CATALOG_URL,
+        cacheFile: path.join(dir, 'catalog-cache.json'),
+        pluginVersion: '0.0.0-test',
+      });
       const state = await client.refresh();
       assert.equal(state.status, 'cached', state.error ?? '');
       assert.ok(state.document && state.document.sources.length > 0);
