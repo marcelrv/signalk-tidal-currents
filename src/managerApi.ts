@@ -15,22 +15,14 @@ import * as path from 'path';
 import { ApiState } from './api.js';
 import { AutoDownloadController, AutoDownloadInterval, isValidInterval } from './autoDownload.js';
 import { CatalogClient, CatalogState } from './catalog.js';
-import { CatalogDocument, CatalogFile, CatalogSource, CatalogSourceType, StaticCatalogFile, isTemplateFile } from './catalogTypes.js';
+import { CatalogDocument, CatalogFile, CatalogSource, CatalogSourceType, isTemplateFile } from './catalogTypes.js';
 import { computeInstallStatus } from './datasetStatus.js';
 import { DownloadEngine, DownloadJob, FileSelector, selectInstall } from './downloads.js';
 import { InstallOrigin, currentsInstalls, readManifest, removeInstall, upsertInstall, writeManifestAtomic } from './manifest.js';
 import { DEFAULT_PRIORITY, SourceType, isValidDatasetStack, isValidPriorityOrder, resolveDatasetStack } from './priority.js';
 import { DiskBudget, StorageStats, cleanupCandidates, statStorage } from './storage.js';
 import { listDataFilesRecursive } from './utcef.js';
-import {
-  CompanionEligibility,
-  catalogFileOf,
-  companionEligibility,
-  planCascade,
-  selectedTemplateInstallId,
-  templateInstallId,
-  waterLevelUsesGrid,
-} from './waterLevelCompanions.js';
+import { CompanionEligibility, catalogFileOf, companionEligibility, planCascade, waterLevelUsesGrid } from './waterLevelCompanions.js';
 import { WATERLEVEL_DIR } from './waterLevelDatum.js';
 
 /** Orphan-scan classification tag — same three labels the download engine's own subfolder convention uses, kept only for the `orphan:<tag>:<path>` id shape and the UI's type icon; not used to resolve a path (there's only one configured directory now). */
