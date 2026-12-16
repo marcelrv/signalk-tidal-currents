@@ -118,6 +118,31 @@ test('drops an individually malformed source but keeps the rest', () => {
   assert.ok(warnings.some((w) => /bad/.test(w)));
 });
 
+test('drops the schema 1.1.0 water-level and datum-separation sources without a warning', () => {
+  const good = {
+    id: 'good',
+    source: 'cmems',
+    type: 'grib2',
+    name: 'Good',
+    region: region(),
+    update_check: updateCheck(),
+    files: [staticFile()],
+  };
+  const wl = { ...good, id: 'cmems_ibi_waterlevel', type: 'grib2-waterlevel' };
+  const sep = { ...good, id: 'ibi_msl_lat', type: 'grib2-datum-separation' };
+  const typo = { ...good, id: 'typo', type: 'grib2-waterlevl' };
+  const doc = validDoc([good, wl, sep, typo]);
+  doc.catalog_schema_version = '1.1.0';
+  const { document, warnings } = validateCatalogDocument(doc);
+  assert.deepEqual(
+    document.sources.map((s) => s.id),
+    ['good'],
+  );
+  assert.equal(document.source_count, 1);
+  // Only the misspelt type is reported.
+  assert.deepEqual(warnings, ['source "typo": unknown type "grib2-waterlevl" — dropped']);
+});
+
 test('rejects the whole document on a catalog_schema_version major mismatch', () => {
   const doc = validDoc([]);
   (doc as any).catalog_schema_version = '2.0.0';

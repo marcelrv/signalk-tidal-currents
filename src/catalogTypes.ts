@@ -94,6 +94,15 @@ export function isTemplateFile(f: CatalogFile): f is TemplateCatalogFile {
 
 export type CatalogSourceType = 'harmonic' | 'grib2' | 'utcef';
 
+/**
+ * Source types that catalog schema 1.1.0 (signalk-router-data#45) added and
+ * this plugin does not consume yet: water level next to the currents, and the
+ * datum-separation grids it can reference. They are dropped WITHOUT a warning,
+ * like any additive field of a newer minor schema version; a type outside
+ * this list is still reported, so a typo in the catalog stays visible.
+ */
+const KNOWN_UNSUPPORTED_SOURCE_TYPES: ReadonlySet<string> = new Set(['grib2-waterlevel', 'grib2-datum-separation']);
+
 export interface CatalogSource {
   id: string;
   source: string;
@@ -158,6 +167,7 @@ function validateSource(raw: any, warnings: string[]): CatalogSource | null {
     return null;
   }
   if (raw.type !== 'harmonic' && raw.type !== 'grib2' && raw.type !== 'utcef') {
+    if (KNOWN_UNSUPPORTED_SOURCE_TYPES.has(raw.type)) return null;
     warnings.push(`source "${id}": unknown type "${raw.type}" — dropped`);
     return null;
   }
