@@ -353,6 +353,7 @@ function suggest(
   plans: Plan[],
   depth?: number,
 ) {
+  // TODO(subproject 6, /s111): CodeRabbit (PR #23) on the suggestion boundaries (stride / end candidates at the budget edge); revisit with the endpoint.
   const suggestion: S100Suggestion = {};
   for (let p = 1; p <= 1 << 20; p *= 2) {
     if (p <= stride) continue;
