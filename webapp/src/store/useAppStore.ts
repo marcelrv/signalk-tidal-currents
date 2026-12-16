@@ -268,8 +268,11 @@ export const useAppStore = create<AppState>((set, get) => {
       const refresh = () => Promise.all([get().fetchDatasets(), get().fetchStorage(), get().fetchPriority()]);
       const namesBefore = new Map(get().datasets.map((d) => [d.id, d.name]));
       let removed: string[] | undefined;
+      let failed: string[] | undefined;
       try {
-        removed = (await write(() => api.deleteDataset(id))).removed;
+        const res = await write(() => api.deleteDataset(id));
+        removed = res.removed;
+        failed = res.failed;
       } catch (e) {
         // The DELETE error is what the dialog must show — a failing refresh
         // must not replace it.
@@ -278,9 +281,11 @@ export const useAppStore = create<AppState>((set, get) => {
       }
       await refresh();
       // A water-level companion or an unused datum grid can go with it: say so.
-      if (removed && removed.length > 0) {
-        get().setNotice(`Also removed: ${removed.map((r) => namesBefore.get(r) ?? r).join(', ')}`);
-      }
+      const names = (ids: string[]) => ids.map((r) => namesBefore.get(r) ?? r).join(', ');
+      const parts: string[] = [];
+      if (removed && removed.length > 0) parts.push(`Also removed: ${names(removed)}`);
+      if (failed && failed.length > 0) parts.push(`Could not remove: ${names(failed)}`);
+      if (parts.length > 0) get().setNotice(parts.join('. '));
     },
     setAutoUpdate: async (id, enabled) => {
       await write(() => api.setAutoUpdate(id, enabled));

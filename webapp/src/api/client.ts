@@ -62,7 +62,8 @@ export const api = {
   refreshCatalog: () => request<CatalogState>('/catalog/refresh', { method: 'POST' }),
 
   getDatasets: () => request<DatasetEntry[]>('/datasets'),
-  deleteDataset: (id: string) => request<{ ok: true; removed?: string[] }>(`/datasets/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  deleteDataset: (id: string) =>
+    request<{ ok: true; removed?: string[]; failed?: string[] }>(`/datasets/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   setAutoUpdate: (id: string, enabled: boolean) =>
     request<{ ok: true; autoUpdate: boolean }>(`/datasets/${encodeURIComponent(id)}/auto-update`, {
       method: 'PUT',
