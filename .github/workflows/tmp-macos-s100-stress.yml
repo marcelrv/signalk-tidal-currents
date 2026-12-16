@@ -1,0 +1,56 @@
+# TEMPORARY (fix/s100-writer-macos-ci only): repeat the S-100 writer tests on macOS to catch the hang. Removed before merge.
+name: tmp macOS S-100 stress
+
+on:
+  push:
+    branches:
+      - fix/s100-writer-macos-ci
+
+jobs:
+  stress:
+    strategy:
+      fail-fast: false
+      matrix:
+        node: ['22', '24']
+        shard: [1, 2]
+    runs-on: macos-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+      - run: npm ci
+      - name: build tests
+        run: |
+          npx tsc
+          npx tsc -p tsconfig.test.json
+          node -e "require('fs').cpSync('test/fixtures','dist-test/fixtures',{recursive:true})"
+      - name: repeat s100-writer.test.js
+        shell: bash
+        run: |
+          set +e
+          fails=0
+          for i in $(seq 1 40); do
+            start=$(date +%s)
+            node --test --test-reporter=tap dist-test/s100-writer.test.js > run.log 2>&1 &
+            pid=$!
+            ( sleep 150; if kill -0 $pid 2>/dev/null; then echo "WATCHDOG: run $i still alive after 150 s"; ps -o pid,ppid,stat,etime,command -A | grep -i node | grep -v grep; kill -9 $pid; fi ) &
+            wd=$!
+            wait $pid; rc=$?
+            kill $wd 2>/dev/null; wait $wd 2>/dev/null
+            echo "run $i rc=$rc $(( $(date +%s) - start ))s"
+            if [ $rc -ne 0 ]; then fails=$((fails+1)); grep -n -B2 -A30 "^not ok\|^    not ok\|still running\|WATCHDOG" run.log | head -150; tail -40 run.log; fi
+          done
+          echo "failed runs: $fails"
+          [ $fails -eq 0 ] || exit 1
+      - name: full suite x3
+        timeout-minutes: 10
+        shell: bash
+        run: |
+          set +e
+          for i in 1 2 3; do
+            node --test --test-reporter=tap "dist-test/*.test.js" > full.log 2>&1; rc=$?
+            echo "full run $i rc=$rc"; grep -E "^# (tests|pass|fail|cancelled)" full.log
+            if [ $rc -ne 0 ]; then grep -n -A30 "not ok" full.log | head -120; fi
+          done

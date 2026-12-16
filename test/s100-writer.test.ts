@@ -7,7 +7,7 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readlinkSync, rmSync, 
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Writable } from 'node:stream';
-import { after, test } from 'node:test';
+import { after, test as nodeTest, type TestContext } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as sleep } from 'node:timers/promises';
 
@@ -31,7 +31,29 @@ const skip = avail.ok ? false : `writer unavailable: ${avail.reason}`;
 // The package is optional and untyped here (loaded by variable specifier, like the child does).
 const readerOf = async (name: string): Promise<any> => import(`@dirkwa/s-100/${name}`);
 
-after(() => hooks.reset());
+/**
+ * Every test here gets a timeout: a job that never settles while its child holds the event loop would otherwise run
+ * into the CI job's 15-minute limit, which leaves no log at all.
+ */
+const TEST_TIMEOUT_MS = 30_000;
+type TestBody = (t: TestContext) => void | Promise<void>;
+function test(name: string, a: { skip?: string | boolean } | TestBody, b?: TestBody): void {
+  const [opts, fn] = typeof a === 'function' ? [{}, a] : [a, b as TestBody];
+  void nodeTest(name, { timeout: TEST_TIMEOUT_MS, ...opts }, fn);
+}
+
+after(() => hooks.reset(), { timeout: 10_000 });
+// The file must exit once its tests are done. If something still holds the event loop (a child, its IPC channel, a
+// timer), fail with what it is instead of hanging. The timer is unref'd, so it never fires when the process exits.
+after(() => {
+  setTimeout(() => {
+    console.error(
+      `s100-writer.test: still running 15 s after the last test; active: ${process.getActiveResourcesInfo().join(', ')}; ` +
+        `writer: ${JSON.stringify(hooks.stats())}`,
+    );
+    process.exit(1);
+  }, 15_000).unref();
+});
 
 const SPEED_TOL = 0.005 + 1e-6;
 const nan = NaN;
@@ -342,10 +364,19 @@ test('an input error rejects that job only; the child survives', async () => {
 
 test('three concurrent calls complete in order on one child', async () => {
   await useStub();
-  const done: number[] = [];
-  const jobs = [1, 2, 3].map((n) => writeS111File(tiny(n)).then((b) => (done.push(n), stubTimes(b)[0])));
-  assert.deepEqual(await Promise.all(jobs), [1, 2, 3]);
-  assert.deepEqual(done, [1, 2, 3]);
+  // The order is the child's: a call settles when the child has finished its file, strictly in call order. Reading
+  // the files back afterwards is not ordered (job 2 runs while job 1 is read), so record when each stream opens,
+  // not when its bytes have been read: the latter raced on macOS CI ([2, 1, 3]).
+  const opened: number[] = [];
+  const streams = [1, 2, 3].map((n) => writeS111Stream(tiny(n)).then((s) => (opened.push(n), s)));
+  const times: number[] = [];
+  for (const s of await Promise.all(streams)) {
+    const parts: Uint8Array[] = [];
+    for await (const c of s) parts.push(c.slice()); // the chunk buffer is reused: copy
+    times.push(stubTimes(Buffer.concat(parts))[0]);
+  }
+  assert.deepEqual(opened, [1, 2, 3]);
+  assert.deepEqual(times, [1, 2, 3]);
   assert.equal(hooks.stats().childrenStarted, 1);
   await hooks.reset();
 });
