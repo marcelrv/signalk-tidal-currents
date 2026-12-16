@@ -17,7 +17,7 @@ import { AutoDownloadController, AutoDownloadInterval, isValidInterval } from '.
 import { CatalogClient, CatalogState } from './catalog.js';
 import { CatalogDocument, CatalogFile, CatalogSource, CatalogSourceType, StaticCatalogFile, isTemplateFile } from './catalogTypes.js';
 import { computeInstallStatus } from './datasetStatus.js';
-import { DownloadEngine, DownloadJob, FileSelector } from './downloads.js';
+import { DownloadEngine, DownloadJob, FileSelector, selectInstall } from './downloads.js';
 import { InstallOrigin, currentsInstalls, readManifest, removeInstall, upsertInstall, writeManifestAtomic } from './manifest.js';
 import { DEFAULT_PRIORITY, SourceType, isValidDatasetStack, isValidPriorityOrder, resolveDatasetStack } from './priority.js';
 import { DiskBudget, StorageStats, cleanupCandidates, statStorage } from './storage.js';
@@ -340,22 +340,20 @@ function unlinkManaged(dataDir: string, target: string): string | null {
   }
 }
 
-/** Size to reserve for a manual download: the catalog size of static files; for a template the previous install's size, else the linked currents install's, else 0. */
+/** Size to reserve for a manual download, from the same selection the engine makes: the catalog size of its static files; for a template the previous install's size, else the linked currents install's, else 0. */
 function manualReserveBytes(mgr: ManagerState, source: CatalogSource, selector: FileSelector): number {
-  const statics = source.files.filter((f): f is StaticCatalogFile => !isTemplateFile(f));
-  if (statics.length === source.files.length) {
-    const picked = selector.filename !== undefined ? statics.filter((f) => f.filename === selector.filename) : statics;
-    return picked.reduce((sum, f) => sum + (Number.isFinite(f.size_bytes) ? f.size_bytes : 0), 0);
+  const picked = selectInstall(source, selector);
+  if (!picked.template) {
+    return picked.statics.reduce((sum, f) => sum + (Number.isFinite(f.size_bytes) ? f.size_bytes : 0), 0);
   }
   const installs = readManifest(mgr.manifestPath).installs;
-  const id = selectedTemplateInstallId(source, selector);
-  const previous = id ? installs.find((i) => i.id === id) : undefined;
+  const previous = installs.find((i) => i.id === picked.installId);
   if (previous) return previous.size_bytes;
-  const file = source.files.filter(isTemplateFile).find((f) => templateInstallId(source.id, f) === id);
-  if (source.type === 'grib2-waterlevel' && file) {
+  if (source.type === 'grib2-waterlevel') {
     return (
-      installs.find((i) => i.type === 'grib2' && i.catalogSourceId === source.currents_source_id && i.regionId === file.currents_region_id)
-        ?.size_bytes ?? 0
+      installs.find(
+        (i) => i.type === 'grib2' && i.catalogSourceId === source.currents_source_id && i.regionId === picked.template!.currents_region_id,
+      )?.size_bytes ?? 0
     );
   }
   return 0;
@@ -856,9 +854,12 @@ export function registerManagerRoutes(
           res.status(400).json({ error: 'datum-separation grids are installed with their water-level file; only a refresh is accepted' });
           return;
         }
-        // A refresh needs the install it refreshes: it must not overwrite (and later delete) a file copied there by hand.
-        if (!readManifest(mgr.manifestPath).installs.some((i) => i.id === `${body.sourceId}:${body.filename}`)) {
-          res.status(404).json({ error: 'no such datum grid is installed' });
+      }
+      // A refresh needs the install it refreshes (any type): otherwise it would be discarded after downloading, or overwrite a file copied there by hand.
+      if (refresh && source) {
+        const target = selectInstall(source, selector).installId;
+        if (!readManifest(mgr.manifestPath).installs.some((i) => i.id === target)) {
+          res.status(404).json({ error: `nothing to refresh: ${target} is not installed` });
           return;
         }
       }

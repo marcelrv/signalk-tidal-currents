@@ -162,7 +162,7 @@ function baseMgr(overrides: Partial<ManagerState>): ManagerState {
       },
       waterLevel: () => ({ includeWaterLevel: false, declined: [] }),
       decline: () => true,
-      undecline: () => {},
+      undecline: () => true,
       tick: async () => {},
       stop: () => {},
     },

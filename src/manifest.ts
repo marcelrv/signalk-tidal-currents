@@ -54,6 +54,8 @@ export interface ManifestInstall {
   origin?: InstallOrigin;
   /** Water-level installs: install ids of the separation grids they use, recorded even when the grid was already installed. */
   datumDeps?: string[];
+  /** Water-level installs: the currents source and region the catalog linked the file to when it was installed. Lets a delete decline it even when the catalog is not there. */
+  currentsLink?: { sourceId: string; regionId: string };
   /** Per-file static installs (a separation grid, id `${catalogSourceId}:${filename}`): the catalog file this install holds, which the sha256 status compares against. */
   filename?: string;
 }

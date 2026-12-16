@@ -93,7 +93,13 @@ export function saveAutoDownloadSettingsAtomic(dataDir: string, settings: AutoDo
   fs.mkdirSync(dataDir, { recursive: true });
   const file = path.join(dataDir, AUTO_DOWNLOAD_FILE);
   const tmp = path.join(dataDir, `.${AUTO_DOWNLOAD_FILE}.tmp-${crypto.randomBytes(6).toString('hex')}`);
-  fs.writeFileSync(tmp, JSON.stringify(settings, null, 2));
+  // The water-level fields are written only when they differ from their defaults: a file of a user
+  // who never touched them stays exactly as it was.
+  const { includeWaterLevel, declined, ...rest } = settings;
+  const out: Record<string, unknown> = { ...rest };
+  if (includeWaterLevel) out.includeWaterLevel = true;
+  if (declined.length > 0) out.declined = declined;
+  fs.writeFileSync(tmp, JSON.stringify(out, null, 2));
   fs.renameSync(tmp, file);
 }
 
@@ -191,8 +197,8 @@ export interface AutoDownloadController {
   waterLevel(): { includeWaterLevel: boolean; declined: string[] };
   /** Adds `id` to `declined` (a companion the user removed by hand). Returns false (and changes nothing) when it could not be saved. */
   decline(id: string): boolean;
-  /** Removes `id` from `declined` (the user installed it again, or its currents region came back). No-op when absent. */
-  undecline(id: string): void;
+  /** Removes `id` from `declined` (the user installed it again, or its currents region came back). No-op (true) when absent; false, and nothing changed, when it could not be saved. */
+  undecline(id: string): boolean;
   /** Runs a sweep if one is due. Resolves when it is done (or immediately when not due / already running). */
   tick(): Promise<void>;
   stop(): void;
@@ -345,9 +351,17 @@ export function createAutoDownloadScheduler(deps: AutoUpdateDeps, opts: AutoDown
       }
     },
     undecline(id) {
-      if (!settings.declined.includes(id)) return;
+      if (!settings.declined.includes(id)) return true;
+      const before = settings;
       settings = { ...settings, declined: settings.declined.filter((d) => d !== id) };
-      persist();
+      try {
+        saveAutoDownloadSettingsAtomic(deps.dataDir, settings);
+        return true;
+      } catch (e) {
+        log(`could not save ${AUTO_DOWNLOAD_FILE}: ${e}`);
+        settings = before;
+        return false;
+      }
     },
     tick,
     stop() {

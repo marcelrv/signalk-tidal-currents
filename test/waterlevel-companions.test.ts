@@ -17,6 +17,7 @@ import {
   planCascade,
   planCompanions,
   planMissingGrids,
+  reconcileDatumDeps,
   startPlannedCompanions,
 } from '../dist/waterLevelCompanions.js';
 import { fakeCatalog, rawCatalogFixture, waterLevelCatalog } from './waterlevel-fixture.js';
@@ -597,4 +598,65 @@ test('a finished grid makes datumDeps exactly what the catalog resolves to: a re
   const h = harness(wl('B', { datumDeps: ['sep-grids:old_name.grb2'] }), grid());
   await onDownloadDone(h.deps, done('sep-grids', GRID_B), settingsOf(false, []), () => {});
   assert.deepEqual(readManifest(h.manifestPath).installs.find((i) => i.id === 'cur-wl:B:forecast')!.datumDeps, [GRID_B]);
+});
+
+test('a hand-installed water level is declined on delete from its recorded link even without a catalog', () => {
+  const linked = wl('A', { currentsLink: { sourceId: 'cur-grib', regionId: 'A' } });
+  assert.deepEqual(planCascade(manifestOf(cur('A'), linked), 'cur-wl:A:forecast', null), { remove: [], decline: ['cur-wl:A:forecast'] });
+  assert.deepEqual(planCascade(manifestOf(linked), 'cur-wl:A:forecast', null), { remove: [], decline: [] }, 'its region is not installed');
+});
+
+test('reconcileDatumDeps points an installed water level at the grid the catalog resolves to when that grid is installed', () => {
+  const doc = waterLevelCatalog();
+  const stale = harness(wl('B', { datumDeps: ['sep-grids:old.grb2'] }), grid());
+  reconcileDatumDeps(stale.deps, doc);
+  assert.deepEqual(readManifest(stale.manifestPath).installs.find((i) => i.id === 'cur-wl:B:forecast')!.datumDeps, [GRID_B]);
+  // The new grid is not installed yet: the recorded id stays.
+  const waiting = harness(wl('B', { datumDeps: ['sep-grids:old.grb2'] }));
+  reconcileDatumDeps(waiting.deps, doc);
+  assert.deepEqual(readManifest(waiting.manifestPath).installs[0].datumDeps, ['sep-grids:old.grb2']);
+  // Nothing is resolvable for a water level the catalog does not know: untouched.
+  const unknown = harness(wl('B', { catalogSourceId: 'gone', id: 'gone:B:forecast', datumDeps: ['x'] }), grid());
+  reconcileDatumDeps(unknown.deps, doc);
+  assert.deepEqual(readManifest(unknown.manifestPath).installs[0].datumDeps, ['x']);
+});
+
+test('a grid the user opted out of (autoUpdate false) is not repaired, even with its file gone; an untracked or opted-in one is', async () => {
+  const optedOut = harness(wl('B'), grid({ autoUpdate: false }));
+  fs.rmSync(path.join(optedOut.root, grid().files[0]));
+  await onDownloadDone(optedOut.deps, done('cur-grib', 'x'), settingsOf(false, []), () => {});
+  await onDownloadDone(optedOut.deps, done('cur-grib', 'cur-grib:A:forecast'), settingsOf(false, []), () => {});
+  assert.deepEqual(optedOut.started, []);
+  const optedIn = harness(wl('B'), grid({ autoUpdate: true }));
+  fs.rmSync(path.join(optedIn.root, grid().files[0]));
+  await onDownloadDone(optedIn.deps, done('cur-grib', 'cur-grib:A:forecast'), settingsOf(false, []), () => {});
+  assert.equal(optedIn.started.length, 1);
+});
+
+test('a stale plan does not start a companion whose currents parent is gone now, nor on a restarted engine', async () => {
+  const racing = (mutate: (h: ReturnType<typeof harness>) => void) => {
+    const h = harness(cur('A'));
+    const deps = { ...h.deps, diskBudget: { reserve: () => {}, open: async () => (mutate(h), { fits: () => true, hold: () => {} }) } };
+    return { h, deps };
+  };
+  const parentGone = racing((h) => writeManifestAtomic(h.manifestPath, manifestOf()));
+  assert.deepEqual(await startPlannedCompanions(parentGone.deps, []), []);
+  assert.deepEqual(parentGone.h.started, []);
+
+  const restarted = harness(cur('A'));
+  const second = fakeEngine();
+  const deps: any = {
+    ...restarted.deps,
+    diskBudget: { reserve: () => {}, open: async () => ((deps.downloads = second.engine), { fits: () => true, hold: () => {} }) },
+  };
+  assert.deepEqual(await startPlannedCompanions(deps, []), []);
+  assert.deepEqual(restarted.started, []);
+  assert.deepEqual(second.started, [], 'the new engine receives nothing from the old plan');
+});
+
+test('the repair of a missing grid honours the disk threshold', async () => {
+  const h = harness(wl('B'), cur('A'));
+  const full = { ...h.deps, diskBudget: { reserve: () => {}, open: async () => ({ fits: () => false, hold: () => {} }) } };
+  await onDownloadDone(full, done('cur-grib', 'cur-grib:A:forecast'), settingsOf(false, []), () => {});
+  assert.deepEqual(h.started, []);
 });

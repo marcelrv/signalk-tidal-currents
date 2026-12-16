@@ -120,7 +120,7 @@ const AUTO_DOWNLOAD_NOT_STARTED: AutoDownloadController = {
   waterLevel: () => ({ includeWaterLevel: false, declined: [] }),
   // Nothing can be saved while stopped: a delete that must decline then answers 503 instead of deleting.
   decline: () => false,
-  undecline: () => true,
+  undecline: () => false,
   tick: async () => {},
   stop: () => {},
 };

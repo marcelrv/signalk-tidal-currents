@@ -464,3 +464,54 @@ test('scheduler: the catch-up gets a live check that turns false when the switch
   sched.update({ includeWaterLevel: false });
   assert.equal(checks[0](), false);
 });
+
+test("the water-level fields are written only when they differ from the defaults, so a non-user's file stays as before", () => {
+  const { root } = tmpDirs();
+  const file = path.join(root, AUTO_DOWNLOAD_FILE);
+  saveAutoDownloadSettingsAtomic(root, { intervalHours: 6, lastSweep: null, includeWaterLevel: false, declined: [] });
+  assert.deepEqual(Object.keys(JSON.parse(fs.readFileSync(file, 'utf8'))).sort(), ['intervalHours', 'lastSweep']);
+  saveAutoDownloadSettingsAtomic(root, { intervalHours: 6, lastSweep: null, includeWaterLevel: true, declined: ['x:y:forecast'] });
+  const on = JSON.parse(fs.readFileSync(file, 'utf8'));
+  assert.equal(on.includeWaterLevel, true);
+  assert.deepEqual(on.declined, ['x:y:forecast']);
+  assert.deepEqual(loadAutoDownloadSettings(root, path.join(root, 'install-manifest.json')).declined, ['x:y:forecast']);
+});
+
+test('decline and undecline report a failed save (false) and leave the settings as they were', () => {
+  const { root, manifestPath } = tmpDirs();
+  saveAutoDownloadSettingsAtomic(root, { intervalHours: 0, lastSweep: null, includeWaterLevel: true, declined: ['keep'] });
+  const sched = createAutoDownloadScheduler(
+    { catalog: fakeCatalog([], new Date().toISOString(), Date.now), downloads: fakeDownloads(), manifestPath, dataDir: root },
+    { timers: false },
+  );
+  assert.equal(sched.decline('a'), true);
+  assert.equal(sched.undecline('a'), true);
+  assert.equal(sched.undecline('never-there'), true);
+  // The data dir becomes unwritable: replace it by a file so the save fails.
+  const dir = path.join(root, 'blocked');
+  fs.mkdirSync(dir);
+  const broken = createAutoDownloadScheduler(
+    { catalog: fakeCatalog([], new Date().toISOString(), Date.now), downloads: fakeDownloads(), manifestPath, dataDir: dir },
+    { timers: false },
+  );
+  fs.rmSync(dir, { recursive: true });
+  fs.writeFileSync(dir, 'not a folder');
+  assert.equal(broken.decline('x'), false);
+  assert.deepEqual(broken.waterLevel().declined, []);
+  assert.equal(broken.undecline('x'), true, 'nothing to remove');
+});
+
+test('undecline that cannot be saved answers false and keeps the id declined', () => {
+  const { root, manifestPath } = tmpDirs();
+  const dir = path.join(root, 'd2');
+  fs.mkdirSync(dir);
+  saveAutoDownloadSettingsAtomic(dir, { intervalHours: 0, lastSweep: null, includeWaterLevel: true, declined: ['keep'] });
+  const sched = createAutoDownloadScheduler(
+    { catalog: fakeCatalog([], new Date().toISOString(), Date.now), downloads: fakeDownloads(), manifestPath, dataDir: dir },
+    { timers: false },
+  );
+  fs.rmSync(dir, { recursive: true });
+  fs.writeFileSync(dir, 'not a folder');
+  assert.equal(sched.undecline('keep'), false);
+  assert.deepEqual(sched.waterLevel().declined, ['keep']);
+});

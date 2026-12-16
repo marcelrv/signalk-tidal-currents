@@ -26,7 +26,15 @@ import { computeInstallStatus } from './datasetStatus.js';
 import { DownloadEngine, FileSelector } from './downloads.js';
 import { ManifestInstall, readManifest } from './manifest.js';
 import { DiskBudget, createDiskBudget } from './storage.js';
-import { CompanionItem, companionSizeEstimate, plannedInstallId, planCompanions, planMissingGrids } from './waterLevelCompanions.js';
+import {
+  CompanionItem,
+  companionSizeEstimate,
+  plannedInstallId,
+  planCompanions,
+  planMissingGrids,
+  reconcileDatumDeps,
+} from './waterLevelCompanions.js';
+import { WATERLEVEL_DIR } from './waterLevelDatum.js';
 
 export interface AutoUpdateDeps {
   catalog: CatalogClient;
@@ -73,8 +81,15 @@ function filesExist(install: ManifestInstall, dataDir: string): boolean {
  * candidates into the replacement engine.
  */
 export async function runAutoUpdateSweep(deps: AutoUpdateDeps, isCancelled: () => boolean = () => false): Promise<AutoUpdateResult> {
-  const manifest = readManifest(deps.manifestPath);
+  // Everything below belongs to the instance that started the sweep: `deps` is the live state, whose engine and
+  // data dir change on a restart. Both are captured here and checked before every start.
+  const engine = deps.downloads;
+  const dataDir = deps.dataDir;
+  const stale = () => isCancelled() || deps.downloads !== engine || deps.dataDir !== dataDir;
   const catalogDoc = deps.catalog.get().document;
+  // A water level whose conversion moved to a grid that is already installed lists that grid (cheap: only with a waterlevel/ folder).
+  if (catalogDoc && fs.existsSync(path.join(dataDir, WATERLEVEL_DIR))) reconcileDatumDeps(deps, catalogDoc);
+  const manifest = readManifest(deps.manifestPath);
   const result: AutoUpdateResult = { started: [], skippedInFlight: [], skippedDiskFull: [] };
 
   const candidates = manifest.installs.filter((install) => {
@@ -96,15 +111,18 @@ export async function runAutoUpdateSweep(deps: AutoUpdateDeps, isCancelled: () =
       : planMissingGrids(manifest, catalogDoc);
   if (candidates.length === 0 && companions.length === 0) return result;
 
-  const gate = await (deps.diskBudget ?? createDiskBudget(deps.dataDir)).open();
+  const gate = await (deps.diskBudget ?? createDiskBudget(dataDir)).open();
   const fits = (bytes: number) => gate.fits(bytes);
 
   for (const install of candidates) {
-    if (isCancelled()) break;
+    if (stale()) break;
+    // The install may have been deleted, or opted out, while earlier jobs were started.
+    const current = readManifest(deps.manifestPath).installs.find((i) => i.id === install.id);
+    if (!current || current.autoUpdate === false) continue;
     // Variant-aware: a nowcast job in flight for `bsh_currents` must not
     // block its sibling forecast+24h/+48h variants of the SAME source, which
     // are separate files with their own stale status.
-    if (deps.downloads.hasInFlight(install.catalogSourceId, selectorOf(install))) {
+    if (engine.hasInFlight(install.catalogSourceId, selectorOf(install))) {
       result.skippedInFlight.push(install.id);
       continue;
     }
@@ -114,7 +132,7 @@ export async function runAutoUpdateSweep(deps: AutoUpdateDeps, isCancelled: () =
       continue;
     }
     try {
-      const job = deps.downloads.start(install.catalogSourceId, selectorOf(install), { refresh: true });
+      const job = engine.start(install.catalogSourceId, selectorOf(install), { refresh: true });
       gate.hold(job.id, need);
       result.started.push(install.id);
     } catch {
@@ -124,23 +142,24 @@ export async function runAutoUpdateSweep(deps: AutoUpdateDeps, isCancelled: () =
     }
   }
 
-  const installedIds = new Set(manifest.installs.map((i) => i.id));
   const startedIds = new Set(result.started);
   for (const item of companions) {
-    if (isCancelled()) break;
-    // The switch may have gone off while the disk was scanned or earlier starts ran.
-    // Grid repairs for water levels that exist do not depend on it.
+    if (stale()) break;
+    // The switch may have gone off while the disk was scanned or earlier starts ran: then only the repair of
+    // grids for water levels that already exist goes on (it never depended on the switch).
     const live = deps.waterLevel?.();
-    if (wlSettings?.includeWaterLevel && !live?.includeWaterLevel) break;
+    const switchedOff = wlSettings?.includeWaterLevel === true && !live?.includeWaterLevel;
     const id = plannedInstallId(item, catalogDoc!);
-    // Installed and declined state, live: the plan predates the disk scan and earlier starts.
-    if (readManifest(deps.manifestPath).installs.some((i) => i.id === id)) continue;
-    if (item.origin === 'companion' && live?.declined.includes(id)) continue;
+    // Installed state, declined state and the parents, all live: the plan predates the disk scan and earlier starts.
+    const liveIds = new Set(readManifest(deps.manifestPath).installs.map((i) => i.id));
+    if (liveIds.has(id)) continue;
+    if (item.origin === 'companion' && (switchedOff || live?.declined.includes(id))) continue;
+    if (item.origin === 'companion' && !item.forInstallIds.some((f) => liveIds.has(f))) continue;
     // A grid is only useful next to its water-level file: skip it when that
     // file was skipped or failed to start in this pass (it is planned again
     // with the file). A file already in flight starts its own grid when done.
-    if (item.origin === 'dependency' && !item.forInstallIds.some((f) => installedIds.has(f) || startedIds.has(f))) continue;
-    if (deps.downloads.hasInFlight(item.sourceId, item.selector)) {
+    if (item.origin === 'dependency' && !item.forInstallIds.some((f) => liveIds.has(f) || (!switchedOff && startedIds.has(f)))) continue;
+    if (engine.hasInFlight(item.sourceId, item.selector)) {
       result.skippedInFlight.push(id);
       continue;
     }
@@ -149,7 +168,7 @@ export async function runAutoUpdateSweep(deps: AutoUpdateDeps, isCancelled: () =
       continue;
     }
     try {
-      const job = deps.downloads.start(item.sourceId, item.selector, { origin: item.origin });
+      const job = engine.start(item.sourceId, item.selector, { origin: item.origin });
       gate.hold(job.id, companionSizeEstimate(item, manifest.installs, catalogDoc!));
       result.started.push(id);
       startedIds.add(id);

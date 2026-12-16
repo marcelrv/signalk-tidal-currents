@@ -20,7 +20,7 @@ import * as path from 'path';
 
 import { CatalogClient } from './catalog.js';
 import { CatalogDocument, CatalogSource, DatumConversion, StaticCatalogFile, TemplateCatalogFile, isTemplateFile } from './catalogTypes.js';
-import { DownloadEngine, DownloadJob, FileSelector } from './downloads.js';
+import { DownloadEngine, DownloadJob, FileSelector, templateInstallId } from './downloads.js';
 import { InstallManifest, InstallOrigin, ManifestInstall, readManifest, writeManifestAtomic } from './manifest.js';
 import { DiskBudget, createDiskBudget } from './storage.js';
 import { WATERLEVEL_DIR, waterLevelEligibility } from './waterLevelDatum.js';
@@ -54,10 +54,7 @@ function preferenceRank(datum: string): number {
   return i === -1 ? CONVERSION_PREFERENCE.length : i;
 }
 
-/** Install id of a template file (the download engine's own rule). */
-export function templateInstallId(sourceId: string, file: { region_id: string; type: string; variant?: string }): string {
-  return `${sourceId}:${file.region_id}:${file.type}${file.variant ? `:${file.variant}` : ''}`;
-}
+export { templateInstallId };
 
 /** Install id of one separation grid (installed per file). */
 export function separationInstallId(sourceId: string, filename: string): string {
@@ -129,8 +126,9 @@ export function catalogFileOf(doc: CatalogDocument, install: ManifestInstall): {
 export function presentManifest(manifest: InstallManifest, dataDir: string): InstallManifest {
   return {
     ...manifest,
+    // A grid the user opted out of (autoUpdate false) counts as present whatever its file: no repair brings it back.
     installs: manifest.installs.filter(
-      (i) => i.type !== 'grib2-datum-separation' || i.files.every((f) => fs.existsSync(path.join(dataDir, f))),
+      (i) => i.type !== 'grib2-datum-separation' || i.autoUpdate === false || i.files.every((f) => fs.existsSync(path.join(dataDir, f))),
     ),
   };
 }
@@ -271,12 +269,15 @@ export function planCascade(manifest: InstallManifest, deletedId: string, doc: C
   if (deleted.type === 'grib2-waterlevel') {
     // Deleted by hand while its currents region is still installed: decline it, whoever installed it,
     // or the next plan would download it again as a companion.
+    // The link recorded at install time is used first: it needs no catalog (offline, never refreshed).
     const found = doc ? catalogFileOf(doc, deleted) : null;
+    const link =
+      deleted.currentsLink ??
+      (found && found.source.currents_source_id && found.file.currents_region_id
+        ? { sourceId: found.source.currents_source_id, regionId: found.file.currents_region_id }
+        : null);
     const regionInstalled =
-      found !== null &&
-      remaining.some(
-        (i) => i.type === 'grib2' && i.catalogSourceId === found.source.currents_source_id && i.regionId === found.file.currents_region_id,
-      );
+      link !== null && remaining.some((i) => i.type === 'grib2' && i.catalogSourceId === link.sourceId && i.regionId === link.regionId);
     if (deleted.origin === 'companion' || regionInstalled) plan.decline.push(deleted.id);
   }
 
@@ -348,25 +349,32 @@ export async function startCompanionItems(
   doc: CatalogDocument,
   stillWanted: () => boolean = () => true,
 ): Promise<string[]> {
-  const todo = items.filter((i) => !deps.downloads.hasInFlight(i.sourceId, i.selector));
+  // This work belongs to the plugin instance that planned it: `deps` is the live state object, whose engine and
+  // data dir are swapped on a restart, so both are captured before the disk scan and checked before each start.
+  const engine = deps.downloads;
+  const dataDir = deps.dataDir;
+  const todo = items.filter((i) => !engine.hasInFlight(i.sourceId, i.selector));
   if (todo.length === 0) return [];
-  const gate = await (deps.diskBudget ?? createDiskBudget(deps.dataDir)).open();
+  const gate = await (deps.diskBudget ?? createDiskBudget(dataDir)).open();
   const started: string[] = [];
   for (const item of todo) {
-    // The switch may have been turned off while the disk was scanned.
-    if (!stillWanted()) break;
-    if (deps.downloads.hasInFlight(item.sourceId, item.selector)) continue; // something else started it while the disk was scanned
+    // The switch may have been turned off, or the plugin restarted, while the disk was scanned.
+    if (!stillWanted() || deps.downloads !== engine || deps.dataDir !== dataDir) break;
+    if (engine.hasInFlight(item.sourceId, item.selector)) continue; // something else started it while the disk was scanned
     // Installed and declined state are read live: the plan (and the disk scan) may predate a delete.
-    const installs = presentManifest(readManifest(deps.manifestPath), deps.dataDir).installs;
+    const installs = presentManifest(readManifest(deps.manifestPath), dataDir).installs;
     const known = new Set(installs.map((i) => i.id));
     const plannedId = plannedInstallId(item, doc);
     if (known.has(plannedId)) continue;
     if (item.origin === 'companion' && deps.autoDownload?.waterLevel().declined.includes(plannedId)) continue;
+    // At least one parent must still exist now: a currents install for a companion, a water-level
+    // install (or one started earlier in this pass) for a grid.
+    if (item.origin === 'companion' && !item.forInstallIds.some((f) => known.has(f))) continue;
     if (item.origin === 'dependency' && !item.forInstallIds.some((f) => known.has(f) || started.includes(f))) continue;
     const estimate = companionSizeEstimate(item, installs, doc);
     if (!gate.fits(estimate)) continue;
     try {
-      const job = deps.downloads.start(item.sourceId, item.selector, { origin: item.origin });
+      const job = engine.start(item.sourceId, item.selector, { origin: item.origin });
       gate.hold(job.id, estimate);
       started.push(plannedInstallId(item, doc));
     } catch {
@@ -415,9 +423,32 @@ export async function startPlannedCompanions(
  * whatever the water-level switch says: a water level the user has must be usable. Plans nothing, and
  * starts nothing, when there is no water-level install.
  */
+/**
+ * A water level whose catalog conversion now points at another grid, one that is already installed, lists that
+ * grid in `datumDeps` (replacing the old id, which becomes deletable). Where the catalog cannot resolve a grid
+ * the recorded ids stay. Writes only when something changes.
+ */
+export function reconcileDatumDeps(deps: { manifestPath: string; dataDir: string }, doc: CatalogDocument): void {
+  const raw = readManifest(deps.manifestPath);
+  const present = new Set(presentManifest(raw, deps.dataDir).installs.map((i) => i.id));
+  let changed = false;
+  const installs = raw.installs.map((w) => {
+    if (w.type !== 'grib2-waterlevel') return w;
+    const found = catalogFileOf(doc, w);
+    const via = found ? companionEligibility(found.source, found.file, doc).via : undefined;
+    if (!via) return w;
+    const gridId = separationInstallId(via.gridSourceId, via.gridFilename);
+    if (!present.has(gridId) || (w.datumDeps?.length === 1 && w.datumDeps[0] === gridId)) return w;
+    changed = true;
+    return { ...w, datumDeps: [gridId] };
+  });
+  if (changed) writeManifestAtomic(deps.manifestPath, { ...raw, installs });
+}
+
 async function repairMissingGrids(deps: CompanionDeps, doc: CatalogDocument): Promise<void> {
   // Zero cost for a user without water level: no waterlevel/ folder, no manifest read.
   if (!fs.existsSync(path.join(deps.dataDir, WATERLEVEL_DIR))) return;
+  reconcileDatumDeps(deps, doc);
   const manifest = readManifest(deps.manifestPath);
   if (!manifest.installs.some((i) => i.type === 'grib2-waterlevel')) return;
   const items = planMissingGrids(presentManifest(manifest, deps.dataDir), doc);
@@ -442,7 +473,7 @@ export async function onDownloadDone(
   deps: CompanionDeps,
   job: DownloadJob,
   settings: () => { includeWaterLevel: boolean; declined: string[] },
-  undecline: (id: string) => void,
+  undecline: (id: string) => unknown,
 ): Promise<void> {
   if (job.state !== 'done') return;
   const doc = deps.catalog.get().document;
@@ -463,8 +494,8 @@ export async function onDownloadDone(
           if (wl.type !== 'grib2-waterlevel' || wl.currents_source_id !== done.catalogSourceId) continue;
           for (const file of wl.files.filter(isTemplateFile)) {
             const id = templateInstallId(wl.id, file);
-            if (file.currents_region_id === done.regionId && remaining.includes(id)) {
-              undecline(id);
+            // A failed save keeps it declined: the plan below must not bring it back either.
+            if (file.currents_region_id === done.regionId && remaining.includes(id) && undecline(id) !== false) {
               remaining = remaining.filter((d) => d !== id);
             }
           }

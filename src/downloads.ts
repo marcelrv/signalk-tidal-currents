@@ -341,6 +341,22 @@ function pickFile(source: CatalogSource, selector?: FileSelector): CatalogFile {
   return templateFiles[0] ?? source.files[0];
 }
 
+/** Install id of a template file (the engine's own rule). */
+export function templateInstallId(sourceId: string, file: { region_id: string; type: string; variant?: string }): string {
+  return `${sourceId}:${file.region_id}:${file.type}${file.variant ? `:${file.variant}` : ''}`;
+}
+
+/** What a download of `selector` installs, by the engine's own rules: ordinary static sources are one bundle of all their files, a separation source one grid, a template source one region file. Throws like `start` does for a selector that selects nothing or too much. */
+export function selectInstall(
+  source: CatalogSource,
+  selector?: FileSelector,
+): { installId: string; statics: StaticCatalogFile[]; template?: TemplateCatalogFile } {
+  const file = pickFile(source, selector);
+  if (isTemplateFile(file)) return { installId: templateInstallId(source.id, file), statics: [], template: file };
+  if (source.type === 'grib2-datum-separation') return { installId: `${source.id}:${file.filename}`, statics: [file] };
+  return { installId: source.id, statics: source.files.filter((f): f is StaticCatalogFile => !isTemplateFile(f)) };
+}
+
 /** True iff two selectors could refer to the same file — a field left unset on either side is a wildcard for that field, so a bare `undefined` selector (no region_id at all) overlaps every selector of the same source. Exported so tests can exercise `hasInFlight`-equivalent matching without duplicating the semantics. */
 export function selectorsOverlap(a: FileSelector | undefined, b: FileSelector | undefined): boolean {
   if (a?.region_id !== undefined && b?.region_id !== undefined && a.region_id !== b.region_id) return false;
@@ -826,7 +842,7 @@ export function createDownloadEngine(opts: DownloadEngineOptions): DownloadEngin
       // BSH's +24h/+48h/+72h forecast-day files, all "forecast") and need
       // `variant` in the id as well, or downloading day+1 then day+2 would
       // silently overwrite each other's manifest entry.
-      id: `${source.id}:${templateFile.region_id}:${templateFile.type}${templateFile.variant ? `:${templateFile.variant}` : ''}`,
+      id: templateInstallId(source.id, templateFile),
       catalogSourceId: source.id,
       type: source.type,
       files: names,
@@ -837,6 +853,9 @@ export function createDownloadEngine(opts: DownloadEngineOptions): DownloadEngin
       fileType: templateFile.type,
       variant: templateFile.variant,
     };
+    if (source.type === 'grib2-waterlevel' && source.currents_source_id && templateFile.currents_region_id) {
+      install.currentsLink = { sourceId: source.currents_source_id, regionId: templateFile.currents_region_id };
+    }
     const manifest = readManifest(opts.manifestPath);
     // Capture the install this one is about to replace (same id — same
     // source/region/type/variant, just a different cycle) BEFORE upserting,

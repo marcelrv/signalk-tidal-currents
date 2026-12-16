@@ -367,3 +367,60 @@ test('a datum grid whose file is gone (status error) is refreshed by the sweep; 
   assert.deepEqual(r.started, [grid.id]);
   assert.equal(s.started[0].refresh, true);
 });
+
+test('switch turned off mid-scan: no companion is started, but the grid of an existing water level still is', async () => {
+  const s = setup([cur('A'), cur('B'), wlB()]);
+  let reads = 0;
+  const r = await runAutoUpdateSweep({ ...s.deps(ON), waterLevel: () => ({ includeWaterLevel: reads++ === 0, declined: [] }) });
+  assert.deepEqual(r.started, ['sep-grids:B_native_to_lat.grb2']);
+  assert.deepEqual(
+    s.started.map((x) => x.sourceId),
+    ['sep-grids'],
+  );
+});
+
+test('a refresh candidate deleted or opted out while the sweep runs is skipped', async () => {
+  const stale = (id: string): ManifestInstall => ({ ...cur(id), cycle: '2020-01-01T00:00:00Z' });
+  const s = setup([stale('A'), stale('B')]);
+  let calls = 0;
+  const r = await runAutoUpdateSweep({
+    ...s.deps(),
+    diskBudget: {
+      reserve: () => {},
+      open: async () => {
+        // After the plan, before the first start: A is deleted and B opted out.
+        calls++;
+        writeManifestAtomic(s.manifestPath, { manifest_version: 1, installs: [{ ...stale('B'), autoUpdate: false }] });
+        return { fits: () => true, hold: () => {} };
+      },
+    },
+  });
+  assert.equal(calls, 1);
+  assert.deepEqual(r.started, []);
+  assert.deepEqual(s.started, []);
+});
+
+test('a sweep that outlives its plugin instance starts nothing on the new engine', async () => {
+  const s = setup([cur('A'), cur('B')]);
+  const next = engine();
+  const deps: any = {
+    ...s.deps(ON),
+    diskBudget: { reserve: () => {}, open: async () => ((deps.downloads = next.e), { fits: () => true, hold: () => {} }) },
+  };
+  const r = await runAutoUpdateSweep(deps);
+  assert.deepEqual(r.started, []);
+  assert.deepEqual(next.started, []);
+  assert.deepEqual(s.started, []);
+});
+
+test('a companion whose currents parent was removed after planning is not started', async () => {
+  const s = setup([cur('A')]);
+  const r = await runAutoUpdateSweep({
+    ...s.deps(ON),
+    diskBudget: {
+      reserve: () => {},
+      open: async () => (writeManifestAtomic(s.manifestPath, { manifest_version: 1, installs: [] }), { fits: () => true, hold: () => {} }),
+    },
+  });
+  assert.deepEqual(r.started, []);
+});

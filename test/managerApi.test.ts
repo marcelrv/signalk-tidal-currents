@@ -146,7 +146,7 @@ function baseMgr(overrides: Partial<ManagerState> = {}): { mgr: ManagerState; da
       },
       waterLevel: () => ({ includeWaterLevel: false, declined: [] }),
       decline: () => true,
-      undecline: () => {},
+      undecline: () => true,
       tick: async () => {},
       stop: () => {},
     },
@@ -1128,7 +1128,7 @@ function wlHarness(installs: Array<Record<string, unknown>>) {
   const declined: string[] = [];
   const undeclined: string[] = [];
   const original = mgr.autoDownload;
-  mgr.autoDownload = { ...original, decline: (id) => (declined.push(id), true), undecline: (id) => void undeclined.push(id) };
+  mgr.autoDownload = { ...original, decline: (id) => (declined.push(id), true), undecline: (id) => (undeclined.push(id), true) };
   let manifest: InstallManifest = { manifest_version: 1, installs: [] };
   for (const i of installs) {
     const files = i.files as string[];
@@ -1310,7 +1310,7 @@ test('GET /datasets carries origin, datumDeps and companionOf for water-level in
 
 test('POST /downloads with refresh:true is a refresh: no origin change and a declined water level stays declined', async () => {
   const started: Array<[string, unknown, unknown]> = [];
-  const h = wlHarness([]);
+  const h = wlHarness([wlI('A')]);
   h.mgr.downloads = {
     ...h.mgr.downloads,
     start: (sourceId, selector, options) => {
@@ -1688,4 +1688,35 @@ test('DELETE: a symlinked folder cannot lead a tracked delete out of the data di
   assert.equal(readManifest(h.manifestPath).installs.length, 1, 'still tracked');
   fs.unlinkSync(path.join(h.dataDir, 'grib/A'));
   assert.equal((await h.call('DELETE', '/datasets/:id', { params: { id: 'cur-grib:A:forecast' } })).statusCode, 200);
+});
+
+test("POST /downloads refresh of anything not installed is a 404 (all types), by the engine's own selection; an installed one starts", async () => {
+  const started: unknown[] = [];
+  const h = wlHarness([curI('A'), gridI({ origin: 'dependency' })]);
+  h.mgr.downloads = {
+    ...h.mgr.downloads,
+    start: (sourceId, selector, options) => {
+      started.push([sourceId, selector, options]);
+      return { id: `j${started.length}`, catalogSourceId: sourceId, state: 'queued', bytes: 0, totalBytes: null };
+    },
+  };
+  const post = (body: Record<string, unknown>) => h.call('POST', '/downloads', { body: { refresh: true, ...body } });
+  assert.equal((await post({ sourceId: 'cur-wl', region_id: 'A' })).statusCode, 404, 'water level not installed');
+  assert.equal((await post({ sourceId: 'cur-grib', region_id: 'B', type: 'forecast' })).statusCode, 404, 'currents region not installed');
+  assert.equal(started.length, 0);
+  assert.equal((await post({ sourceId: 'cur-grib', region_id: 'A', type: 'forecast' })).statusCode, 200);
+  assert.equal((await post({ sourceId: 'sep-grids', filename: 'B_native_to_lat.grb2' })).statusCode, 200);
+  assert.equal(started.length, 2);
+});
+
+test('a per-file separation refresh reserves only its own grid', async () => {
+  const h = wlHarness([gridI({ origin: 'dependency' })]);
+  const reserved: Array<[string, number]> = [];
+  h.mgr.diskBudget = { reserve: (id, b) => void reserved.push([id, b]), open: async () => ({ fits: () => true, hold: () => {} }) };
+  h.mgr.downloads = {
+    ...h.mgr.downloads,
+    start: (sourceId) => ({ id: 'j1', catalogSourceId: sourceId, state: 'queued', bytes: 0, totalBytes: null }),
+  };
+  await h.call('POST', '/downloads', { body: { sourceId: 'sep-grids', filename: 'B_native_to_lat.grb2', refresh: true } });
+  assert.deepEqual(reserved, [['j1', 2048]]);
 });

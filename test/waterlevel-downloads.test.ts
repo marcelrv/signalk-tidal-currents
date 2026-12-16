@@ -597,3 +597,12 @@ test('listDataFilesRecursive skips a top-level folder whatever its case', () => 
   fs.writeFileSync(path.join(root, 'b.grb2'), 'x');
   assert.deepEqual(listDataFilesRecursive(root, /\.grb2$/, 4, ['waterlevel']), ['b.grb2']);
 });
+
+test('a water-level install records the currents link the catalog gave it', async () => {
+  await withServer(async (baseUrl) => {
+    const s = setup(baseUrl);
+    const j = s.engine.start('cur-wl', { region_id: 'A' });
+    assert.equal((await finish(s.engine, j.id)).state, 'done');
+    assert.deepEqual(readManifest(s.manifestPath).installs[0].currentsLink, { sourceId: 'cur-grib', regionId: 'A' });
+  });
+});
