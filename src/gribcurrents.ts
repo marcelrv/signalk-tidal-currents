@@ -21,7 +21,7 @@
 import * as fs from 'fs';
 import * as path from 'path';
 
-import { Grib2Field, Grib2Grid, GridCell, locateGridCell, parseGrib2, sampleGrid } from './grib2.js';
+import { Grib2Field, Grib2Grid, GridCell, isUsableWaterLevelField, locateGridCell, parseGrib2, sampleGrid } from './grib2.js';
 import { CurrentSample, KNOTS_TO_MS } from './predict.js';
 import { listDataFilesRecursive } from './utcef.js';
 
@@ -44,8 +44,7 @@ export const GRIB_TIME_SLACK_MS = 30 * 60_000;
 export const GRIB_SINGLE_SLOT_SLACK_MS = 2 * 3_600_000;
 
 /** The clamp slack that applies to a series' slot list. */
-export const gribTimeSlackMs = (slots: readonly TimeSlot[]): number =>
-  slots.length === 1 ? GRIB_SINGLE_SLOT_SLACK_MS : GRIB_TIME_SLACK_MS;
+export const gribTimeSlackMs = (slots: readonly unknown[]): number => (slots.length === 1 ? GRIB_SINGLE_SLOT_SLACK_MS : GRIB_TIME_SLACK_MS);
 
 /** One forecast time with matched u and v grids. */
 export interface TimeSlot {
@@ -101,11 +100,13 @@ function isCurrentField(f: Grib2Field): boolean {
 /** Surface types acceptable as "the surface current": water surface or a depth below it. */
 function fieldDepth(f: Grib2Field): number | null {
   if (f.surfaceType === null || f.surfaceType === 1) return 0;
-  if (f.surfaceType === 160) return f.surfaceValue ?? 0; // depth below sea level, m
+  // Depth below sea level, m. A missing or negative depth is not a usable level (same rule as the water level): skipped.
+  if (f.surfaceType === 160) return f.surfaceValue !== null && f.surfaceValue >= 0 ? f.surfaceValue : null;
   return null;
 }
 
-function sameGrid(a: Grib2Grid, b: Grib2Grid): boolean {
+/** Same grid geometry (shared with the water-level loader). */
+export function sameGrid(a: Grib2Grid, b: Grib2Grid): boolean {
   return (
     a.ni === b.ni &&
     a.nj === b.nj &&
@@ -318,7 +319,8 @@ export function loadGribDir(dir: string, cache?: GribFileCache): GribCurrentsDat
         for (const s of skipped) fileWarnings.push(`${name}: ${s}`);
         fileSlots = buildSlots(fields, name, fileWarnings);
         fileSlots.sort((a, b) => a.time - b.time);
-        if (fileSlots.length === 0 && fields.length > 0) {
+        // A file whose fields include a usable water level (S-104 input, read by gribwaterlevel.ts) is not an error here.
+        if (fileSlots.length === 0 && fields.length > 0 && !fields.some(isUsableWaterLevelField)) {
           fileWarnings.push(`${name}: no ocean-current fields (discipline 10, category 1) found`);
         }
       } catch (e) {
@@ -376,7 +378,7 @@ function sampleSlot(slot: TimeSlot, lat: number, lon: number): { u: number; v: n
 }
 
 /** Index of the slot at/just before `timeMs` in a sorted list, or -1 when out of range (beyond the clamp slack). */
-function bracketIndex(slots: TimeSlot[], timeMs: number): number {
+export function bracketIndex(slots: readonly { time: number }[], timeMs: number): number {
   if (slots.length === 0) return -1;
   const slack = gribTimeSlackMs(slots);
   if (timeMs < slots[0].time - slack) return -1;
@@ -393,6 +395,24 @@ function bracketIndex(slots: TimeSlot[], timeMs: number): number {
 }
 
 const scratchCell: GridCell = { i0: 0, i1: 0, j0: 0, j1: 0, wx: 0, wy: 0 };
+
+/**
+ * The slot whose file answers `gribSeriesSample` at a point: of the two
+ * bracketing slots, the only one with a value there, else the nearer one in
+ * time. Null when the sample would be null. Same bracket and slack as the
+ * sampler; for reporting (dataset identity), not on the probe path.
+ */
+export function gribAnsweringSlot(series: GridSeries, lat: number, lon: number, timeMs: number): TimeSlot | null {
+  const lo = bracketIndex(series.slots, timeMs);
+  if (lo < 0) return null;
+  const s0 = series.slots[lo];
+  const s1 = series.slots[Math.min(lo + 1, series.slots.length - 1)];
+  const a = sampleSlot(s0, lat, lon);
+  if (s1 === s0) return a ? s0 : null;
+  const b = sampleSlot(s1, lat, lon);
+  if (a && b) return timeMs - s0.time <= s1.time - timeMs ? s0 : s1;
+  return a ? s0 : b ? s1 : null;
+}
 
 /** Is `timeMs` inside the series' slots (± the clamp slack)? The only time dependence of a coverage probe besides partially-defined cells. */
 export function gribSeriesInRange(series: GridSeries, timeMs: number): boolean {

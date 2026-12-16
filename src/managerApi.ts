@@ -93,6 +93,14 @@ export interface ManagerState {
   getVesselPosition(): { lat: number; lon: number } | null;
   /** Auto-download schedule (issue #1) — the single interval setting plus the last sweep's outcome. */
   autoDownload: AutoDownloadController;
+  /**
+   * Called after a dataset's files were removed here. The plugin drops its
+   * GRIB/UTCEF reload throttles and the memoized dataset rank, and reloads (or
+   * clears) the legacy harmonic data when its file pair changed, so the next
+   * request no longer sees the removed data (download completion takes the
+   * same path through the engine's onAnyDone). Optional: tests omit it.
+   */
+  onDataChanged?(): void;
 }
 
 /** Defense against path traversal: the resolved path must land inside the managed Data Directory. */
@@ -410,6 +418,7 @@ export function registerManagerRoutes(
         }
       }
       writeManifestAtomic(mgr.manifestPath, removeInstall(manifest, id));
+      mgr.onDataChanged?.();
       invalidatePublic();
       res.json({ ok: true });
       return;
@@ -440,11 +449,13 @@ export function registerManagerRoutes(
         fs.unlinkSync(target);
       } catch (e) {
         if ((e as NodeJS.ErrnoException).code !== 'ENOENT') {
+          mgr.onDataChanged?.();
           invalidatePublic();
           res.status(500).json({ error: `could not delete ${filename}: ${(e as NodeJS.ErrnoException).code ?? 'error'}` });
           return;
         }
       }
+      mgr.onDataChanged?.();
       invalidatePublic();
       res.json({ ok: true });
       return;

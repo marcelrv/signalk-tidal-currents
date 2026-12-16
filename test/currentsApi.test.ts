@@ -12,6 +12,7 @@
 import { strict as assert } from 'node:assert';
 import { test } from 'node:test';
 import * as fs from 'node:fs';
+import * as http from 'node:http';
 import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -254,4 +255,185 @@ test('plugin: starts fine on a server without PropertyValues', () => {
   const plugin = pluginConstructor({ setPluginStatus: () => {}, setPluginError: () => {}, handleMessage: () => {} });
   plugin.start({ dataDir, publishDelta: false, catalogUrl: 'http://127.0.0.1:9/catalog.json' });
   plugin.stop();
+});
+
+test('plugin: deleting the harmonic files through the manager clears state.data (stations stop being served)', async () => {
+  const dataDir = fs.mkdtempSync(path.join(ROOT, 'plugin-'));
+  for (const f of ['HARMONIC', 'HARMONIC.IDX']) fs.copyFileSync(path.join(FIXTURES, f), path.join(dataDir, f));
+  const emitted: Array<{ name: string; value: unknown }> = [];
+  const app = {
+    emitPropertyValue: (name: string, value: unknown) => emitted.push({ name, value }),
+    setPluginStatus: () => {},
+    setPluginError: () => {},
+    handleMessage: () => {},
+  };
+  const plugin = pluginConstructor(app);
+  const handlers = new Map<string, (req: any, res: any) => void>();
+  const reg = (m: string) => (p: string, h: (req: any, res: any) => void) => void handlers.set(`${m} ${p}`, h);
+  const group = { get: reg('GET'), post: reg('POST'), put: reg('PUT'), delete: reg('DELETE') };
+  plugin.registerWithRouter({ ...group, access: () => group } as any);
+  plugin.start({ dataDir, publishDelta: false, catalogUrl: 'http://127.0.0.1:9/catalog.json' });
+  try {
+    const api = emitted[0].value as CurrentsApiV1;
+    assert.ok((await api.findStations(53.2, 5.2)).length > 0);
+    const remove = (id: string) =>
+      new Promise<number>((resolve) => {
+        const res = { status: () => res, json: () => resolve(code), code: 200 } as any;
+        let code = 200;
+        res.status = (c: number) => ((code = c), res);
+        handlers.get('DELETE /datasets/:id')!({ params: { id }, query: {}, body: undefined }, res);
+      });
+    assert.equal(await remove('orphan:harmonic:HARMONIC'), 200);
+    assert.equal((await rejection(api.findStations(53.2, 5.2))).status, 503, 'the deleted stations are gone at once');
+  } finally {
+    plugin.stop();
+  }
+});
+
+test('plugin: a download finishing after stop() does not touch the stopped plugin', async () => {
+  const dataDir = fs.mkdtempSync(path.join(ROOT, 'plugin-'));
+  for (const f of ['HARMONIC', 'HARMONIC.IDX']) fs.copyFileSync(path.join(FIXTURES, f), path.join(dataDir, f));
+  const content = http.createServer((_req, res) => {
+    setTimeout(() => {
+      res.writeHead(200, { 'Content-Length': '5' });
+      res.end('hello');
+    }, 150);
+  });
+  await new Promise<void>((r) => content.listen(0, '127.0.0.1', r));
+  const port = (content.address() as { port: number }).port;
+  fs.writeFileSync(
+    path.join(dataDir, 'catalog-cache.json'),
+    JSON.stringify({
+      fetchedAt: new Date().toISOString(),
+      document: {
+        catalog_schema_version: '1.0.0',
+        version: 1,
+        generated: new Date().toISOString(),
+        source_count: 1,
+        sources: [
+          {
+            id: 'late',
+            source: 'test',
+            type: 'utcef',
+            name: 'Late',
+            description: '',
+            contributor: 'Test',
+            url: `http://127.0.0.1:${port}`,
+            tags: [],
+            region: {
+              name: 'T',
+              bounding_box: { min_lat: 0, min_lon: 0, max_lat: 1, max_lon: 1 },
+              boundary_geometry: { type: 'Polygon', coordinates: [] },
+            },
+            update_check: { method: 'sha256', last_checked: new Date().toISOString() },
+            files: [{ filename: 'late.utcef', url: `http://127.0.0.1:${port}/f`, size_bytes: 5 }],
+          },
+        ],
+      },
+    }),
+  );
+  const statusCalls: string[] = [];
+  const app = {
+    emitPropertyValue: () => {},
+    setPluginStatus: (m: string) => statusCalls.push(`status:${m}`),
+    setPluginError: (m: string) => statusCalls.push(`error:${m}`),
+    handleMessage: () => {},
+  };
+  const plugin = pluginConstructor(app);
+  const handlers = new Map<string, (req: any, res: any) => void>();
+  const reg = (m: string) => (p: string, h: (req: any, res: any) => void) => void handlers.set(`${m} ${p}`, h);
+  const group = { get: reg('GET'), post: reg('POST'), put: reg('PUT'), delete: reg('DELETE') };
+  plugin.registerWithRouter({ ...group, access: () => group } as any);
+  plugin.start({ dataDir, publishDelta: false, catalogUrl: `http://127.0.0.1:${port}/catalog.json` });
+  try {
+    const job: any = await new Promise((resolve) => {
+      const res: any = { status: () => res, json: resolve };
+      handlers.get('POST /downloads')!({ params: {}, query: {}, body: { sourceId: 'late' } }, res);
+    });
+    assert.ok(job.id);
+    plugin.stop();
+    const after = statusCalls.length;
+    await new Promise((r) => setTimeout(r, 600)); // the job completes (after stop)
+    const files = fs.readdirSync(dataDir, { recursive: true }).map(String);
+    assert.ok(
+      files.some((f) => f.endsWith('late.utcef')),
+      `premise: the download did finish (${files.join(', ')})`,
+    );
+    assert.deepEqual(statusCalls.slice(after), [], 'no status update on a stopped plugin');
+  } finally {
+    plugin.stop();
+    content.close();
+  }
+});
+
+test('plugin: a harmonic load that failed with the files present is retried on the next data change', async (t) => {
+  if (process.getuid?.() === 0 || process.platform === 'win32') return t.skip('root and Windows ignore file modes');
+  const dataDir = fs.mkdtempSync(path.join(ROOT, 'plugin-'));
+  for (const f of ['HARMONIC', 'HARMONIC.IDX']) fs.copyFileSync(path.join(FIXTURES, f), path.join(dataDir, f));
+  fs.chmodSync(path.join(dataDir, 'HARMONIC'), 0o000); // a temporary read error
+  const emitted: Array<{ name: string; value: unknown }> = [];
+  const app = {
+    emitPropertyValue: (name: string, value: unknown) => emitted.push({ name, value }),
+    setPluginStatus: () => {},
+    setPluginError: () => {},
+    handleMessage: () => {},
+  };
+  const plugin = pluginConstructor(app);
+  const handlers = new Map<string, (req: any, res: any) => void>();
+  const reg = (m: string) => (p: string, h: (req: any, res: any) => void) => void handlers.set(`${m} ${p}`, h);
+  const group = { get: reg('GET'), post: reg('POST'), put: reg('PUT'), delete: reg('DELETE') };
+  plugin.registerWithRouter({ ...group, access: () => group } as any);
+  plugin.start({ dataDir, publishDelta: false, catalogUrl: 'http://127.0.0.1:9/catalog.json' });
+  try {
+    const api = emitted[0].value as CurrentsApiV1;
+    assert.equal((await rejection(api.findStations(53.2, 5.2))).status, 503, 'premise: the first load failed');
+    fs.chmodSync(path.join(dataDir, 'HARMONIC'), 0o644); // same size and mtime: the stamp is unchanged
+    await new Promise<void>((resolve) => {
+      const res: any = { status: () => res, json: () => resolve() };
+      handlers.get('DELETE /datasets/:id')!({ params: { id: 'orphan:grib:none.grb2' }, query: {}, body: undefined }, res);
+    });
+    assert.ok((await api.findStations(53.2, 5.2)).length > 0, 'retried after the failed load');
+  } finally {
+    plugin.stop();
+  }
+});
+
+test('plugin: A loads, a broken pair B is selected and fails, B is deleted: A reloads', async () => {
+  const dataDir = fs.mkdtempSync(path.join(ROOT, 'plugin-'));
+  fs.mkdirSync(path.join(dataDir, 'a'));
+  for (const f of ['HARMONIC', 'HARMONIC.IDX'])
+    fs.copyFileSync(path.join(FIXTURES, f), path.join(dataDir, 'a', f.replace('HARMONIC', 'zz')));
+  const emitted: Array<{ name: string; value: unknown }> = [];
+  const app = {
+    emitPropertyValue: (name: string, value: unknown) => emitted.push({ name, value }),
+    setPluginStatus: () => {},
+    setPluginError: () => {},
+    handleMessage: () => {},
+  };
+  const plugin = pluginConstructor(app);
+  const handlers = new Map<string, (req: any, res: any) => void>();
+  const reg = (m: string) => (p: string, h: (req: any, res: any) => void) => void handlers.set(`${m} ${p}`, h);
+  const group = { get: reg('GET'), post: reg('POST'), put: reg('PUT'), delete: reg('DELETE') };
+  plugin.registerWithRouter({ ...group, access: () => group } as any);
+  plugin.start({ dataDir, publishDelta: false, catalogUrl: 'http://127.0.0.1:9/catalog.json' });
+  const dataChange = () =>
+    new Promise<void>((resolve) => {
+      const res: any = { status: () => res, json: () => resolve() };
+      handlers.get('DELETE /datasets/:id')!({ params: { id: 'orphan:grib:none.grb2' }, query: {}, body: undefined }, res);
+    });
+  try {
+    const api = emitted[0].value as CurrentsApiV1;
+    assert.ok((await api.findStations(53.2, 5.2)).length > 0, 'premise: A loaded');
+    // B is a pair named HARMONIC, which outranks A, but it is not a valid harmonics file.
+    fs.mkdirSync(path.join(dataDir, 'b'));
+    fs.writeFileSync(path.join(dataDir, 'b', 'HARMONIC'), 'garbage');
+    fs.writeFileSync(path.join(dataDir, 'b', 'HARMONIC.IDX'), 'garbage');
+    await dataChange();
+    assert.equal((await rejection(api.findStations(53.2, 5.2))).status, 503, 'premise: broken B failed to load');
+    fs.rmSync(path.join(dataDir, 'b'), { recursive: true });
+    await dataChange();
+    assert.ok((await api.findStations(53.2, 5.2)).length > 0, 'A is selected again and reloaded');
+  } finally {
+    plugin.stop();
+  }
 });

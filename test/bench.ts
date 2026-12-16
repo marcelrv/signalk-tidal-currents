@@ -7,13 +7,19 @@
  * 200k UTCEF stations + a global 0.25° GRIB (with a land mask) + 20 orphan
  * GRIB datasets in the priority stack, at a Europe-sized zoomed-out bbox and
  * a harbour-sized zoomed-in bbox, sweeping the time over 48 steps. Prints
- * ms/request and the RSS delta across the sweep as a markdown table.
+ * ms/request and the RSS delta across the sweep as a markdown table. Also
+ * measures the plugin's own footprint in a child process (bench-footprint.ts):
+ * RSS / heap before loading the plugin, after loading it and after `start()`
+ * on an empty data dir.
  *
  * Run with --expose-gc (the npm script does) so RSS is measured after a GC.
  */
 
 import * as fs from 'node:fs';
 import * as path from 'node:path';
+
+import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 
 import { ApiState } from '../dist/api.js';
 import { createGribSource } from '../dist/gribcurrents.js';
@@ -32,6 +38,14 @@ const heapMb = (): number => {
   return process.memoryUsage().heapUsed / 1048576;
 };
 const ms = (t: number) => Math.round(t * 100) / 100;
+
+// ── Plugin footprint (child process, so module load is inside the numbers) ──
+{
+  const child = spawnSync(process.execPath, ['--expose-gc', fileURLToPath(new URL('./bench-footprint.js', import.meta.url))], {
+    encoding: 'utf8',
+  });
+  console.log(child.status === 0 ? child.stdout : `footprint run failed (${child.status}): ${child.stderr}`);
+}
 
 // ── Data ──
 const rand = rng(424242);
@@ -59,7 +73,7 @@ fs.writeFileSync(
 );
 features.length = 0;
 
-// GRIB: global 0.25° with a smooth "continent" mask, two time steps; plus 20 small orphan regions.
+// GRIB: global 0.25° with a smooth "continent" mask, slots every 6 h from 0 to 72 h (covers the 48 h sweep plus the 24 h timelines); plus 20 small orphan regions.
 const NI = 1440;
 const NJ = 721;
 const globalField = (param: number, h: number): EncodeField => {
@@ -74,9 +88,10 @@ const globalField = (param: number, h: number): EncodeField => {
   }
   return { param, refTime: T0, forecastHours: h, la1: -90, lo1: 0, dLat: 0.25, dLon: 0.25, ni: NI, nj: NJ, values, decScale: 2 };
 };
+const GRIB_HOURS = Array.from({ length: 13 }, (_, k) => k * 6);
 const gribDir = path.join(ROOT, 'bench-grib');
 fs.mkdirSync(gribDir, { recursive: true });
-fs.writeFileSync(path.join(gribDir, 'global.grb2'), encodeGrib2File([2, 3].flatMap((p) => [0, 6, 12].map((h) => globalField(p, h)))));
+fs.writeFileSync(path.join(gribDir, 'global.grb2'), encodeGrib2File([2, 3].flatMap((p) => GRIB_HOURS.map((h) => globalField(p, h)))));
 const stack: DatasetRankEntry[] = [];
 for (let k = 0; k < 20; k++) {
   fs.writeFileSync(path.join(gribDir, `orphan${k}.grb2`), encodeGrib2File(uvFields(-60 + k * 2, 100 + k * 3, 0.1, 7, { u: 0.5 })));
@@ -100,10 +115,55 @@ interface Case {
   name: string;
   route: string;
   query: (t: number) => Record<string, unknown>;
+  /** Items in the answer (default: `points`, else array length, else 1 for a single object). */
+  count?: (body: any) => number;
+  /** For GRIB cases: the source(s) every answer must come from; anything else would time the wrong code path. */
+  expectSource?: 'grib';
 }
+
+/** Sources named by a /vector or /timeline body. */
+const sourcesOf = (body: any): string[] => (body.timeline ? body.timeline.map((x: any) => x.source) : [body.source]);
 const europe = '-15,35,30,65';
 const harbour = '3.9,51.8,4.3,52.1';
 const cases: Case[] = [
+  {
+    name: '/vector harbour (UTCEF cluster)',
+    route: '/vector',
+    query: (t) => ({ latitude: '51.95', longitude: '4.1', time: new Date(t).toISOString() }),
+    count: () => 1,
+  },
+  {
+    name: '/vector open sea (GRIB)',
+    route: '/vector',
+    query: (t) => ({ latitude: '45.1', longitude: '-8.3', time: new Date(t).toISOString() }),
+    count: () => 1,
+    expectSource: 'grib',
+  },
+  {
+    name: '/timeline harbour, 24 h step 10 min',
+    route: '/timeline',
+    query: (t) => ({
+      latitude: '51.95',
+      longitude: '4.1',
+      start: new Date(t).toISOString(),
+      end: new Date(t + 24 * HOUR).toISOString(),
+      step: '10',
+    }),
+    count: (b) => b.timeline.length,
+  },
+  {
+    name: '/timeline open sea (GRIB), 24 h step 10 min',
+    route: '/timeline',
+    query: (t) => ({
+      latitude: '45.1',
+      longitude: '-8.3',
+      start: new Date(t).toISOString(),
+      end: new Date(t + 24 * HOUR).toISOString(),
+      step: '10',
+    }),
+    count: (b) => b.timeline.length,
+    expectSource: 'grib',
+  },
   {
     name: '/grid Europe (zoomed out), maxPoints 500',
     route: '/grid',
@@ -137,7 +197,12 @@ for (const c of cases) {
       const s = performance.now();
       const body = call(c.route, q);
       times.push(performance.now() - s);
-      points = (body.points ?? body).length;
+      if (c.expectSource) {
+        const bad = sourcesOf(body).filter((x) => x !== c.expectSource);
+        if (bad.length > 0)
+          throw new Error(`bench case '${c.name}' step ${step}: expected ${c.expectSource}, got ${[...new Set(bad)].join(', ')}`);
+      }
+      points = c.count ? c.count(body) : (body.points ?? body).length;
       peak = Math.max(peak, process.memoryUsage().rss / 1048576);
     }
     return times;

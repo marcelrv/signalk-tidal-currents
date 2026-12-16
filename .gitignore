@@ -29,3 +29,4 @@ AGENTS.local.md
 *.swp
 .vscode/
 .idea/
+__pycache__/

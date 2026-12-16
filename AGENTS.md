@@ -26,11 +26,13 @@ harmonic currents — see `specs/utcef-specification.md` in `router-data`).
 
 - `.github/workflows/signalk-ci.yml` calls the reusable
   `SignalK/signalk-server/.github/workflows/plugin-ci.yml@master`:
-  Linux x64/arm64, macOS, Windows × Node 22/24 on every push/PR, plus
+  the `platforms` input (`["linux","linux-arm64","macos","windows"]`; the
+  reusable workflow's default is Linux x64/arm64 ONLY, so macOS and Windows
+  run only because the caller names them) × Node 22/24 on every push/PR, plus
   package/exports/schema/lifecycle validation. The App Store shows this
-  per-platform matrix on the plugin's *Indicators* tab. armv7 (Cerbo GX)
-  and the signalk-server integration test run via manual
-  workflow_dispatch.
+  per-platform matrix on the plugin's _Indicators_ tab. The reusable
+  workflow has no armv7 job (`enable-armv7` is accepted and ignored); the
+  signalk-server integration test runs via manual workflow_dispatch.
 - Network-dependent tests must **skip, not fail, when offline** (see
   opencpn-data.test.ts) and write only to
   `os.tmpdir()` or gitignored caches.
@@ -40,8 +42,8 @@ harmonic currents — see `specs/utcef-specification.md` in `router-data`).
 - `src/harmonics.ts` — parser. `loadHarmonicsDir(dir)` →
   `{ constituents, records, stations }`. **Format quirks it must keep
   handling**: ragged records (more/fewer constituent lines than the table —
-  record starts are detected structurally as *name line + meridian line +
-  datum line*), `x 0 0` placeholder rows, backtick used as minus sign in
+  record starts are detected structurally as _name line + meridian line +
+  datum line_), `x 0 0` placeholder rows, backtick used as minus sign in
   IDX longitudes, ISO-8859-1 encoding (French accents), `COUNTRY`/`REGION`/
   `XREF`/`TZ` header noise in the IDX.
 - `src/predict.ts` — harmonic prediction.
@@ -86,24 +88,131 @@ harmonic currents — see `specs/utcef-specification.md` in `router-data`).
   (`gribSeriesInRange` is the other, coarse, time dependence).
   **Cycle seams (accepted behaviour):** the dedup is per valid time, not per
   cycle, so a series can bracket slots from different cycles. Where a newer
-  forecast cycle starts *later* than an older one covers, the step between the
+  forecast cycle starts _later_ than an older one covers, the step between the
   last old-cycle-only slot and the first newer-cycle slot interpolates ACROSS
-  the two cycles. The same happens *inside* the newer cycle's range when it
+  the two cycles. The same happens _inside_ the newer cycle's range when it
   lacks an intermediate valid time that an older cycle has (the older cycle
   supplies that slot), and because depth ranks before `refTime`, a shallower
   slot from an older cycle outranks a deeper slot from a newer one. This is
   deliberate — dropping older-cycle slots would leave gaps — so do not "fix"
-  it. `createGribSource(dir)` re-stats the dir at most 1×/min and reloads on
+  it. `loadGribDir` skips a file silently when none of its fields is a current
+  but at least one is a usable water level (S-104 input, read by
+  `gribwaterlevel.ts`); a file with neither, or only unusable water-level
+  fields, still gets the "no ocean-current fields" warning.
+  `createGribSource(dir)` re-stats the dir at most 1×/min and reloads on
   file-set change, re-decoding only files whose size/mtime changed (per-file
   parse cache — a full re-decode of every file on each change froze small
   ARM boxes once many regions were installed).
+- `src/bbox.ts` — antimeridian-aware boxes for the S-100 routes (nothing calls
+  it from `/grid` or `/stations`, which keep the strict `parseBbox`).
+  `parseBboxWrap(raw)`: `west > east` = a box crossing ±180° (`parts` =
+  `[west,180]` + `[-180,east]`), lon in [-180,180], lat in [-90,90],
+  south < north, west != east; a west edge of 180 reads as -180, an east edge
+  of -180 as 180; non-string input is an error. `normalizeLon` → [-180,180).
+  `createResolveCtxForBox` is ONE `createResolveCtx` call, passing a crossing
+  box as `east + 360` (the resolver's 10° extent buckets wrap mod 360) — don't
+  merge per-part contexts by object identity.
+- `src/s100Types.ts` — the plugin-side S-111/S-104 answer shape shared by the
+  sampler and the writer child (`S111Data`: instances with `grid` or
+  `stations`, own `times`, one `Float32Array` per time; NaN = FILL). Plain data
+  only: no import from `@dirkwa/s-100` (an optional dependency), so nothing
+  that runs for a non-S-100 user pulls it in.
+- `src/s100Sample.ts` — `sampleS111Grid(state, {box, start, end, source?,
+stride?}, {budget?, yieldMs?, signal?, now?, counters?})` → `S111Data`, GRIB
+  only (UTCEF/stations = 4b). Not imported by `index.ts`/`api.ts`, no module
+  cache. One instance per (layer, grid geometry) reaching the box, on the
+  source's OWN nodes (no resampling; `stride` = every n-th node from grid index
+  0; a 0–360 grid crossing ±180 or a crossing box → one instance per side).
+  Times = the instance's slots inside the window plus both bracketing slots
+  (hourly slots, request 01:10–01:50 → 01:00 and 02:00; the budget counts them
+  too), values straight from the slot (u/v m/s → knots, direction TOWARD), never
+  interpolated. `S111Data.depth` is set when the contributing slots are
+  subsurface (type 160, one depth; mixed depths → `S100RequestError`). Ownership per (node,
+  time) = `claimAt` (its optional `TimeDependence` out-flag) answers with this
+  layer/series, else NaN; claims run once per range key (which GRIB series are
+  in range) for all sea nodes, only flagged coastline nodes are re-claimed per
+  step. Land (`gribSeriesDefinedAt` false / NaN in the slot) is never filled
+  from a station. `source=<id>` ignores higher-priority sources. Budget
+  (nodes × steps) fails with `S100BudgetError` before sampling, with a stride /
+  window suggestion; yields via `setImmediate` between steps, aborts with
+  `AbortError`.
+- `src/s100SampleStations.ts` — `sampleS111Stations(state, {box, start, end,
+stepMs?, source?}, opts)` → `S111Data` with `layout: 'stations'` (4b): one
+  instance per UTCEF dataset plus one for the legacy stations that have a
+  flood/ebb axis (reference stations without one never win, so they drop out),
+  each station at its own position (lon in [-180,180]: an antimeridian station is 180, or -180 for a plain box starting at -180 that stops short of 180), regular
+  times `start..end` every `stepMs` (default 30 min, whole seconds). A value is
+  written only where the station wins its OWN position (`ownWinFor` per step,
+  `claimAt` only for the time-dependent ones), else NaN; `source=<id>` ignores
+  higher-priority sources. Each owned station is predicted once per step
+  (time-outer, `utcefSampleAt` / `currentSampleAt`, never `resolveAt`); legacy
+  speed is the magnitude and the flood/ebb direction, as `/grid?stations=1`.
+  Budget = stations × steps (`S100BudgetError` suggests a power-of-two `stepMs`
+  multiple and/or an earlier `end`). UTCEF `metadata.grid` datasets (router-data#29)
+  are not handled yet.
+- `src/s100Writer.ts` + `src/s100WriterChild.ts` (+ `s100WriterProtocol.ts`:
+  message types, file names, segment order; importable without running the
+  child) — S-111/S-104 file writer. **Serve with the stream form**:
+  `writeS111Stream(S111Data, {precision?, signal?})` / `writeS104Stream` →
+  `Promise<S100FileStream>` (`size`, `AsyncIterable<Uint8Array>` of <= 64 KB
+  chunks, `destroy()`). **Every chunk is a view on ONE reused buffer, valid only
+  until the next one is requested** (write or copy it first; for an HTTP
+  response wait for `res.write`'s callback; never `Readable.from`/`pipeline`;
+  `pipeS100Stream(stream, writable)` does it right). At most `MAX_TIMES`
+  (20,000) times per instance. It resolves once the file is
+  complete in the child, so a 501/500 surfaces before any byte; the caller's
+  arrays are read until then (don't mutate them). `writeS111File` /
+  `writeS104File` read the file straight into one exact-size, standalone
+  `Uint8Array` (tests, small files; holds the whole file here).
+  `precision: null` = no rounding; an undefined field keeps its default.
+  `s100WriterAvailable()` → `{ok}|{ok:false,reason}`. `@dirkwa/s-100` is an
+  **optionalDependency** (Node >= 22.18; the plugin keeps `>=18`; about 22 MB per
+  install, portrayal deps included), imported ONLY inside the child by a variable
+  specifier (no static import, no types at build; the plugin is ESM so no
+  `new Function` trick); the first load does a tiny warm-up write so a broken
+  h5wasm start is `unavailable`. Nothing imports it until the routes do (test:
+  dist/index.js loads neither). **A forked child process, not a worker thread**
+  (a worker left 40-45 MB in the plugin process after its idle exit):
+  `fork(URL, {serialization: 'advanced', execArgv: [], stderr inherited})`, one
+  lazily started child, serial queue, killed after 60 s idle, exits on IPC
+  `disconnect` and quietly on a broken channel, ref'd only while a job runs.
+  **Memory rule: no data through memory in the plugin process.** IPC, pipes and
+  many small buffers all leave glibc high-water memory behind (+30-45 MB after a
+  few jobs), so the data goes through **temp files**: per job a private
+  `os.tmpdir()/signalk-tidal-s100-XXXXXX` dir; the parent writes the arrays to
+  `in.bin` straight from the caller's typed-array views (`FileHandle.write`, no
+  copy), sends a small IPC `job` message, the child reads it and writes the HDF5
+  bytes to `out.bin`, the stream reads that with `FileHandle.read` into one
+  reused 64 KB buffer (pull = backpressure). Files go on stream end,
+  `destroy()`, `break`, abort, stall (60 s without a read), error or crash (after
+  the killed child has exited); dirs older than an hour are removed whenever a
+  child starts. Cost: each job writes about input + output bytes to tmp (tmpfs =
+  RAM; storage writes on a Pi SD card). A result file shorter than announced
+  fails the read. The plugin never changes V8 flags or calls GC. Never send a big
+  buffer in one IPC message. Any child error rejects the running job and
+  replaces the child; an `unavailable` answer fails all queued jobs at once.
+  Unavailable (old Node: permanent; package missing or unloadable: cached
+  5 min) → `S100UnavailableError` (→ HTTP 501). A signal aborted while
+  availability was awaited is rechecked before queueing. Depth: optional
+  `S111Data.depth`, default `heightOrDepth` 0 m below datum 3 (MSL):
+  surface-level values, not a layer mean. Tests use `s100WriterTestHooks`
+  (probe, idle/stall time, Node version, clock, tmpBase, message size tracking,
+  `stub` = a fake writer in the child: lifecycle tests run without the package).
+- `src/gribwaterlevel.ts` — scalar water level GRIB2 (discipline 10, category
+  3, parameter 1; surface only: type unspecified, 1, or 160 at depth 0 —
+  `isUsableWaterLevelField` in `grib2.ts`, shared with `loadGribDir`). Same
+  series model as the currents (one series per grid geometry, dedup per valid
+  time: newest `refTime`, then later file name), `bracketIndex` and the same
+  time slack, bilinear with NaN corners dropped. **Not loaded at plugin
+  start** (no cost for non-S-104 users); `loadWaterLevelDir` has no per-file
+  cache or cell mask yet.
 - `src/astro.ts` — dependency-free astronomical engine for UTCEF. UTCEF
   carries only amplitude + Greenwich phase; this derives ω (catalog
   speeds), V₀ (Greenwich equilibrium arg from the mean-longitude
   polynomials), and the Schureman/Foreman nodal `f`/`u` cosine series. The
   legacy HARMONIC path does **not** use this — it reads ω/V₀/f from the
   file's own year tables. Correctness is anchored in tests by the identity
-  *dV₀/dt == catalog speed* for every constituent.
+  _dV₀/dt == catalog speed_ for every constituent.
 - `src/utcef.ts` — UTCEF source. Parses `*.utcef` / `*.utcef.gz` (gzip via
   built-in `zlib`); implements `harmonic_constituents_currents` (full 2D
   u/v vectors → always direction-capable, unlike legacy reference
@@ -120,9 +229,9 @@ harmonic currents — see `specs/utcef-specification.md` in `router-data`).
   `utcefCoverageIndexFor(data).stationAt()` (shared `geoindex.ts` cell index
   for stations; small polygons in per-cell lists, polygons whose bbox spans
   > 64 cells in coarse 10° buckets with a bbox pre-test — mind the ±360
-  frames); `Infinity` keeps the linear scan. Parity tests pin the index path
-  to the linear algorithm. `createUtcefSource(dir)` mirrors the GRIB source's
-  1×/min reload and per-file parse cache.
+  > frames); `Infinity` keeps the linear scan. Parity tests pin the index path
+  > to the linear algorithm. `createUtcefSource(dir)` mirrors the GRIB source's
+  > 1×/min reload and per-file parse cache.
 - `src/geoindex.ts` — the one shared cell index (`createCellIndex`) used by
   the UTCEF and legacy indexes: antimeridian-wrapped keys, padded box with a
   linear fallback when the box covers more cells than there are items,
@@ -147,6 +256,14 @@ harmonic currents — see `specs/utcef-specification.md` in `router-data`).
   out-flag raised when a GRIB probe before the winner went through the
   mask-partial branch). `ctx.counters` (claims, resolves, layerProbes,
   samples) is what the tests assert the cost bounds on.
+  **Dataset identity:** `Layer.datasetId` = the stack entry id (install id or
+  `orphan:…`), set once in `orderedLayers()`, never read on the probe path;
+  type-rank fallback layers have none. `datasetIdOfClaim(ctx, claim, lat, lon,
+t)` maps a claim to a dataset: the winning stack layer's id, else the first
+  stack entry of that type that owns the answering file (GRIB:
+  `gribAnsweringSlot` = the slot the sampler answers from, UTCEF:
+  `station.file`; legacy harmonic → the stack's harmonic entry or
+  `undefined`). Reporting only (`/coverage`, S-100) — keep it off the hot path.
   **Long-lived caches hang off (data object, layer snapshot)** — the snapshot
   being the array `orderedLayers()` returns — in a two-level `WeakMap`, so they
   are freed when the data reloads or the stack changes, are keyed by layer
@@ -194,7 +311,7 @@ harmonic currents — see `specs/utcef-specification.md` in `router-data`).
   PropertyValues as the well-known property **`currentsApi`** (contract
   version 1, documented in README "In-process API for other plugins";
   signalk-routeiq consumes it). `{ version: 1, providerId, findStations(lat,
-  lon, limit?), getTimeline(id, startIso, endIso, stepMinutes?) }`; both
+lon, limit?), getTimeline(id, startIso, endIso, stepMinutes?) }`; both
   methods call the route handlers `handleStations` / `handleStationTimeline`
   (exported from `api.ts`, also behind `GET /stations` and
   `GET /stations/:id/timeline`) against a capturing response, so the results
@@ -236,7 +353,7 @@ harmonic currents — see `specs/utcef-specification.md` in `router-data`).
   level whose occupancy fits. Cells are aligned to the **global origin**, not
   the bbox, so which stations survive depends only on where they are.
   **`/grid?bbox=…` has three rules** (`gridPoints`):
-  1. *Single resolver.* `/grid` only chooses candidate positions (lattice
+  1. _Single resolver._ `/grid` only chooses candidate positions (lattice
      nodes, in-view stations); every one is decided by `resolveAt`/`claimAt`.
      It never probes GRIB/UTCEF/legacy itself, so each point equals `/vector`
      at its coordinates — with two exceptions: by default `/grid` excludes
@@ -244,7 +361,7 @@ harmonic currents — see `specs/utcef-specification.md` in `router-data`).
      pick different sources at the same position (`stations=1` opts them in);
      and with `stations=1` a legacy station's `speedKn` is a magnitude in
      `/grid` while `/vector` keeps its sign.
-  2. *Series model.* A lattice belongs to a grid geometry; a GRIB answer from
+  2. _Series model._ A lattice belongs to a grid geometry; a GRIB answer from
      another grid is dropped (that grid's own lattice shows it), a station
      answer is emitted as that station's vector (`stationId`) — but only at
      sea: where that grid has a value at the node in ANY slot
@@ -257,7 +374,7 @@ harmonic currents — see `specs/utcef-specification.md` in `router-data`).
      station fill. Land nodes are dropped: the resolver falls through to the
      nearest station there, and painting that vector on the lattice puts
      arrows over land (the station shows at its own position).
-  3. *Geometry-only stride.* Per grid, a power-of-two base stride from the
+  3. _Geometry-only stride._ Per grid, a power-of-two base stride from the
      bbox size and the grid's cell size alone (`baseStride`), nodes = the
      grid's own (i, j) multiples of the stride from index 0 (lattices nest).
      Station winners are counted first — in-view stations are gathered as
@@ -290,7 +407,7 @@ harmonic currents — see `specs/utcef-specification.md` in `router-data`).
   sub); `U/u` are legacy aliases of `C/c`.
 - Current subordinate offsets line:
   `^<floodOffMin> <floodMpy> <floodAdd> <ebbOffMin> <ebbMpy> <ebbAdd>
-  <staId> <floodDir> <ebbDir> <refFileNum> <reference name>`
+<staId> <floodDir> <ebbDir> <refFileNum> <reference name>`
   (multiplier `0` means `1.0`; dir > 360 means unusable).
 - HARMONIC: constituent speed table → equilibrium args per year → node
   factors per year (`*END*`-terminated) → station records
@@ -314,7 +431,7 @@ harmonic currents — see `specs/utcef-specification.md` in `router-data`).
 - Real-data integration test (`test/opencpn-data.test.ts`) uses the
   `HARMONICS_NO_US(.IDX)` pair from the OpenCPN repository. It is
   **downloaded on demand** into the gitignored `test/data-opencpn/` cache
-  and the test **skips when offline**. The files are *not* vendored into
+  and the test **skips when offline**. The files are _not_ vendored into
   this repo: they carry no explicit license (derived from XTide harmonic
   data whose non-US portions were withdrawn over licensing; OpenCPN ships
   them under its GPL umbrella), so redistribution inside this Apache-2.0
@@ -386,6 +503,7 @@ a release:
    `npm view signalk-tidal-currents version` shows the new version. If the
    run fails on the version check, fix `package.json`, delete the release
    and tag, and redo step 4.
+
 - Version numbering: small features and fixes go out as a patch bump
   (e.g. 0.6.2 → 0.6.3); ask before a minor/major bump.
 

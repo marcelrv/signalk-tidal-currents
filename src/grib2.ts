@@ -54,6 +54,21 @@ export interface Grib2Field {
   values: Float64Array;
 }
 
+/** Scalar water level: discipline 10 (oceanographic), category 3 (surface properties), parameter 1 (sea surface height). */
+export function isWaterLevelField(f: Grib2Field): boolean {
+  return f.discipline === 10 && f.paramCategory === 3 && f.paramNumber === 1;
+}
+
+/**
+ * A water-level field the S-104 loader can use: the surface itself (surface
+ * type unspecified, 1, or 160 at an explicit depth 0; a missing depth is not
+ * the surface). Other levels are not a water level.
+ */
+export function isUsableWaterLevelField(f: Grib2Field): boolean {
+  if (!isWaterLevelField(f)) return false;
+  return f.surfaceType === null || f.surfaceType === 1 || (f.surfaceType === 160 && f.surfaceValue === 0);
+}
+
 export interface Grib2ParseResult {
   fields: Grib2Field[];
   /** Human-readable reasons for any skipped messages/fields. */

@@ -30,7 +30,7 @@ import { AUTO_DOWNLOAD_CHOICES, AutoDownloadController, createAutoDownloadSchedu
 import { createCatalogClient } from './catalog.js';
 import { createDownloadEngine } from './downloads.js';
 import { GRIB_EXT_RE, createGribSource, gribSlotCount } from './gribcurrents.js';
-import { HarmonicsData, loadHarmonicsDir } from './harmonics.js';
+import { HarmonicsData, findHarmonicFiles, loadHarmonicsDir } from './harmonics.js';
 import { ManagerReadRouterLike, ManagerRouterLike, ManagerState, registerManagerRoutes } from './managerApi.js';
 import { readManifest } from './manifest.js';
 import {
@@ -111,6 +111,7 @@ function pluginConstructor(app: any) {
   let timer: ReturnType<typeof setInterval> | null = null;
   let catalogRefreshTimer: ReturnType<typeof setInterval> | null = null;
   let autoDownload: AutoDownloadController | null = null;
+  let unsubscribeAnyDone: (() => void) | null = null;
   const state: ApiState = { data: null, error: 'not started' };
   let mountedV2 = false;
   let deltaPublished = false;
@@ -304,18 +305,6 @@ function pluginConstructor(app: any) {
       mgr.downloads = downloadEngine;
       mgr.manifestPath = manifestPath;
 
-      // A GRIB2/UTCEF source only re-stats its directory at most once every
-      // checkIntervalMs (60s) — fine for "dropped a file in by hand", but it
-      // meant a catalog-driven download completing (via this same engine)
-      // could sit unserved for up to a minute, and the plugin status text
-      // never reflected new data at all until the next restart. Force an
-      // immediate recheck + status refresh the moment ANY job succeeds.
-      downloadEngine.onAnyDone((job) => {
-        if (job.state !== 'done') return;
-        state.grib?.invalidate();
-        state.utcef?.invalidate();
-        updateStatus();
-      });
       mgr.dataDir = dataDir;
 
       // Memoized per-dataset rank for resolveVector (PRD §5.3 Phase 3). It
@@ -365,6 +354,32 @@ function pluginConstructor(app: any) {
         }
         return rankCache;
       };
+
+      // A GRIB2/UTCEF source only re-stats its directory at most once every
+      // checkIntervalMs (60s), and the rank above at most every 5 s — fine
+      // for "dropped a file in by hand", but a catalog-driven download
+      // completing (via this same engine) or a dataset removed through the
+      // manager could sit unserved (or keep being served) for up to a
+      // minute, with a stale rank on top, and the plugin status text never
+      // reflected new data at all until the next restart. Force an immediate
+      // recheck of all three + a status refresh the moment ANY job succeeds
+      // or a dataset is deleted.
+      const onDataChanged = () => {
+        if (!running) return; // a job finishing after stop() must not reload data or touch the status of a stopped plugin
+        // Legacy harmonics have no reload throttle of their own: make state.data match the files on disk
+        // (a deleted pair clears it, a downloaded one loads it), but only when the pair changed.
+        if (harmonicStamp() !== loadedStamp) attemptLoad();
+        state.grib?.invalidate();
+        state.utcef?.invalidate();
+        invalidateRank();
+        updateStatus();
+      };
+      unsubscribeAnyDone?.();
+      unsubscribeAnyDone = downloadEngine.onAnyDone((job) => {
+        if (job.state !== 'done') return;
+        onDataChanged();
+      });
+      mgr.onDataChanged = onDataChanged;
 
       mgr.getPriority = () => currentPriority;
       mgr.setPriority = (order) => {
@@ -434,14 +449,36 @@ function pluginConstructor(app: any) {
         }
       };
 
+      /** Which harmonic pair `state.data` was loaded from (path + size + mtime), so a data change reloads only when it differs. */
+      const harmonicStamp = (): string => {
+        const pair = findHarmonicFiles(dataDir);
+        if (!pair) return 'none';
+        return [pair.harmonic, pair.idx]
+          .map((f) => {
+            try {
+              const st = fs.statSync(f);
+              return `${f}:${st.size}:${st.mtimeMs}`;
+            } catch {
+              return `${f}:gone`;
+            }
+          })
+          .join('|');
+      };
+      let loadedStamp = 'none';
       const attemptLoad = (): boolean => {
+        const stamp = harmonicStamp();
         try {
           const data: HarmonicsData = loadHarmonicsDir(dataDir);
+          loadedStamp = stamp;
           state.data = data;
           state.error = null;
           updateStatus();
           return true;
         } catch (e) {
+          // A pair that is confirmed missing is a settled state. A load that failed with the files present (a
+          // temporary read error, or a broken pair) clears the stamp, so the next data change always retries - even
+          // when the pair it then selects is the one that was loaded before the failure.
+          loadedStamp = stamp === 'none' ? stamp : '';
           state.data = null;
           state.error = e instanceof Error ? e.message : String(e);
           updateStatus();
@@ -530,6 +567,10 @@ function pluginConstructor(app: any) {
 
     stop() {
       running = false;
+      unsubscribeAnyDone?.();
+      unsubscribeAnyDone = null;
+      // A manager delete after stop must not refresh the status over 'Stopped'.
+      mgr.onDataChanged = undefined;
       if (timer) {
         clearInterval(timer);
         timer = null;
