@@ -51,7 +51,7 @@
 
 import type { ApiState } from './api.js';
 import { BboxWrap, createResolveCtxForBox } from './bbox.js';
-import type { Grib2Grid } from './grib2.js';
+import { type Grib2Grid, locateGridCell } from './grib2.js';
 import { GridSeries, TimeDependence, bracketIndex, gribSeriesDefinedAt, gribSubsetSeries } from './gribcurrents.js';
 import { KNOTS_TO_MS } from './predict.js';
 import { CtxLayer, claimAt, stationReachKm } from './resolve.js';
@@ -403,9 +403,6 @@ export function abortError(): Error {
  * {@link S100BudgetError} when nodes x steps exceeds the budget (before any
  * sampling) and `AbortError` when `opts.signal` aborts.
  */
-/** See `claimLons` in sampleS111Grid. */
-const CLAIM_NUDGE_DEG = 1e-12;
-
 export async function sampleS111Grid(state: ApiState, req: S100SampleRequest, opts: S100SampleOptions = {}): Promise<S111Data> {
   const budget = opts.budget ?? S100_DEFAULT_BUDGET;
   const yieldMs = opts.yieldMs ?? S100_DEFAULT_YIELD_MS;
@@ -514,11 +511,8 @@ export async function sampleS111Grid(state: ApiState, req: S100SampleRequest, op
 
     // Longitude each column is claimed at (priority resolution works in the normalised frame). Normalising a native
     // node's longitude can land a float's width west of lon0, where locateGridCell wraps to ~360 and refuses the
-    // node although it is a stored column. Every node is therefore claimed CLAIM_NUDGE_DEG east of its normalised
-    // longitude, whichever grid is planned: a node's claim must be the same in every plan (ownership gives each node and
-    // time exactly one owner), so the nudge cannot depend on this grid. 1e-12 degrees (~0.1 micrometre) clears the
-    // float error (~1e-13) and stays inside locateGridCell's east-edge tolerance (1e-9 cells) for di >= 1e-3.
-    const claimLons = Float64Array.from(plan.lons, (lon) => lon + CLAIM_NUDGE_DEG);
+    // node although it is a stored column: nudge such a column inside the grid (1e-9 degrees, ~0.1 mm).
+    const claimLons = Float64Array.from(plan.lons, (lon) => (locateGridCell(g, lat(0), lon) ? lon : lon + 1e-9));
 
     const ownByKey = new Map<string, Uint8Array>();
     const td: TimeDependence = { timeDependent: false };
