@@ -709,7 +709,7 @@ function pluginConstructor(app: any) {
 
 /** What was agreed with the charts provider (tidal-currents#19); carried on every S-100 operation as `x-decisions`. */
 const S100_DECISIONS = [
-  'Transport: the charts provider reads the in-process PropertyValue `tidalCurrentsS100` (`{ apiVersion, coverage(), s111(), s104() }`), which returns the same answers as these routes. HTTP stays for other clients and tests.',
+  'Transport: the charts provider reads the in-process PropertyValue `tidalCurrentsS100` (`{ apiVersion, coverage() }` today; `s111()` and `s104()` are added with those endpoints, which are drafts), which returns the same answers as these routes. HTTP stays for other clients and tests.',
   'Files: grid and station data are separate files (one dataCodingFormat per file), as /coverage `files[]` splits them. The provider keys datasets by FILE NAME: every file answer must carry a distinct file name (see `Content-Disposition` on /s111 and /s104; `fileName` in the in-process answer).',
   "Time axes: instances with different time steps (GRIB 1 h, UTCEF 30 min) in one file, and an instance that is FILL at a step where another has data, are fine for the provider's reader.",
   'Bounds: a file whose box crosses +-180 states ISO 19115 bounds, west > east within -180..180 (as /coverage reports them). @dirkwa/s-100 1.4.1 writes that, root bounds included.',
