@@ -49,7 +49,7 @@ import type { ApiState, DatasetVersion, Req, Res } from './api.js';
 import { BboxWrap, createResolveCtxForBox, normalizeLon, parseBboxWrap } from './bbox.js';
 import type { CoverageBboxDto, CoverageDepthDto, CoverageDto, CoverageFileDto, CoverageSourceDto } from './currentsS100Api.js';
 import { RESERVED_SOURCE_ID } from './catalogTypes.js';
-import { GridSeries, gribSubsetSeries } from './gribcurrents.js';
+import { GribCurrentsData, GridSeries } from './gribcurrents.js';
 import { isVectorCapable } from './predict.js';
 import { CtxLayer, ResolveCtx, stationReachKm } from './resolve.js';
 import { S100_DEFAULT_BUDGET, S100_MAX_STEPS, gridHasValueInBox, gridNodesInBox } from './s100Sample.js';
@@ -415,7 +415,35 @@ function currentSources(state: ApiState, ctx: ResolveCtx, box: BboxWrap): Source
   };
 
   const order: Array<() => void> = [];
-  const subsetOf = new Map<string, GridSeries[]>();
+  const ownOf = new Map<string, GridSeries | undefined>();
+  /**
+   * The series of one file on one grid, as `gribSubsetSeries` would build it (same per-time dedup, same order) but
+   * sharing the grid's canonical cell mask instead of rebuilding a grid-wide one per file. The coverage path reads
+   * the mask only as the `gridHasValueInBox` pre-filter (bit 0, a superset over every slot), so the canonical one is
+   * exact enough; extents and node counts come from `grid`. Memoised per (file, grid) for this request.
+   */
+  const ownSeries = (data: GribCurrentsData, file: string, grid: GridSeries['grid']): GridSeries | undefined => {
+    const key = `${file}\0${data.series.findIndex((c) => c.grid === grid)}`;
+    if (ownOf.has(key)) return ownOf.get(key);
+    let own: GridSeries | undefined;
+    const canon = data.series.find((c) => c.grid === grid);
+    const raw = canon ? canon.raw.filter((slot) => slot.file === file) : [];
+    if (canon && raw.length > 0) {
+      if (raw.length === canon.raw.length) own = canon;
+      else {
+        const ranked = raw
+          .slice()
+          .sort(
+            (a, b) => a.time - b.time || a.depth - b.depth || b.refTime - a.refTime || (a.file < b.file ? 1 : a.file > b.file ? -1 : 0),
+          );
+        const slots: GridSeries['slots'] = [];
+        for (const sl of ranked) if (slots.length === 0 || slots[slots.length - 1].time !== sl.time) slots.push(sl);
+        own = { grid, files: [file], slots, raw, cellMask: canon.cellMask };
+      }
+    }
+    ownOf.set(key, own);
+    return own;
+  };
   for (const layer of ctx.layers) {
     // A reserved-id harmonic layer is still the one legacy source (the resolver keeps only the first harmonic layer): it is
     // listed under the label the sampler uses (legacyHarmonicLabel), not under the reserved id.
@@ -435,11 +463,9 @@ function currentSources(state: ApiState, ctx: ResolveCtx, box: BboxWrap): Source
         for (const file of series.files) {
           const id = datasetOfFile('grib2', file);
           if (stackIndex.has(id)) continue;
-          // Cost note: gribSubsetSeries rebuilds the cell mask of this file, once per unowned file per request. This branch is
-          // only reached without a dataset stack, or in the (at most 5 s) rank-refresh window, so it is not cached.
-          let subset = subsetOf.get(file);
-          if (!subset) subsetOf.set(file, (subset = gribSubsetSeries(ctx.grib!, new Set([file]))));
-          const own = subset.find((s) => s.grid === series.grid);
+          // The subset is built without a new cell mask (see ownSeries): this branch is only reached without a dataset
+          // stack, or in the (at most 5 s) rank-refresh window, so it is not cached beyond this request.
+          const own = ownSeries(ctx.grib!, file, series.grid);
           if (!own) continue;
           const d = draftOf(id);
           d.parts.push({ series: own, slots: own.slots });

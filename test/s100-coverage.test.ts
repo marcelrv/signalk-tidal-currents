@@ -21,7 +21,7 @@ import { ApiState, DatasetVersion, handleCoverage, registerS100Routes, stationRe
 import { BboxWrap, createResolveCtxForBox, parseBboxWrap } from '../dist/bbox.js';
 import { CurrentsApiError, createCurrentsApi } from '../dist/currentsApi.js';
 import { CoverageDto, CoverageSourceDto, createS100Api } from '../dist/currentsS100Api.js';
-import { createGribSource } from '../dist/gribcurrents.js';
+import { createGribSource, gribBuildCounts } from '../dist/gribcurrents.js';
 import { findHarmonicFiles, loadHarmonicsDir } from '../dist/harmonics.js';
 import { pluginConstructor, s100OpenApi } from '../dist/index.js';
 import { isVectorCapable } from '../dist/predict.js';
@@ -175,6 +175,19 @@ test('coverage: orphan ids, the legacy harmonic source and type-rank fallback da
     '5,53,5.5,53.5',
   );
   assert.deepEqual(ids(reversed), ['utcef:u.utcef', 'grib:a.grb2']);
+});
+
+test('coverage: unstacked files of one grid share its cell mask (no series rebuilt per file)', async () => {
+  const state = stateOf({ grib: { 'a.grb2': A([0, 1, 2]), 'b.grb2': A([3, 4]), 'c.grb2': A([5]) } });
+  const first = await cover(state, '5,53,5.5,53.5');
+  assert.deepEqual(new Set(ids(first)), new Set(['grib:a.grb2', 'grib:b.grb2', 'grib:c.grb2']));
+  const before = gribBuildCounts.series;
+  const again = await cover(state, '5,53,5.5,53.5');
+  assert.equal(gribBuildCounts.series, before, 'the per-file subsets are not built with makeSeries (no grid-wide cell mask each)');
+  assert.deepEqual(
+    again.sources.map((x: any) => [x.id, x.time]),
+    first.sources.map((x: any) => [x.id, x.time]),
+  );
 });
 
 // ── 2. Box filtering ──
@@ -1209,7 +1222,9 @@ test('openapi: /s111 and /s104 are drafts with the agreed parameters and respons
   assert.doesNotMatch(draft.paths['/s104'].get.responses['400'].description, /step/);
   assert.match(draft.paths['/s111'].get.responses['400'].description, /step/);
   const cov = spec.paths['/coverage'].get;
-  assert.deepEqual(Object.keys(cov.responses).sort(), ['200', '400', '500', '503'], 'no 304 on /coverage');
+  assert.deepEqual(Object.keys(cov.responses).sort(), ['200', '304', '400', '500', '503'], '304 is documented as host-produced only');
+  assert.match(cov.responses['304'].description, /host HTTP layer/);
+  assert.equal(cov.responses['304'].content, undefined);
   assert.equal(cov['x-status'], 'implemented');
   assert.match(cov.description, /router-data#29/);
   for (const d of ['msl', 'lat', 'mllw', 'model_native', 'chs_cd', 'igld85', 'lwd', 'raw', 'model_mdt', 'tide_model_grid'])
