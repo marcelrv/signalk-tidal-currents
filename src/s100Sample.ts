@@ -51,7 +51,7 @@
 
 import type { ApiState } from './api.js';
 import { BboxWrap, createResolveCtxForBox } from './bbox.js';
-import type { Grib2Grid } from './grib2.js';
+import { type Grib2Grid, locateGridCell } from './grib2.js';
 import { GridSeries, TimeDependence, bracketIndex, gribSeriesDefinedAt, gribSubsetSeries } from './gribcurrents.js';
 import { KNOTS_TO_MS } from './predict.js';
 import { CtxLayer, claimAt, stationReachKm } from './resolve.js';
@@ -499,13 +499,21 @@ export async function sampleS111Grid(state: ApiState, req: S100SampleRequest, op
     for (let r = 0; r < plan.rows; r++) {
       const la = lat(r);
       for (let c = 0; c < cols; c++) {
-        if (gribSeriesDefinedAt(series, la, plan.lons[c])) sea[r * cols + c] = 1;
+        // The node's own stored column `k` fixes its longitude in the grid's own frame (lon0 + k*di): locateGridCell
+        // then lands exactly on column k. The normalised output longitude `lons[c]` can sit a float's width west of
+        // lon0 (359.8 -> -0.20000000000004547) and wrap the offset to ~360, rejecting a node coverage lists.
+        if (gribSeriesDefinedAt(series, la, g.lon0 + plan.ks[c] * g.di)) sea[r * cols + c] = 1;
         if (++work >= CHUNK_NODES) {
           work = 0;
           await turn(false);
         }
       }
     }
+
+    // Longitude each column is claimed at (priority resolution works in the normalised frame). Normalising a native
+    // node's longitude can land a float's width west of lon0, where locateGridCell wraps to ~360 and refuses the
+    // node although it is a stored column: nudge such a column inside the grid (1e-9 degrees, ~0.1 mm).
+    const claimLons = Float64Array.from(plan.lons, (lon) => (locateGridCell(g, lat(0), lon) ? lon : lon + 1e-9));
 
     let datasetId = layer.datasetId;
     const ownByKey = new Map<string, Uint8Array>();
@@ -535,7 +543,7 @@ export async function sampleS111Grid(state: ApiState, req: S100SampleRequest, op
               continue;
             }
             td.timeDependent = false;
-            const claim = claimAt(ctx, la, plan.lons[c], t, td);
+            const claim = claimAt(ctx, la, claimLons[c], t, td);
             own[n] = td.timeDependent ? OWN_TD : matches(claim) ? OWN_YES : OWN_NO;
             if (++claimed >= CHUNK_NODES) {
               claimed = 0;
@@ -574,7 +582,7 @@ export async function sampleS111Grid(state: ApiState, req: S100SampleRequest, op
           if (o === OWN_NO) continue;
           if (o === OWN_TD) {
             td.timeDependent = false;
-            o = matches(claimAt(ctx, la, plan.lons[c], t, td)) ? OWN_YES : OWN_NO;
+            o = matches(claimAt(ctx, la, claimLons[c], t, td)) ? OWN_YES : OWN_NO;
             if (o === OWN_NO) continue;
           }
           const idx = rowBase + plan.ks[c];

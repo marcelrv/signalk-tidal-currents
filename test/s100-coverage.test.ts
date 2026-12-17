@@ -1692,6 +1692,21 @@ test('coverage: a node whose own stored values are NaN is not listed even when a
   assert.deepEqual(await listedAndSampled(state, '4.95,52.85,5.15,52.95', 'A'), [true, true]);
 });
 
+test('coverage: a non-global grid with lon0 359.8 is listed and sampled at its first native node near the western edge', async () => {
+  // Nodes at lon 359.8, 359.9, 0, 0.1, 0.2; the box holds only the first one (-0.2), lat 0.
+  const state = stateOf({
+    grib: { 'w.grb2': series(-0.2, 359.8, 0.1, 5, [0, 1, 2]) },
+    stack: [{ id: 'W', type: 'grib2', files: ['w.grb2'] }],
+  });
+  const b = '-0.21,-0.01,-0.19,0.01';
+  assert.deepEqual(await listedAndSampled(state, b, 'W'), [true, true]);
+  const out = await sampleS111Grid(state, { box: box(b), start: T0, end: T0 + HOUR });
+  assert.ok(
+    out.values.some((v) => v.speeds.some((row) => Array.from(row).some((sp) => Number.isFinite(sp)))),
+    'the merged mode writes the native value too',
+  );
+});
+
 /** Like `masked`, but `uOk` / `vOk` may differ per slot (hour index): a node can have u in one slot and v in another. */
 const maskedPerSlot = (
   hours: number[],
