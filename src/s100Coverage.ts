@@ -195,24 +195,34 @@ function ownsPair(dir: string, files: ReadonlySet<string> | undefined, loaded: {
   return owned.has(rel(loaded.harmonic)) && owned.has(rel(loaded.idx));
 }
 
-function statSig(dir: string, rel: string): string {
-  try {
-    const st = fs.statSync(path.isAbsolute(rel) ? rel : path.join(dir, rel));
-    return `${rel}:${st.size}:${st.mtimeMs}`;
-  } catch {
-    return `${rel}:gone`;
+/** One stat per file per request: the ETag and `lastUpdated` of every source read the same observation. */
+type StatMemo = Map<string, { size: number; mtimeMs: number } | null>;
+
+function statOf(memo: StatMemo, dir: string, rel: string): { size: number; mtimeMs: number } | null {
+  const abs = path.isAbsolute(rel) ? rel : path.join(dir, rel);
+  let st = memo.get(abs);
+  if (st === undefined) {
+    try {
+      const x = fs.statSync(abs);
+      st = { size: x.size, mtimeMs: x.mtimeMs };
+    } catch {
+      st = null;
+    }
+    memo.set(abs, st);
   }
+  return st;
 }
 
-function mtimeMax(dir: string, files: readonly string[]): number | null {
+function statSig(i: Ident, rel: string): string {
+  const st = statOf(i.stats, i.dir, rel);
+  return st ? `${rel}:${st.size}:${st.mtimeMs}` : `${rel}:gone`;
+}
+
+function mtimeMax(i: Ident): number | null {
   let max: number | null = null;
-  for (const f of files) {
-    try {
-      const m = fs.statSync(path.isAbsolute(f) ? f : path.join(dir, f)).mtimeMs;
-      if (max === null || m > max) max = m;
-    } catch {
-      /* a file gone since the load: no time from it */
-    }
+  for (const f of i.files) {
+    const m = statOf(i.stats, i.dir, f)?.mtimeMs; // a file gone since the load: no time from it
+    if (m !== undefined && (max === null || m > max)) max = m;
   }
   return max;
 }
@@ -223,6 +233,8 @@ interface Ident {
   dir: string;
   files: readonly string[];
   version: DatasetVersion | undefined;
+  /** The request's stat memo (shared by every source of one answer). */
+  stats: StatMemo;
 }
 
 /** Expected shapes of the manifest fields: a timestamp that parses, a hex sha256. Anything else is not passed through. */
@@ -250,7 +262,7 @@ function sourceEtag(i: Ident, dto: Omit<CoverageSourceDto, 'rank' | 'etag'>): st
     v?.cycle ?? '',
     v?.downloadedAt ?? '',
     v?.sha256 ?? '',
-    ...[...i.files].sort().map((f) => statSig(i.dir, f)),
+    ...[...i.files].sort().map((f) => statSig(i, f)),
     JSON.stringify([dto.kind, dto.layout, dto.extent, dto.resolution, dto.depth ?? null, dto.time]),
   ];
   return `"s-${sha(parts.join('\n'))}"`;
@@ -259,7 +271,7 @@ function sourceEtag(i: Ident, dto: Omit<CoverageSourceDto, 'rank' | 'etag'>): st
 function lastUpdated(i: Ident): string | null {
   const t = isTimestamp(i.version?.downloadedAt) ? Date.parse(i.version.downloadedAt) : NaN;
   if (Number.isFinite(t)) return new Date(t).toISOString();
-  const m = mtimeMax(i.dir, i.files);
+  const m = mtimeMax(i);
   return m === null ? null : new Date(m).toISOString();
 }
 
@@ -304,6 +316,7 @@ interface GridPiece {
 const unselectable = (id: string | undefined): boolean => id !== undefined && RESERVED_SOURCE_ID.test(id) && !id.startsWith('orphan:');
 
 function currentSources(state: ApiState, ctx: ResolveCtx, box: BboxWrap): SourceOut[] {
+  const statMemo: StatMemo = new Map();
   const versions = state.datasetVersions?.();
   const out: SourceOut[] = [];
   const seen = new Set<string>();
@@ -489,7 +502,7 @@ function currentSources(state: ApiState, ctx: ResolveCtx, box: BboxWrap): Source
         seen.add(id);
         order.push(() => {
           const files = layer.datasetId !== undefined && layer.files ? new Set<string>(layer.files) : s.files;
-          const ident: Ident = { id, dir: ctx.utcef!.dir, files: [...files], version: versions?.get(id) };
+          const ident: Ident = { id, dir: ctx.utcef!.dir, files: [...files], version: versions?.get(id), stats: statMemo };
           const dto = stationsDto(id, s, ident);
           if (dto) out.push({ dto, ident });
         });
@@ -517,6 +530,7 @@ function currentSources(state: ApiState, ctx: ResolveCtx, box: BboxWrap): Source
           // The manifest's version describes the install's files: only when they are the loaded pair (a hand-dropped
           // pair that outranked the install is not that version).
           version: loaded && ownsPair(ctx.harmonics!.sourceDir, owner?.files, loaded) ? versions?.get(id) : undefined,
+          stats: statMemo,
         };
         const dto = stationsDto(id, { arcs, south, north, inBox }, ident);
         if (dto) out.push({ dto, ident });
@@ -530,7 +544,7 @@ function currentSources(state: ApiState, ctx: ResolveCtx, box: BboxWrap): Source
    * A caller selects a depth with the sampler's `depth` parameter.
    */
   const gribSources = (d: Draft): SourceOut[] => {
-    const ident: Ident = { id: d.id, dir: ctx.grib!.dir, files: [...d.files], version: versions?.get(d.id) };
+    const ident: Ident = { id: d.id, dir: ctx.grib!.dir, files: [...d.files], version: versions?.get(d.id), stats: statMemo };
     const byDepth = new Map<number, GridPiece[]>();
     for (const { series, slots } of d.parts) {
       const here = new Map<number, Slots>();
