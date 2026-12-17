@@ -94,6 +94,8 @@ export interface S100StationOptions {
   signal?: AbortSignal;
   now?: () => number;
   counters?: S100StationCounters;
+  /** Source of the answer arrays: `alloc(n)` returns a NaN-filled `Float32Array` of length `n`, valid until the caller releases its lease (see `s100Pool.ts`). Default: a fresh array. Never called in probe mode. */
+  alloc?: (n: number) => Float32Array;
 }
 
 type Item = UtcefCurrentStation | IdxStation;
@@ -268,8 +270,9 @@ async function sampleStations(
   // A probe only needs the times; it writes no answer arrays.
   const times = Array.from({ length: steps }, (_, i) => start + i * stepMs);
   // ONE buffer per quantity and instance (views per step): big buffers are returned to the OS when freed, many small ones are not.
-  const allSp = groups.map((g) => new Float32Array(probe ? 0 : g.ranks.length * steps).fill(NaN));
-  const allDi = groups.map((g) => new Float32Array(probe ? 0 : g.ranks.length * steps).fill(NaN));
+  const allocAnswer = opts.alloc ?? ((n: number) => new Float32Array(n).fill(NaN));
+  const allSp = groups.map((g) => (probe ? new Float32Array(0) : allocAnswer(g.ranks.length * steps)));
+  const allDi = groups.map((g) => (probe ? new Float32Array(0) : allocAnswer(g.ranks.length * steps)));
   const speeds = groups.map(() => [] as Float32Array[]);
   const directions = groups.map(() => [] as Float32Array[]);
   const any = groups.map(() => false);

@@ -165,6 +165,12 @@ stride?, depth?}, {budget?, yieldMs?, signal?, now?, counters?})` → `S111Data`
   only offered when its probe finds a value; when the smallest fitting
   stride/end holds none it goes to `bound` and no further candidate is searched; yields via `setImmediate` between steps, aborts with
   `AbortError`.
+- `src/s100Pool.ts` — `createAnswerPool({idleMs?, maxFloats?, minFloats?, schedule?})`: ONE reused `Float32Array`
+  slab handing the samplers' answer arrays (`alloc` option of both samplers: `alloc(n)` = NaN-filled array of length n,
+  valid until the lease is released; default a fresh array, never called by probes) to ONE lease at a time (a second
+  `lease()` throws), so repeated 10-30 MB allocations don't ratchet glibc's mmap threshold. Overflow gets a standalone
+  array; on release the slab grows (power of two, 1 Mi..`maxFloats`) for the next lease; dropped after `idleMs` (60 s,
+  unref'd timer, none while idle/unused). Imported only by the `/s111` module, never at plugin start.
 - `src/s100SampleStations.ts` — `sampleS111Stations(state, {box, start, end,
 stepMs?, source?}, opts)` → `S111Data` with `layout: 'stations'` (4b): one
   instance per UTCEF dataset plus one for the legacy stations that have a

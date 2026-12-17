@@ -21,6 +21,7 @@ import { resolveBuildCounts } from '../dist/resolve.js';
 import { S100BudgetError, S100RequestError, S100_MAX_STEPS } from '../dist/s100Sample.js';
 import { sampleS111Grid } from '../dist/s100Sample.js';
 import { S100StationCounters, sampleS111Stations } from '../dist/s100SampleStations.js';
+import { createAnswerPool } from '../dist/s100Pool.js';
 import { S111Data } from '../dist/s100Types.js';
 import { createUtcefSource } from '../dist/utcef.js';
 import { HOUR, T0, UtcefStationSpec, gribDirOf, rect, uvFields, writeUtcefDir } from './grid-testutil.js';
@@ -514,4 +515,24 @@ test('budget: an abort that arrives while a suggestion is verified rejects with 
     ),
     (e: Error) => e.name === 'AbortError',
   );
+});
+
+test('alloc from an answer pool: station output identical to the default, no standalone allocs on a reused slab', async () => {
+  const state = utcefState({ 'a.utcef': SPECS, 'b.utcef': [['B1', 54.6, 5.2]] });
+  state.datasetRank = () => [
+    { id: 'A', type: 'utcef', files: ['a.utcef'] },
+    { id: 'B', type: 'utcef', files: ['b.utcef'] },
+  ];
+  const req = { box: box('5,53,5.5,55'), ...WIN };
+  const plain = await sampleS111Stations(state, req);
+  const pool = createAnswerPool({ schedule: () => ({ cancel() {} }) });
+  let lease = pool.lease();
+  assert.deepEqual({ ...(await sampleS111Stations(state, req, { alloc: lease.alloc })), issued: 0 }, { ...plain, issued: 0 });
+  lease.release();
+  const before = pool.stats().standaloneAllocs;
+  assert.ok(before > 0 && pool.stats().capacity > 0);
+  lease = pool.lease();
+  assert.deepEqual({ ...(await sampleS111Stations(state, req, { alloc: lease.alloc })), issued: 0 }, { ...plain, issued: 0 });
+  assert.equal(pool.stats().standaloneAllocs, before);
+  lease.release();
 });

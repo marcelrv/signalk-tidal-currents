@@ -211,6 +211,12 @@ export interface S100SampleOptions {
   now?: () => number;
   /** Out-parameter: filled with the work counters (for tests and diagnostics). */
   counters?: S100SampleCounters;
+  /**
+   * Source of the ANSWER arrays (the big per-plan speed and direction buffers). `alloc(n)` returns a `Float32Array`
+   * of exactly length `n` filled with NaN, valid until the caller releases its lease (see `s100Pool.ts`). Default:
+   * a fresh `new Float32Array(n).fill(NaN)`. Never called in probe mode.
+   */
+  alloc?: (n: number) => Float32Array;
 }
 
 // ── Planning ──
@@ -470,6 +476,7 @@ async function sampleGrid(state: ApiState, req: S100SampleRequest, opts: S100Sam
   const budget = opts.budget ?? S100_DEFAULT_BUDGET;
   const yieldMs = opts.yieldMs ?? S100_DEFAULT_YIELD_MS;
   const now = opts.now ?? (() => performance.now());
+  const answerAlloc = opts.alloc ?? ((n: number) => new Float32Array(n).fill(NaN));
   const stride = req.stride ?? 1;
   const source = req.source ?? 'merged';
   const { box, start, end } = req;
@@ -637,8 +644,8 @@ async function sampleGrid(state: ApiState, req: S100SampleRequest, opts: S100Sam
     }
     const groups = new Map<string, Group>();
     // ONE buffer per quantity (views per step): big buffers are returned to the OS when freed, many small ones are not.
-    const allSp = new Float32Array(probe ? 0 : nodes * plan.slotIdx.length).fill(NaN);
-    const allDi = new Float32Array(probe ? 0 : nodes * plan.slotIdx.length).fill(NaN);
+    const allSp = probe ? new Float32Array(0) : answerAlloc(nodes * plan.slotIdx.length);
+    const allDi = probe ? new Float32Array(0) : answerAlloc(nodes * plan.slotIdx.length);
     let stepNo = 0;
     for (const si of plan.slotIdx) {
       let slotAny = false;

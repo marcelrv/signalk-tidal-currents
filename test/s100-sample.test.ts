@@ -16,6 +16,7 @@ import { BboxWrap, parseBboxWrap } from '../dist/bbox.js';
 import { createGribSource } from '../dist/gribcurrents.js';
 import { S100BudgetError, S100RequestError, S100SampleCounters, S100_MAX_STEPS, sampleS111Grid } from '../dist/s100Sample.js';
 import { S100Instance, S111Data, instanceNodes } from '../dist/s100Types.js';
+import { createAnswerPool } from '../dist/s100Pool.js';
 import { createUtcefSource } from '../dist/utcef.js';
 import { EncodeField } from './grib2-testutil.js';
 import { HOUR, T0, fld, gribDirOf, uvFields, writeUtcefDir } from './grid-testutil.js';
@@ -1088,4 +1089,31 @@ test('budget: an abort that arrives while a suggestion is verified rejects with 
     ),
     (e: Error) => e.name === 'AbortError',
   );
+});
+
+test('alloc from an answer pool: output identical to the default (NaN positions included), no standalone allocs', async () => {
+  const files = {
+    'fine.grb2': series(52.9, 4.9, 0.1, 7, [0, 1, 2], ramp(7, 0.3, 0.02), ramp(7, 0.1, 0.01)),
+    'coarse.grb2': series(52.0, 4.0, 0.5, 9, [0, 1, 2], ramp(9, 1, 0.1), ramp(9, 0.5, 0.05)),
+  };
+  const state = stateOf(files, [
+    { id: 'fine', files: ['fine.grb2'] },
+    { id: 'coarse', files: ['coarse.grb2'] },
+  ]);
+  const req = { box: box('4,52,8,56'), ...WIN };
+  const plain = await sampleS111Grid(state, req);
+  const pool = createAnswerPool({ schedule: () => ({ cancel() {} }) });
+  for (let round = 0; round < 2; round++) {
+    const lease = pool.lease();
+    const pooled = await sampleS111Grid(state, req, { alloc: lease.alloc });
+    assert.deepEqual({ ...pooled, issued: 0 }, { ...plain, issued: 0 });
+    assert.ok(pool.stats().standaloneAllocs > 0, 'the first round has no slab yet');
+    lease.release();
+  }
+  assert.ok(pool.stats().capacity > 0);
+  const before = pool.stats().standaloneAllocs;
+  const lease = pool.lease();
+  assert.deepEqual({ ...(await sampleS111Grid(state, req, { alloc: lease.alloc })), issued: 0 }, { ...plain, issued: 0 });
+  assert.equal(pool.stats().standaloneAllocs, before, 'a big enough slab serves every answer array');
+  lease.release();
 });
