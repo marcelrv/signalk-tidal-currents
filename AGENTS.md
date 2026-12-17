@@ -218,6 +218,15 @@ stepMs?, source?}, opts)` → `S111Data` with `layout: 'stations'` (4b): one
   only (a window the caller did not give stays out of the hash: stable hour to hour); `ifNoneMatch(header, etag)` =
   RFC 9110 weak comparison (lists, `*`, quoted commas, malformed ignored); `s111Issued(contributors, startMs)` = newest
   loaded mtime / manifest `downloadedAt`.
+- `src/s100Queue.ts` — `createGenerationQueue<T,U>({maxQueued=4, fanOut, dispose, now?})`
+  → `run(key, job({signal, alias}), {signal?})`, `stats()`. One job at a time, FIFO
+  of `maxQueued` WAITING distinct entries, then `QueueFullError` (`retryAfterSec`:
+  last job duration × (waiting+1), 1..60 s, 5 s before any job). Same key (or an
+  `alias`) joins the entry (never counts, `job` not called). Per-waiter abort
+  rejects only that waiter; the last one leaving drops a queued entry or aborts the
+  running job's signal (its keys are released at once; the slot stays busy until the
+  job settles; a late result is only `dispose`d). `fanOut` runs per waiter on
+  resolve, then `dispose` once. Generic, no timers, no module state.
 - `src/s100Writer.ts` + `src/s100WriterChild.ts` (+ `s100WriterProtocol.ts`:
   message types, file names, segment order; importable without running the
   child) — S-111/S-104 file writer. **Serve with the stream form**:
