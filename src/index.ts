@@ -87,7 +87,9 @@ const DEFAULTS: Config = {
 /* eslint-disable @typescript-eslint/no-explicit-any */
 /** Manifest installs that have the fields the readers rely on (the file is hand-editable: a null or half-written entry is skipped, not a 500). */
 function wellFormedInstalls(manifestPath: string): ManifestInstall[] {
-  return readManifest(manifestPath).installs.filter((i) => !!i && typeof i.id === 'string' && Array.isArray(i.files));
+  return readManifest(manifestPath).installs.filter(
+    (i) => !!i && typeof i.id === 'string' && Array.isArray(i.files) && i.files.every((f) => typeof f === 'string' && f.length > 0),
+  );
 }
 
 function defaultDataDir(app: any): string {
@@ -1363,7 +1365,7 @@ const openApiSpec = {
               schema: {
                 type: 'object',
                 description: 'At least one of the two fields.',
-                minProperties: 1,
+                anyOf: [{ required: ['intervalHours'] }, { required: ['includeWaterLevel'] }],
                 properties: {
                   intervalHours: { type: 'integer', enum: [...AUTO_DOWNLOAD_CHOICES], description: 'Hours between sweeps; 0 = off.' },
                   includeWaterLevel: { type: 'boolean', description: 'Include water-level datasets in the automatic downloads.' },

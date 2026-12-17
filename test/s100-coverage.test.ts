@@ -1577,7 +1577,8 @@ test('openapi: ids, per-depth entries, ISO step, the 413 body, servers and the m
   const ad = spec.paths['/settings/auto-download'].put.requestBody.content['application/json'].schema;
   // Either field alone is a valid body (includeWaterLevel from #24), so neither is required.
   assert.equal(ad.required, undefined);
-  assert.equal(ad.minProperties, 1);
+  assert.equal(ad.minProperties, undefined);
+  assert.deepEqual(ad.anyOf, [{ required: ['intervalHours'] }, { required: ['includeWaterLevel'] }]);
   assert.equal(ad.properties.includeWaterLevel.type, 'boolean');
   assert.ok(ad.properties.intervalHours.enum.includes(0), 'off is a valid interval');
   // The dumped file is in sync.
@@ -1850,6 +1851,44 @@ test('plugin: a null or malformed manifest entry does not break /coverage (200, 
       r.body.sources.map((x: any) => x.id),
       ['good'],
     );
+  } finally {
+    plugin.stop();
+  }
+});
+
+test('plugin: a harmonic install with non-string files is skipped, the loaded pair is still described', async () => {
+  const dataDir = fs.mkdtempSync(path.join(ROOT, 'plugin-badfiles-'));
+  for (const f of ['HARMONIC', 'HARMONIC.IDX']) fs.copyFileSync(path.join(FIXTURES, f), path.join(dataDir, f));
+  fs.writeFileSync(
+    path.join(dataDir, 'install-manifest.json'),
+    JSON.stringify({ manifest_version: 1, installs: [{ id: 'H', type: 'harmonic', files: [null] }] }),
+  );
+  const plugin = pluginConstructor({ setPluginStatus: () => {}, setPluginError: () => {}, handleMessage: () => {} });
+  const handlers = new Map<string, (req: any, res: any) => void>();
+  const reg = (m: string) => (p: string, h: (req: any, res: any) => void) => void handlers.set(`${m} ${p}`, h);
+  const group = { get: reg('GET'), post: reg('POST'), put: reg('PUT'), delete: reg('DELETE') };
+  plugin.registerWithRouter({ ...group, access: () => group } as any);
+  plugin.start({ dataDir, publishDelta: false, catalogUrl: 'http://127.0.0.1:9/catalog.json' });
+  try {
+    const r = await new Promise<Captured>((resolve) => {
+      let code = 200;
+      const res = {
+        status(c: number) {
+          code = c;
+          return res;
+        },
+        json(body: unknown) {
+          resolve({ code, body: JSON.parse(JSON.stringify(body)) });
+        },
+      };
+      handlers.get('GET /coverage')!({ params: {}, query: { bbox: '5,53,5.5,53.5' }, body: undefined }, res);
+    });
+    assert.equal(r.code, 200, JSON.stringify(r.body));
+    assert.deepEqual(
+      r.body.sources.map((x: any) => x.id),
+      [LEGACY_HARMONIC_ID],
+    );
+    assert.equal(r.body.sources[0].version, undefined);
   } finally {
     plugin.stop();
   }
