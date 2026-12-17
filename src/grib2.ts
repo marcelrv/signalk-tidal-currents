@@ -625,7 +625,12 @@ export function locateGridCell(grid: Grib2Grid, lat: number, lon: number, out?: 
   if (!Number.isFinite(fy) || fy < -1e-9 || fy > grid.nj - 1 + 1e-9) return null;
   let fx = (((lon - grid.lon0) % 360) + 360) % 360;
   fx /= grid.di;
-  if (fx > grid.ni - 1 + 1e-9 && !grid.globalLon) return null;
+  if (fx > grid.ni - 1 + 1e-9 && !grid.globalLon) {
+    // A node normalised a float's width west of lon0 (359.8 -> -0.2000000000000455) wraps to just under the full
+    // circle: it is the west-edge column, within the same 1e-9 cell tolerance fy gets.
+    if (360 / grid.di - fx < 1e-9) fx = 0;
+    else return null;
+  }
 
   const j0 = Math.min(grid.nj - 1, Math.max(0, Math.floor(fy)));
   const j1 = Math.min(grid.nj - 1, j0 + 1);
