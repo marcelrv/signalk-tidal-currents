@@ -876,10 +876,12 @@ const s100OpenApi = {
             description:
               'No body. Not produced by the plugin: it can only come from the host HTTP layer (the Express weak ETag) answering If-None-Match. Clients must not rely on it; the body `etag` is the contract.',
           },
-          '400': S100_ERROR_RESPONSE('Bad or repeated bbox, or a quantity other than current / waterLevel.'),
+          '400': S100_ERROR_RESPONSE(
+            'Bad or repeated bbox, or a quantity other than current / waterLevel. Only answered once current data is loaded: while none is, the same request gets 503.',
+          ),
           '500': S100_ERROR_RESPONSE('The coverage could not be computed. Fixed message `coverage unavailable`: no internal detail.'),
           '503': S100_ERROR_RESPONSE(
-            'The plugin is stopped, or no data is loaded at all (no GRIB, UTCEF or harmonic data). Fixed messages: no internal detail.',
+            'The plugin is stopped, or no data is loaded at all (no GRIB, UTCEF or harmonic data). Takes precedence over parameter validation: an invalid bbox or quantity gets 503 while no current data is loaded, and 400 once it is. Fixed messages: no internal detail.',
           ),
         },
       },

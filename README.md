@@ -426,6 +426,8 @@ interface TidalCurrentsS100ApiV1 {
   `180,-10,-180,10` is a 400. It reads metadata only and samples nothing. Errors reject
   with the same `Error` shape as `currentsApi` (`status`, `body`): 400 (bad
   box or quantity), 500 (could not be computed), 503 (stopped, or no data).
+  503 takes precedence over parameter validation: an invalid box or quantity
+  gets 503 while no current data is loaded, and 400 once data is loaded.
   The route exists on the plugin path only, not on `/signalk/v2/api/currents`.
   The OpenAPI draft is in [docs/s100-openapi.json](https://github.com/marcelrv/signalk-tidal-currents/blob/main/docs/s100-openapi.json).
 - No cost for users who do not use S-100: the handle is a tiny object created
