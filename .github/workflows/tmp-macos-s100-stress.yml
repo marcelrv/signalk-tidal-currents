@@ -30,12 +30,14 @@ jobs:
         shell: bash
         run: |
           set +e
+          # kill a process and everything below it (node --test runs the file in a child, which forks the writer child)
+          killtree() { for c in $(pgrep -P "$1"); do killtree "$c"; done; kill -9 "$1" 2>/dev/null; }
           fails=0
           for i in $(seq 1 40); do
             start=$(date +%s)
             node --test --test-reporter=tap dist-test/s100-writer.test.js > run.log 2>&1 &
             pid=$!
-            ( sleep 150 >/dev/null 2>&1; if kill -0 $pid 2>/dev/null; then echo "WATCHDOG: run $i still alive after 150 s"; ps -o pid,ppid,stat,etime,command -A | grep -i node | grep -v grep; kill -9 $pid; fi ) &
+            ( sleep 150 >/dev/null 2>&1; if kill -0 $pid 2>/dev/null; then echo "WATCHDOG: run $i still alive after 150 s"; ps -o pid,ppid,stat,etime,command -A | grep -i node | grep -v grep; killtree $pid; fi ) &
             wd=$!
             wait $pid; rc=$?
             kill $wd 2>/dev/null; wait $wd 2>/dev/null
@@ -51,7 +53,6 @@ jobs:
           set +e
           fails=0
           for i in 1 2 3; do
-            rc=0
             node --test --test-reporter=tap "dist-test/*.test.js" 2>&1 | tee full.log | grep -E "^ *not ok|still running|^# (tests|pass|fail|cancelled)"
             rc=${PIPESTATUS[0]}
             echo "full run $i rc=$rc"
