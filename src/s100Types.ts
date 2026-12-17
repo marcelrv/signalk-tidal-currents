@@ -20,7 +20,7 @@
 import { RESERVED_SOURCE_ID } from './catalogTypes.js';
 
 /**
- * Dataset id of the legacy (OpenCPN/XTide) harmonic stations when the stack has no harmonic entry: the one id
+ * Dataset id of the legacy (OpenCPN/XTide) harmonic stations when the stack has no harmonic entry or its first harmonic entry has a reserved id: the one id
  * `/coverage` lists and the station sampler labels (and accepts as `source=`) them with.
  */
 export const LEGACY_HARMONIC_ID = 'legacy:harmonic';

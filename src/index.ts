@@ -835,7 +835,7 @@ const s100OpenApi = {
           "is not listed), in the user priority order (`rank` is the position), with the dataset's full extent, native resolution, time range and " +
           'steps (ISO 8601 durations), depth, `nodesInBox`, version and ETag. A grid dataset whose slots have different depths is listed once per ' +
           'depth (same `id`, own `depth`, `time` (only the slots of that depth) and `nodesInBox`, filed in the matching `files[]` group): select a depth ' +
-          'with the `depth` parameter of /s111; `depth` is required only when more than one depth would contribute values to the /s111 response (a depth whose values are all shadowed does not count; the window and its bracketing slots, the last at or before start and the first at or after end, are considered, across all datasets); otherwise that single depth is returned. Only the shallowest complete level per valid time of a file ' +
+          "with the `depth` parameter of /s111; `depth` is required only when more than one depth would contribute values to the /s111 response (a depth whose values are all shadowed, or all land/NaN in the response, does not count: only depths that contribute values count; with an explicit `source=` there is no ownership step, all of that dataset's values in the window count; the window and its bracketing slots, the last at or before start and the first at or after end, are considered, across all datasets); otherwise that single depth is returned. Only the shallowest complete level per valid time of a file " +
           'is loaded, so a deeper entry lacks the times at which a shallower level exists (known limitation). ' +
           '`files[]` says how the sources split into files: S-111 by layout (grid, stations) and depth, S-104 by vertical datum; ' +
           'a source that cannot be served (`s104Eligible: false`) is in no file. Data coding format: 2 = regular grid, 1 = fixed stations. ' +
@@ -881,7 +881,7 @@ const s100OpenApi = {
           'split at +-180 gives two), each carrying the source id; layout=stations holds the station sources ' +
           '(UTCEF, legacy stations with a flood/ebb axis), one instance per dataset. `/coverage` says which of the two a caller needs. ' +
           'A value is written only where the instance source answers (as /vector decides), else FILL. Speed knots, direction degrees true toward. ' +
-          'One depth per file: the request is refused when more than one depth contributes values to the response (a depth whose values are all shadowed does not count; ' +
+          "One depth per file: the request is refused when more than one depth contributes values to the response (a depth whose values are all shadowed, or all land/NaN in the response, does not count: only depths that contribute values count; with an explicit `source=` there is no ownership step, all of that dataset's values in the window count; " +
           'the count spans all datasets in the response), unless `depth` selects one. Pass `depth` when two depths would contribute. ' +
           'Known limitation: a GRIB file with several depth levels loads only the shallowest complete level per valid time, so a deeper level at a time where a ' +
           'shallower one exists is not served (`/coverage` lists the deeper entry without that time). ' +
@@ -903,7 +903,7 @@ const s100OpenApi = {
             description:
               'Depth in metres below the surface (0 = surface), optional: select the depth of a /coverage entry (layout=grid). Only the slots of ' +
               'that depth are used, for the window and its bracketing times. Required (otherwise the request is refused) when more than one depth would ' +
-              'contribute values to the response; a depth whose values are all shadowed does not count, and the count spans all datasets in the response. ' +
+              "contribute values to the response; a depth whose values are all shadowed, or all land/NaN in the response, does not count (only depths that contribute values count), with an explicit `source=` there is no ownership step (all of that dataset's values in the window count), and the count spans all datasets in the response. " +
               'Only the levels the loader kept are served: per valid time and grid the shallowest complete level, so a deeper level at a time where a ' +
               'shallower one exists cannot be selected.',
           },
@@ -1052,7 +1052,7 @@ const s100OpenApi = {
             description:
               'The dataset id (catalog ids never start with `grib:`, `utcef:`, `orphan:` or `legacy:` and are never `merged`: that is the selector vocabulary). A current source id is usable as `source=` of /s111; a waterLevel source id (s104Eligible true) as `source=` of /s104. A manifest install id, `orphan:grib:<file>`, `orphan:utcef:<file>`, ' +
               '`grib:<file>` or `utcef:<file>` (files no stack entry owns; file = dataset-relative path), or `legacy:harmonic` (legacy ' +
-              'harmonic stations when the stack has no harmonic entry). /s111 accepts the GRIB ids with layout=grid and the UTCEF / harmonic ids with layout=stations. A grid dataset with several depths appears once per depth with the same id.',
+              'harmonic stations when the stack has no harmonic entry or its first harmonic entry has a reserved id). /s111 accepts the GRIB ids with layout=grid and the UTCEF / harmonic ids with layout=stations. A grid dataset with several depths appears once per depth with the same id.',
           },
           rank: {
             type: 'integer',

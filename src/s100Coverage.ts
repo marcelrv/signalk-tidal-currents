@@ -21,7 +21,7 @@
  * as `datasetIdOfClaim` does; a dataset is never listed twice (but see depth). Ids are the vocabulary of the
  * samplers' `source=`, each sampler accepting its own kind: `sampleS111Grid` the stack ids of GRIB datasets and
  * `grib:<file>`; `sampleS111Stations` the stack ids of UTCEF / harmonic datasets, `utcef:<file>` and
- * `legacy:harmonic` (`LEGACY_HARMONIC_ID`, the legacy stations when the stack has no harmonic entry). File =
+ * `legacy:harmonic` (`LEGACY_HARMONIC_ID`, the legacy stations when the stack has no harmonic entry or its first harmonic entry has a reserved id). File =
  * dataset-relative path. The legacy stations are one source, listed when vector-capable stations are inside the box.
  *
  * GRIB depth: a dataset's series are deduped per valid time (shallowest depth wins), so one time never mixes
