@@ -99,11 +99,13 @@ export interface CoverageOptions {
 const round6 = (x: number): number => Math.round(x * 1e6) / 1e6;
 /**
  * Outward rounding at 1e-6 degrees (west down, east up): a positive-width arc never shrinks or collapses when it is
- * rounded (stations at 179.9999996 and -179.9999996 are 8e-7 degrees apart, not the same meridian). A value within
- * 1e-10 of a 1e-6 step counts as on it, so 4.35 stays 4.35 whatever its binary form.
+ * rounded (stations at 179.9999996 and -179.9999996 are 8e-7 degrees apart, not the same meridian). Only float noise
+ * is forgiven: a value within a relative 1e-12 of a 1e-6 step counts as on it, so 4.35 and 0.1 + 0.2 stay 4.35 and 0.3
+ * whatever their binary form, while a real offset such as 4.00000000005 still rounds outward.
  */
-const floor6 = (x: number): number => Math.floor(x * 1e6 + 1e-4) / 1e6;
-const ceil6 = (x: number): number => Math.ceil(x * 1e6 - 1e-4) / 1e6;
+const noise6 = (y: number): number => Math.max(Math.abs(y), 1) * 1e-12;
+const floor6 = (x: number): number => Math.floor(x * 1e6 + noise6(x * 1e6)) / 1e6;
+const ceil6 = (x: number): number => Math.ceil(x * 1e6 - noise6(x * 1e6)) / 1e6;
 const mod360 = (x: number): number => ((x % 360) + 360) % 360;
 
 const sha = (s: string): string => crypto.createHash('sha1').update(s).digest('hex').slice(0, 16);
