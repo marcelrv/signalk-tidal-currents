@@ -83,13 +83,17 @@ export class S100RequestError extends Error {
 
 /**
  * What would fit the budget: a stride (smallest power of two) and/or a shorter window ending at `end` (epoch ms, start
- * unchanged). In `S100BudgetError.suggestion` every value is verified: a retry with it holds at least one value. In
- * `S100BudgetError.bound` the values only fit the budget and a retry would hold no values.
+ * unchanged). In `S100BudgetError.suggestion` every value is verified: it is only offered when its probe finds a value
+ * (and, without a depth selector, a single depth). In `S100BudgetError.bound` sits the smallest fitting value whose
+ * retry would hold no values (or be refused); no further candidate is searched then.
  */
 export interface S100Suggestion {
   /** Stations only: smallest power-of-two multiple of the requested step that fits the budget. */
   stepMs?: number;
-  /** Smallest power of two (> the requested stride) whose total fits the budget; absent when even the coarsest stride does not. */
+  /**
+   * Smallest power of two (> the requested stride) whose total fits the budget; absent when even the coarsest stride does not.
+   * Offered in `suggestion` only when a probe finds a value with it; otherwise it is in `bound` and no larger stride is tried.
+   */
   stride?: number;
   /** Latest end (epoch ms) of the window that fits the budget at the requested stride; absent when not even the first time step fits. */
   end?: number;
@@ -129,7 +133,7 @@ const boundNote = (b: S100Suggestion | undefined): string => {
   if (b?.stepMs) parts.push(`stepMs=${b.stepMs}`);
   if (b?.stride) parts.push(`stride=${b.stride}`);
   if (b?.end !== undefined) parts.push(`end=${new Date(b.end).toISOString()}`);
-  return parts.length ? ` (${parts.join(', ')} fits the budget but holds no values)` : '';
+  return parts.length ? ` (${parts.map((p) => `${p} fits the budget but holds no values`).join('; ')})` : '';
 };
 
 /**
@@ -646,7 +650,7 @@ async function sampleGrid(state: ApiState, req: S100SampleRequest, opts: S100Sam
       const sp = allSp.subarray(step * nodes, (step + 1) * nodes);
       const di = allDi.subarray(step * nodes, (step + 1) * nodes);
       let chunk = 0;
-      for (let r = 0; r < plan.rows; r++) {
+      slotNodes: for (let r = 0; r < plan.rows; r++) {
         const la = lat(r);
         const rowBase = (plan.j0 + r * plan.jStep) * g.ni;
         for (let c = 0; c < cols; c++) {
@@ -662,7 +666,15 @@ async function sampleGrid(state: ApiState, req: S100SampleRequest, opts: S100Sam
           const u = slot.u[idx];
           const v = slot.v[idx];
           if (Number.isNaN(u) || Number.isNaN(v)) continue;
-          if (probe) return true;
+          if (probe) {
+            // With a depth selector one value settles it. Without one the real run refuses a window that mixes depths, so
+            // note the depth of every slot that holds a value (its first value is enough) and stop at a second depth.
+            if (wantDepth !== undefined) return true;
+            depths.add(depthKey(slot.depth));
+            if (depths.size > 1) return false;
+            slotAny = true;
+            break slotNodes;
+          }
           const ms = Math.hypot(u, v);
           sp[n] = ms / KNOTS_TO_MS;
           di[n] = ms > 1e-6 ? (((Math.atan2(u, v) * RAD2DEG) % 360) + 360) % 360 : 0;
@@ -710,7 +722,7 @@ async function sampleGrid(state: ApiState, req: S100SampleRequest, opts: S100Sam
     }
   }
 
-  if (probe) return false;
+  if (probe) return depths.size > 0;
   if (instances.length === 0) throw new S100RequestError('no GRIB values inside the requested box and window');
   counters.claims = ctx.counters.claims;
   counters.layerProbes = ctx.counters.layerProbes;

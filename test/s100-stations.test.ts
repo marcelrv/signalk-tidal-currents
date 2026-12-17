@@ -498,3 +498,20 @@ test('budget: a step or end whose times leave every station shadowed is a bound;
   assert.equal(inside.bound?.stepMs, 2_400_000);
   assert.equal(inside.bound?.end, T0 + 50 * 60_000);
 });
+
+test('budget: an abort that arrives while a suggestion is verified rejects with AbortError', async () => {
+  const state = utcefState({ 'a.utcef': SPECS });
+  const ac = new AbortController();
+  const now = () => {
+    ac.abort(); // first read happens in the probe's own run, after the budget check
+    return 0;
+  };
+  await assert.rejects(
+    sampleS111Stations(
+      state,
+      { box: box('5,53,5.5,53.5'), start: T0, end: T0 + 6 * HOUR, stepMs: 600_000 },
+      { budget: 30, signal: ac.signal, now },
+    ),
+    (e: Error) => e.name === 'AbortError',
+  );
+});

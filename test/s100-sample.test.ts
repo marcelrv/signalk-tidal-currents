@@ -1058,12 +1058,34 @@ test('budget: a coarser stride that lands only on nodes without a value is a bou
   assert.equal(ok.instances[0].times.length, 1);
 });
 
-test('budget: verifying a suggestion honours the abort signal', async () => {
+test('budget: a retry the real run refuses for mixing depths is a bound; with a depth selector the suggestion stays', async () => {
+  const state = shadowedState(20);
+  const bx = box('4.9,52.9,5.2,53.2');
+  const err = await budgetErrorOf(state, { box: bx, start: T0, end: T0 + 100 * HOUR }, 700);
+  assert.deepEqual(err.suggestion, {});
+  assert.equal(err.bound?.stride, 2);
+  assert.equal(err.bound?.end, T0 + 21 * HOUR);
+  await assert.rejects(sampleS111Grid(state, { box: bx, start: T0, end: err.bound!.end! }, { budget: 700 }), /mix current depths/);
+  assert.match(err.message, /stride=2 fits the budget but holds no values; end=.* fits the budget but holds no values/);
+  const withDepth = await budgetErrorOf(state, { box: bx, start: T0, end: T0 + 100 * HOUR, depth: 0 }, 700);
+  assert.equal(withDepth.suggestion.end, T0 + 42 * HOUR);
+  assert.equal(withDepth.bound, undefined);
+});
+
+test('budget: an abort that arrives while a suggestion is verified rejects with AbortError', async () => {
   const state = shadowedState(60);
   const ac = new AbortController();
-  ac.abort();
+  // `now` is first read by the probe's own run (a budget error is thrown before the sampler reads it), so this aborts inside verification.
+  const now = () => {
+    ac.abort();
+    return 0;
+  };
   await assert.rejects(
-    sampleS111Grid(state, { box: box('4.9,52.9,5.2,53.2'), start: T0, end: T0 + 100 * HOUR, depth: 0 }, { budget: 700, signal: ac.signal }),
+    sampleS111Grid(
+      state,
+      { box: box('4.9,52.9,5.2,53.2'), start: T0, end: T0 + 100 * HOUR, depth: 0 },
+      { budget: 700, signal: ac.signal, now },
+    ),
     (e: Error) => e.name === 'AbortError',
   );
 });
