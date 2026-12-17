@@ -2112,6 +2112,14 @@ test('coverage: a reserved-id harmonic stack entry does not label the legacy sta
   assert.equal(legacyHarmonicLabel([{ stack: true, type: 'harmonic', datasetId: 'orphan:h' }]), 'orphan:h');
 });
 
+test('selectExplicitSource: the strict subset of an unstacked grib:<file> is built once per ctx', () => {
+  const state = stateOf({ grib: { 'a.grb2': A(), 'b.grb2': series(52.9, 4.9, 0.1, 7, [3, 4, 5]) } });
+  const ctx = createResolveCtxForBox(state, stationReachKm(state), box(W));
+  const first = selectExplicitSource(ctx, 'grib:a.grb2', 'grid') as { layers: Array<{ series?: unknown }> };
+  const second = selectExplicitSource(ctx, 'grib:a.grb2', 'grid') as typeof first;
+  assert.ok(first.layers[0].series && first.layers[0].series === second.layers[0].series);
+});
+
 test('selectExplicitSource: a reserved-id stack entry is not selectable by its id (as /coverage), the label branch answers', () => {
   const state = stateOf({
     utcef: { 'u.utcef': [['S1', 53.2, 5.2]], 'other.utcef': [['S2', 53.3, 5.3]] },

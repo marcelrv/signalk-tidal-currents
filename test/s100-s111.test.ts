@@ -15,7 +15,7 @@ import type { ApiState, DatasetVersion } from '../dist/api.js';
 import { createGribSource } from '../dist/gribcurrents.js';
 import { loadHarmonicsDir } from '../dist/harmonics.js';
 import { isVectorCapable } from '../dist/predict.js';
-import { createUtcefSource } from '../dist/utcef.js';
+import { createUtcefSource, dupRecord } from '../dist/utcef.js';
 import {
   S111Request,
   ifNoneMatch,
@@ -344,6 +344,11 @@ test('ifNoneMatch: weak comparison, lists, *, arrays, quoted commas, malformed',
   const e = 'W/"s111-abc"';
   assert.equal(ifNoneMatch('W/"s111-abc"', e), true);
   assert.equal(ifNoneMatch('"s111-abc"', e), true, 'W/ on the header side missing');
+  assert.equal(ifNoneMatch('* garbage', e), false, 'trailing junk after *');
+  assert.equal(ifNoneMatch('"s111-abc" junk', e), false, 'trailing junk after a tag');
+  assert.equal(ifNoneMatch('"s111-abc"  ,"x"', e), true, 'spaces before the comma are fine');
+  assert.equal(ifNoneMatch('"x", *', e), true);
+  assert.equal(ifNoneMatch('"x" , "s111-abc" \t', e), true);
   assert.equal(ifNoneMatch('W/"s111-abc"', '"s111-abc"'), true, 'W/ on the tag side missing');
   assert.equal(ifNoneMatch('"s111-abc"', '"s111-abc"'), true);
   assert.equal(ifNoneMatch('"x", W/"s111-abc" ,"y"', e), true, 'list');
@@ -565,16 +570,15 @@ test('s111Etag: a file that fails to parse is no contributor: touching it moves 
   assert.equal(s111Issued(contrib(state, req).contributors, 0), issued);
 });
 
-test('s111Etag: duplicate-drop records are tuples: ids or file names containing "|" cannot collide', () => {
-  const dupSig = (files: Record<string, UtcefStationSpec[]>): string => {
-    const { state } = stateOf({ utcef: files });
-    return state.utcef!.get()!.dupSig!;
-  };
-  // Both read `x|b|c.utcef|a.utcef` as a joined line; as tuples they differ.
-  const one = dupSig({ 'a.utcef': [['x|b', 53, 5]], 'c.utcef': [['x|b', 53.1, 5.1]] });
-  const two = dupSig({ 'a.utcef': [['x', 53, 5]], 'b|c.utcef': [['x', 53.1, 5.1]] });
-  assert.ok(one !== '' && two !== '');
-  assert.notEqual(one, two);
+test('duplicate-drop records are tuples: ids or file names containing "|" cannot collide', () => {
+  // The old `id|loser|winner` text read both of these as `x|b|c.utcef|a.utcef`.
+  assert.notEqual(dupRecord('x|b', 'c.utcef', 'a.utcef'), dupRecord('x', 'b|c.utcef', 'a.utcef'));
+  assert.equal(dupRecord('x', 'b', 'a'), dupRecord('x', 'b', 'a'));
+  assert.deepEqual(JSON.parse(dupRecord('x', 'b', 'a')), ['x', 'b', 'a']);
+  // And a real load with two dropped ids digests to something non-empty, none to ''.
+  const { state } = stateOf({ utcef: { 'a.utcef': [['x', 53, 5]], 'c.utcef': [['x', 53.1, 5.1]] } });
+  assert.notEqual(state.utcef!.get()!.dupSig, '');
+  assert.equal(stateOf({ utcef: { 'a.utcef': [['x', 53, 5]] } }).state.utcef!.get()!.dupSig, '');
 });
 
 test('s111Etag: a far file that drops a duplicate station id of a near file moves the ETag (and the stations answer)', () => {

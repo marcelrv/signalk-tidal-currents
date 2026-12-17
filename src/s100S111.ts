@@ -449,7 +449,8 @@ function opaqueTags(header: string): Array<string | null> {
     const itemStart = i;
     if (header[i] === '*') {
       i++;
-      if (i >= n || /[ \t,]/.test(header[i])) out.push(null);
+      while (i < n && (header[i] === ' ' || header[i] === '\t')) i++;
+      if (i >= n || header[i] === ',') out.push(null); // `* garbage` is malformed
     } else {
       if (header.startsWith('W/', i)) i += 2;
       if (header[i] === '"') {
@@ -457,7 +458,8 @@ function opaqueTags(header: string): Array<string | null> {
         if (close > 0) {
           const tag = header.slice(i + 1, close);
           i = close + 1;
-          if (i >= n || /[ \t,]/.test(header[i])) out.push(tag);
+          while (i < n && (header[i] === ' ' || header[i] === '\t')) i++;
+          if (i >= n || header[i] === ',') out.push(tag); // `"tag" junk` is malformed
         }
       }
     }

@@ -94,6 +94,9 @@ export interface UtcefDataSource {
   role?: string;
 }
 
+/** One duplicate-id drop as a digest record: a JSON tuple, so ids and file names containing any separator cannot collide. */
+export const dupRecord = (id: string, loser: string, winner: string): string => JSON.stringify([id, loser, winner]);
+
 export interface UtcefData {
   dir: string;
   files: string[];
@@ -498,13 +501,30 @@ export function loadUtcefDir(dir: string, cache?: UtcefFileCache): UtcefData | n
     }
     let entry = cache?.get(name);
     if (!entry || entry.sig !== sig) {
-      const fileWarnings: string[] = [];
+      // The signature must describe the bytes parsed: stat again after reading. A file replaced meanwhile is read once more
+      // under its new signature; if it changes again it is skipped this round (the next check picks it up).
+      let fileWarnings: string[] = [];
       let parsed: ReturnType<typeof parseUtcef> | null = null;
-      try {
-        parsed = parseUtcef(readUtcefFile(full), name, fileWarnings);
-      } catch (e) {
-        fileWarnings.push(`${name}: ${e instanceof Error ? e.message : String(e)}`);
+      let stable = false;
+      for (let attempt = 0; attempt < 2 && !stable; attempt++) {
+        fileWarnings = [];
+        parsed = null;
+        try {
+          parsed = parseUtcef(readUtcefFile(full), name, fileWarnings);
+        } catch (e) {
+          fileWarnings.push(`${name}: ${e instanceof Error ? e.message : String(e)}`);
+        }
+        let after: string;
+        try {
+          const st = fs.statSync(full);
+          after = `${st.size}:${st.mtimeMs}`;
+        } catch {
+          break; // vanished while reading
+        }
+        if (after === sig) stable = true;
+        else sig = after;
       }
+      if (!stable) continue;
       entry = { sig, parsed, warnings: fileWarnings };
       cache?.set(name, entry);
     }
@@ -524,7 +544,7 @@ export function loadUtcefDir(dir: string, cache?: UtcefFileCache): UtcefData | n
     for (const st of parsed.currentStations) {
       if (seenIds.has(st.id)) {
         warnings.push(`${name}: duplicate station id "${st.id}" — later occurrence ignored`);
-        dupLines.push(JSON.stringify([st.id, name, seenIds.get(st.id)])); // a tuple: ids and file names may contain any separator
+        dupLines.push(dupRecord(st.id, name, seenIds.get(st.id)!));
         continue;
       }
       seenIds.set(st.id, name);

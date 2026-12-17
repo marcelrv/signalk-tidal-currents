@@ -24,7 +24,7 @@ export interface JobContext {
    * the slot stays busy until it settles (or `abortGraceMs` passes and the queue gives up on it).
    */
   signal: AbortSignal;
-  /** Re-key the running entry: it is joinable only under `key` from now on (ignored when that key is taken). */
+  /** Re-key the running entry: it is joinable only under `key` from now on; when another entry owns `key` the old keys are still retired and this entry has none. */
   alias(key: string): void;
 }
 
@@ -125,13 +125,16 @@ export function createGenerationQueue<T, U>(opts: GenerationQueueOptions<T, U>):
         e.job({
           signal: e.controller.signal,
           alias: (k) => {
-            if (current !== e || e.settled || e.abandoned || e.keys.has(k) || map.has(k)) return;
+            if (current !== e || e.settled || e.abandoned || e.keys.has(k)) return;
             // The entry now produces what `k` names, so it stays joinable only under `k`: a later request for the OLD key
             // (an A -> B -> A flip of the data) must start its own run, not join one that makes B. Its waiters stay attached.
+            // When another entry owns `k` that mapping is left alone and this entry is then joinable under no key.
             dropKeys(e);
             e.keys.clear();
-            e.keys.add(k);
-            map.set(k, e);
+            if (!map.has(k)) {
+              e.keys.add(k);
+              map.set(k, e);
+            }
           },
         }),
       );

@@ -242,7 +242,7 @@ async function sampleStations(
       sampleStations(
         state,
         { ...req, stepMs: c.stepMs ?? stepMs, end: c.end ?? end },
-        { budget, yieldMs: opts.yieldMs, signal: opts.signal, now: opts.now, ctx: opts.ctx },
+        { budget, yieldMs: opts.yieldMs, signal: opts.signal, now: opts.now, ctx },
         true,
       ) as Promise<boolean>;
     const { suggestion, bound } = await verifySuggestion(sg, probeWith);

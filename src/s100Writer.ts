@@ -300,6 +300,7 @@ class StreamImpl implements S100FileStream {
   }
   /** End with an error (what the next read throws) and delete the files. */
   abort(err: Error): void {
+    if (this.finished) return; // a finished or already destroyed stream keeps its outcome (a normal end stays a normal end)
     this.err ??= err;
     this.destroy();
   }

@@ -223,7 +223,7 @@ stepMs?, source?}, opts)` → `S111Data` with `layout: 'stations'` (4b): one
 - `src/s100Queue.ts` — `createGenerationQueue<T,U>({maxQueued=4, maxWaiters=32, fanOut, dispose, now?})`
   → `run(key, job({signal, alias}), {signal?})`, `stats()`. One job at a time, FIFO
   of `maxQueued` WAITING distinct entries, then `QueueFullError` (`retryAfterSec`:
-  last job duration × (waiting+1), 1..60 s, 5 s before any job). Same key joins the entry (never counts, `job` not called); `alias(k)` RE-KEYS the running entry (the old key is dropped, its waiters stay: after an A -> B -> A data flip a request for A starts its own run). Per-waiter abort
+  last job duration × (waiting+1), 1..60 s, 5 s before any job). Same key joins the entry (never counts, `job` not called); `alias(k)` RE-KEYS the running entry (the old key is dropped even when another entry owns the new one, which then leaves this entry keyless; its waiters stay: after an A -> B -> A data flip a request for A starts its own run). Per-waiter abort
   rejects only that waiter; the last one leaving drops a queued entry or aborts the
   running job's signal (its keys are released at once; the slot stays busy until the
   job settles; a late result is only `dispose`d; the job MUST reject promptly on

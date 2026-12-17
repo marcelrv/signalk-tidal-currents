@@ -29,6 +29,20 @@ export interface ExplicitSourceError {
   reason: 'unknown' | 'layout' | 'nodata';
 }
 
+/**
+ * The strict-subset series of one unstacked GRIB file (`gribSubsetSeries` reuses the canonical series when the file is the
+ * whole series), built once per resolve context: the ETag step, the sampler and its budget probes share one ctx, so the
+ * subset and its cell mask are not rebuilt for each of them.
+ */
+const subsets = new WeakMap<ResolveCtx, Map<string, ReturnType<typeof gribSubsetSeries>>>();
+function subsetOf(ctx: ResolveCtx, file: string): ReturnType<typeof gribSubsetSeries> {
+  let m = subsets.get(ctx);
+  if (!m) subsets.set(ctx, (m = new Map()));
+  let s = m.get(file);
+  if (!s) m.set(file, (s = gribSubsetSeries(ctx.grib!, new Set([file]))));
+  return s;
+}
+
 /** Resolve `source` (not `merged`) against `ctx` for `layout`. */
 export function selectExplicitSource(ctx: ResolveCtx, source: string, layout: S100SourceLayout): ExplicitSource | ExplicitSourceError {
   // A reserved-id stack entry (an older manifest) is not selectable, as in /coverage: the label branches below handle the id.
@@ -45,9 +59,7 @@ export function selectExplicitSource(ctx: ResolveCtx, source: string, layout: S1
       if (!ctx.grib || !ctx.fullLayers.some((l) => l.type === 'grib2' && !l.stack) || !ctx.grib.series.some((s) => s.files.includes(file)))
         return { error: `unknown source '${source}'`, reason: 'unknown' };
       const fallback = ctx.layers.find((l) => l.type === 'grib2' && !l.stack);
-      layers = fallback
-        ? [{ ...fallback, datasetId: source, files: new Set([file]), series: gribSubsetSeries(ctx.grib, new Set([file])) }]
-        : [];
+      layers = fallback ? [{ ...fallback, datasetId: source, files: new Set([file]), series: subsetOf(ctx, file) }] : [];
     } else if (source.startsWith('utcef:') || source === LEGACY_HARMONIC_ID) {
       return { error: `source '${source}' is not a GRIB dataset (only GRIB is sampled here)`, reason: 'layout' };
     } else return { error: `unknown source '${source}'`, reason: 'unknown' };

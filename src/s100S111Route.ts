@@ -419,6 +419,11 @@ export async function runS111InProcess(
   const file = out;
   const reader = file.reader;
   const signal = opts.signal;
+  // Aborted after the queue handed the file over but before this adapter resumed: nobody wants it.
+  if (signal?.aborted) {
+    reader.destroy();
+    throw abortError();
+  }
   let used = false;
   // A caller abort ends the body with an AbortError (never a quiet end that looks like a whole file).
   const onAbort = (): void => (reader.abort ? reader.abort(abortError()) : reader.destroy());

@@ -1223,3 +1223,17 @@ test(
     await hooks.reset();
   },
 );
+
+test('abort() on a reader that already finished keeps a normal end', { skip }, async () => {
+  await hooks.reset();
+  hooks.configure({ tmpBase: tmp });
+  const f = await writeS111Shared(tiny(2));
+  const r = f.open();
+  f.close();
+  let n = 0;
+  for await (const c of r) n += c.length;
+  assert.equal(n, r.size);
+  r.abort?.(new Error('late abort'));
+  assert.deepEqual(await r[Symbol.asyncIterator]().next(), { done: true, value: undefined });
+  await tmpEmpty('a finished reader');
+});

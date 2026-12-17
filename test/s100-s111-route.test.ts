@@ -962,3 +962,19 @@ test('a plugin stop during a running generation answers 503 and releases the fil
   assert.deepEqual(out, { kind: 'error', status: 503, body: { error: 'signalk-tidal-currents is not running' } });
   await until(() => leftovers().length === 0, 'the temp dir is gone');
 });
+
+test('in-process: a signal that aborts between the queue hand-over and the adapter resuming rejects with AbortError', async () => {
+  await useWriter('stub');
+  const state = stateOf({ grib: TEN(), stack: stubStack });
+  const ac = new AbortController();
+  // isRunning calls: the handle, the core (twice), the job, and last the post-queue re-check: abort from that one, so the
+  // answer is already handed over when the adapter resumes.
+  let calls = 0;
+  const r = createS100Api(state, () => {
+    if (++calls >= 5) ac.abort();
+    return true;
+  }).s111(BOX_OBJ, { start: iso(T0), end: iso(T0 + 3 * HOUR), signal: ac.signal });
+  await assert.rejects(r, { name: 'AbortError' });
+  assert.equal(calls, 5, 'the abort came from the post-queue check');
+  await until(() => leftovers().length === 0, 'the file was released');
+});

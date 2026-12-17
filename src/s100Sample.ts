@@ -536,7 +536,7 @@ async function sampleGrid(state: ApiState, req: S100SampleRequest, opts: S100Sam
       sampleGrid(
         state,
         { ...req, stride: c.stride ?? stride, end: c.end ?? end },
-        { budget, yieldMs: opts.yieldMs, signal: opts.signal, now: opts.now, ctx: opts.ctx },
+        { budget, yieldMs: opts.yieldMs, signal: opts.signal, now: opts.now, ctx },
         true,
       ) as Promise<boolean>;
     const { suggestion, bound } = await verifySuggestion(raw, probeWith);

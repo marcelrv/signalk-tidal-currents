@@ -237,7 +237,7 @@ test('synchronous throw in job is a rejection and does not wedge the queue', asy
   assert.equal(q.stats().keys, 0);
 });
 
-test('alias: re-keys the running entry; its key is removed on settle; taken alias ignored', async () => {
+test('alias: re-keys the running entry; its key is removed on settle', async () => {
   const { q } = setup();
   const d = deferred();
   let alias!: (k: string) => void;
@@ -245,7 +245,6 @@ test('alias: re-keys the running entry; its key is removed on settle; taken alia
   const dOther = deferred();
   const pOther = q.run('other', () => dOther.promise);
   alias('new');
-  alias('other'); // owned by another entry: ignored
   assert.equal(q.stats().keys, 2, "'old' was dropped, 'new' and 'other' remain");
   const p2 = q.run('new', () => assert.fail('join'));
   const p3 = q.run('other', () => assert.fail('join other'));
@@ -480,4 +479,25 @@ test('alias ABA: after A -> B the old key A no longer joins the run that makes B
   assert.equal(started, 1);
   dNew.resolve('made-A');
   assert.match(await fresh, /^made-A#/);
+});
+
+test('alias to a key another entry owns: the old key is still retired, the other mapping stays, nothing joins the re-keyed run', async () => {
+  const { q } = setup();
+  const dA = deferred();
+  let alias!: (k: string) => void;
+  const first = q.run('A', (ctx) => ((alias = ctx.alias), dA.promise));
+  const dB = deferred();
+  const owner = q.run('B', () => dB.promise); // queued: owns B
+  alias('B'); // the running job now makes what B names, but another entry already owns B
+  assert.equal(q.stats().keys, 1, "only the other entry's B is left");
+  let started = 0;
+  const again = q.run('A', () => (started++, Promise.resolve('fresh-A'))); // the data came back to A: must not join the run that makes B
+  assert.equal(q.stats().waiting, 2);
+  dA.resolve('made-B');
+  assert.match(await first, /^made-B#/);
+  dB.resolve('B');
+  assert.match(await owner, /^B#/);
+  assert.match(await again, /^fresh-A#/);
+  assert.equal(started, 1);
+  assert.equal(q.stats().keys, 0);
 });

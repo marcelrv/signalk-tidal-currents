@@ -526,7 +526,7 @@
           },
           "bound": {
             "type": "object",
-            "description": "Optional, the same keys as `suggestion` (`res`, `end`, `step`): the request does not fit the budget, a retry with these values would fit it, but a probe found NO value in it (e.g. only land), so it would answer 404. `suggestion` is only offered when a probe found a value. Absent keys: nothing smaller of that kind fits.",
+            "description": "Optional, the same keys as `suggestion` (`res`, `end`, `step`): the request does not fit the budget, a retry with these values would fit it, but a probe did not verify it as a usable retry: it would answer 404 (no values, e.g. only land), 400 (mixed depths without a `depth`) or 413 (still refused). `suggestion` is only offered when a probe found a value. Absent keys: nothing smaller of that kind fits.",
             "properties": {
               "res": {
                 "type": "integer"
