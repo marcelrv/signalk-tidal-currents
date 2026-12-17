@@ -998,13 +998,17 @@ const s100OpenApi = {
               },
               'Content-Type': { description: '`application/x-hdf5`.', schema: { type: 'string' } },
               'Content-Length': { description: 'Bytes of the file (GET only).', schema: { type: 'integer' } },
-              'Cache-Control': { description: '`no-cache`: revalidate with the ETag.', schema: { type: 'string' } },
+              'Cache-Control': {
+                description:
+                  '`no-cache, no-transform`: revalidate with the ETag; `no-transform` keeps compression middleware off the HDF5 body (also on 304 and HEAD).',
+                schema: { type: 'string' },
+              },
             },
             content: { 'application/x-hdf5': { schema: { type: 'string', format: 'binary' } } },
           },
           '304': {
             description:
-              'If-None-Match matched the ETag (weak comparison); no body, nothing generated. Carries ETag and Cache-Control. `If-None-Match: *` answers 304 whenever an answer could exist: it is decided before sampling, so a request that would end in a sampler-level 404 or 413 gets the 304 first.',
+              'If-None-Match matched the ETag (weak comparison); no body, nothing generated. Carries ETag and Cache-Control. `If-None-Match: *` (only as the whole field value; `*` inside a list never matches) answers 304 whenever an answer could exist: a plan-only pre-check (no sampling, nothing written) runs first, so an empty plan is a 404 and an over-budget request skips the shortcut and ends in the normal 413. Emptiness that depends on cell ownership is only found by sampling, so such a request can still get the 304 (or HEAD 200).',
           },
           '400': S100_ERROR_RESPONSE(
             'Bad or repeated bbox, start, end, step, res, depth, source or layout; `step` with layout=grid, `res` or `depth` with layout=stations; or the box and window mix current depths and no `depth` selects one (more than one depth contributes values after ownership).',

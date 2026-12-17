@@ -141,16 +141,19 @@ export async function sampleS111Stations(state: ApiState, req: S100StationReques
   return (await sampleStations(state, req, opts, false)) as S111Data;
 }
 
-/** The sampler; `probe` as in the grid sampler (`true` at the first station value, `false` when there is none). */
-async function sampleStations(
-  state: ApiState,
-  req: S100StationRequest,
-  opts: S100StationOptions,
-  probe: boolean,
-): Promise<S111Data | boolean> {
+/**
+ * Cheap plan-only check of a station request (no prediction, no writing): throws {@link S100RequestError} /
+ * {@link S100NoDataError} as the sampler would, else says whether stations x steps fit the budget and step cap.
+ * Ownership-dependent emptiness (every station shadowed) is only known by sampling and is not checked.
+ */
+export function precheckS111Stations(state: ApiState, req: S100StationRequest, opts: S100StationOptions = {}): { fits: boolean } {
+  const p = planStations(state, req, opts);
+  return { fits: !(p.total > p.budget || p.steps > S100_MAX_STEPS) };
+}
+
+/** Validation, the resolve context, the explicit source and the station groups of a request: everything before the budget. */
+function planStations(state: ApiState, req: S100StationRequest, opts: S100StationOptions) {
   const budget = opts.budget ?? S100_DEFAULT_BUDGET;
-  const yieldMs = opts.yieldMs ?? S100_DEFAULT_YIELD_MS;
-  const now = opts.now ?? (() => performance.now());
   const stepMs = req.stepMs ?? S100_DEFAULT_STEP_MS;
   const source = req.source ?? 'merged';
   const { box, start, end } = req;
@@ -225,6 +228,19 @@ async function sampleStations(
   const stations = groups.reduce((a, g) => a + g.ranks.length, 0);
   const steps = Math.floor((end - start) / stepMs) + 1;
   const total = stations * steps;
+  return { budget, stepMs, source, box, start, end, ctx, explicit, groups, stations, steps, total };
+}
+
+/** The sampler; `probe` as in the grid sampler (`true` at the first station value, `false` when there is none). */
+async function sampleStations(
+  state: ApiState,
+  req: S100StationRequest,
+  opts: S100StationOptions,
+  probe: boolean,
+): Promise<S111Data | boolean> {
+  const yieldMs = opts.yieldMs ?? S100_DEFAULT_YIELD_MS;
+  const now = opts.now ?? (() => performance.now());
+  const { budget, stepMs, box, start, end, ctx, explicit, groups, stations, steps, total } = planStations(state, req, opts);
   if (total > budget || steps > S100_MAX_STEPS) {
     if (probe) throw new S100BudgetError(total, budget, {}, steps);
     const sg: S100Suggestion = {};
@@ -263,6 +279,7 @@ async function sampleStations(
 
   // A probe only needs the times; it writes no answer arrays.
   const times = Array.from({ length: steps }, (_, i) => start + i * stepMs);
+  const NO_VALUES = new Float32Array(0); // a probe stores nothing: no per-step views or lists (groups x steps can be millions)
   // ONE buffer per quantity and instance (views per step): big buffers are returned to the OS when freed, many small ones are not.
   const allocAnswer = opts.alloc ?? ((n: number) => new Float32Array(n).fill(NaN));
   const allSp = groups.map((g) => (probe ? new Float32Array(0) : allocAnswer(g.ranks.length * steps)));
@@ -271,14 +288,15 @@ async function sampleStations(
   const directions = groups.map(() => [] as Float32Array[]);
   const any = groups.map(() => false);
   let work = 0;
+  let stepNo = 0;
   for (const t of times) {
     await turn(true);
     for (let gi = 0; gi < groups.length; gi++) {
       const g = groups[gi];
       const n = g.ranks.length;
-      const step = speeds[gi].length;
-      const sp = allSp[gi].subarray(step * n, (step + 1) * n);
-      const di = allDi[gi].subarray(step * n, (step + 1) * n);
+      const step = stepNo;
+      const sp = probe ? NO_VALUES : allSp[gi].subarray(step * n, (step + 1) * n);
+      const di = probe ? NO_VALUES : allDi[gi].subarray(step * n, (step + 1) * n);
       const own = explicit ? undefined : ownWinFor(ctx, g.kind, t);
       for (let k = 0; k < n; k++) {
         if (++work >= CHUNK_STATIONS) {
@@ -317,9 +335,12 @@ async function sampleStations(
         if (probe) return true;
         any[gi] = true;
       }
-      speeds[gi].push(sp);
-      directions[gi].push(di);
+      if (!probe) {
+        speeds[gi].push(sp);
+        directions[gi].push(di);
+      }
     }
+    stepNo++;
   }
 
   if (probe) return false;

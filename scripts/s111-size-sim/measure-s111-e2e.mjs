@@ -11,9 +11,19 @@
 import fs from 'node:fs';
 
 const [, , slotsArg, nArg, runsArg] = process.argv;
-const slots = Number(slotsArg ?? 40);
-const n = Number(nArg ?? 300);
-const runs = Number(runsArg ?? 3);
+const positiveInt = (name, raw, dflt) => {
+  const v = raw === undefined ? dflt : Number(raw);
+  if (!Number.isSafeInteger(v) || v < 1) {
+    console.error(
+      `${name} must be a positive integer (got ${JSON.stringify(raw)}); usage: measure-s111-e2e.mjs [slots=40] [n=300] [runs=3]`,
+    );
+    process.exit(2);
+  }
+  return v;
+};
+const slots = positiveInt('slots', slotsArg, 40);
+const n = positiveInt('n', nArg, 300);
+const runs = positiveInt('runs', runsArg, 3);
 const rss = () => Math.round(Number(fs.readFileSync('/proc/self/status', 'utf8').match(/^VmRSS:\s+(\d+) kB/m)[1]) / 1024);
 
 const root = new URL('../../', import.meta.url);

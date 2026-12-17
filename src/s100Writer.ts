@@ -863,9 +863,10 @@ export const s100WriterTestHooks = {
  * A stall, abort or destroy of the source also ends a write that never calls back (the destination stays connected but
  * stops reading); the write of the LAST chunk is not covered, because the stream has finished by then.
  */
-// Compatibility: only `write(chunk, cb)` and `end(cb)` are used, and the next chunk is pulled after the write callback,
-// which is what `compression` (installed by signalk-server) and other response wrappers expect: they copy or consume
-// the chunk before calling back, so the reused buffer is never overwritten under them.
+// Contract: only `write(chunk, cb)` and `end(cb)` are used and the next chunk is pulled after the write callback. The
+// destination must call that callback for every write: a wrapper that does not (`compression` drops it when it actually
+// compresses) would hang the copy, so callers must bypass such wrappers (the /s111 route sends `Cache-Control: no-transform`,
+// which `compression` honours).
 export async function pipeS100Stream(stream: S100FileStream, dest: Writable): Promise<void> {
   let gone: Error | undefined;
   let wake!: () => void;

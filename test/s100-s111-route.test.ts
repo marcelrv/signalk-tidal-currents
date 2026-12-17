@@ -253,7 +253,7 @@ test('200 grid: headers, and the file holds the sampler values (FILL on land)', 
     assert.equal(r.headers['content-type'], 'application/x-hdf5');
     assert.equal(Number(r.headers['content-length']), r.body.length, 'Content-Length is the number of bytes received');
     assert.match(String(r.headers.etag), WEAK_ETAG);
-    assert.equal(r.headers['cache-control'], 'no-cache');
+    assert.equal(r.headers['cache-control'], 'no-cache, no-transform');
     const cd = /^attachment; filename="([^"]+)"$/.exec(String(r.headers['content-disposition']));
     assert.ok(cd && FILE_NAME.test(cd[1]), String(r.headers['content-disposition']));
     assert.ok(cd[1].includes('_grid_'));
@@ -304,7 +304,7 @@ test('304: a matching If-None-Match (weak, stripped, listed, *) answers without 
       assert.equal(r.status, 304, header);
       assert.equal(r.body.length, 0);
       assert.equal(r.headers.etag, etag);
-      assert.equal(r.headers['cache-control'], 'no-cache');
+      assert.equal(r.headers['cache-control'], 'no-cache, no-transform');
     }
     const after = s111Stats();
     assert.equal(after.generations, before.generations, 'no generation ran');
@@ -452,9 +452,12 @@ test('503 + Retry-After when the queue is full; clients leaving frees everything
   const waiters: http.ClientRequest[] = [];
   try {
     const running = await stall(srv.base);
+    let first: ReturnType<typeof open> | undefined;
     for (let k = 0; k < 4; k++) {
       const reached = s111Stats().reachedQueue;
-      waiters.push(open(srv.base, `/s111?bbox=${BOX}&${win(k)}`).req);
+      const c = open(srv.base, `/s111?bbox=${BOX}&${win(k)}`);
+      if (k === 0) first = c;
+      waiters.push(c.req);
       await until(() => s111Stats().reachedQueue === reached + 1, `waiter ${k} reached the queue`);
     }
     assert.equal(s111Stats().queue.waiting, 4);
@@ -464,13 +467,19 @@ test('503 + Retry-After when the queue is full; clients leaving frees everything
     assert.equal(full.json().retryAfterSec, Number(full.headers['retry-after']));
     // An identical request to a waiting one joins it (never counts against the limit).
     const reached = s111Stats().reachedQueue;
-    waiters.push(open(srv.base, `/s111?bbox=${BOX}&${win(0)}`).req);
+    const dup = open(srv.base, `/s111?bbox=${BOX}&${win(0)}`);
+    waiters.push(dup.req);
     await until(() => s111Stats().reachedQueue === reached + 1, 'a joiner reached the queue');
     assert.equal(s111Stats().queue.waiting, 4);
 
-    for (const w of waiters) w.destroy();
-    await until(() => s111Stats().queue.waiting === 0, 'the waiters left');
+    // The gate opens: the stalled request leaves, the queue moves on, and BOTH the original waiter and the duplicate get the file.
+    for (const w of waiters.slice(1, 4)) w.destroy(); // the other distinct waiters are not needed
     await running.release();
+    const [a, b] = [await first!.result, await dup.result];
+    assert.equal(a?.status, 200);
+    assert.equal(b?.status, 200);
+    assert.deepEqual(a!.body, b!.body, 'one shared run');
+    await until(idle, 'the queue is idle');
   } finally {
     for (const w of waiters) w.destroy();
     await srv.close();
@@ -786,7 +795,7 @@ test('HEAD answers the 200 headers after the ETag step and generates nothing', a
     assert.match(String(head!.headers.etag), WEAK_ETAG);
     assert.equal(head!.headers['content-type'], 'application/x-hdf5');
     assert.match(String(head!.headers['content-disposition']), /^attachment; filename="S111_/);
-    assert.equal(head!.headers['cache-control'], 'no-cache');
+    assert.equal(head!.headers['cache-control'], 'no-cache, no-transform');
     assert.equal(head!.headers['content-length'], undefined);
     assert.equal(head!.body.length, 0);
     const after = s111Stats();
@@ -977,4 +986,27 @@ test('in-process: a signal that aborts between the queue hand-over and the adapt
   await assert.rejects(r, { name: 'AbortError' });
   assert.equal(calls, 5, 'the abort came from the post-queue check');
   await until(() => leftovers().length === 0, 'the file was released');
+});
+
+test('HEAD and If-None-Match: * check the plan first: an empty window is a 404, an over-budget one goes the normal way to a 413', async () => {
+  await useWriter('stub');
+  const srv = await serve(stateOf({ grib: { 'a.grb2': series([0, 1, 2, 3]) }, utcef: { 'u.utcef': SPECS } }));
+  try {
+    const before = s111Stats();
+    const noSlots = `/s111?bbox=${BOX}&start=2030-01-01T00:00:00Z&end=2030-01-01T03:00:00Z`;
+    assert.equal((await open(srv.base, noSlots, {}, 'HEAD').result)?.status, 404, 'HEAD, nothing in the window');
+    assert.equal((await get(srv.base, noSlots, { 'If-None-Match': '*' })).status, 404, '* , nothing in the window');
+    const over = `/s111?bbox=${BOX}&layout=stations&step=PT1S&start=${iso(T0)}&end=${iso(T0 + 24 * HOUR)}`;
+    const head = await open(srv.base, over, {}, 'HEAD').result;
+    assert.equal(head?.status, 413, 'HEAD of an over-budget request is not a 200');
+    const star = await get(srv.base, over, { 'If-None-Match': '*' });
+    assert.equal(star.status, 413, '* of an over-budget request is not a 304');
+    assert.ok(star.json().suggestion, 'the 413 has its verified suggestion');
+    assert.equal(s111Stats().generations, before.generations + 2, 'only the two over-budget requests ran the job (and wrote nothing)');
+    // A request that fits keeps the shortcut.
+    assert.equal((await open(srv.base, gridQ(3), {}, 'HEAD').result)?.status, 200);
+    assert.equal((await get(srv.base, gridQ(3), { 'If-None-Match': '*' })).status, 304);
+  } finally {
+    await srv.close();
+  }
 });

@@ -7,6 +7,8 @@
 
 import { strict as assert } from 'node:assert';
 import * as fs from 'node:fs';
+import fsCjs from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import * as path from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
@@ -347,7 +349,9 @@ test('ifNoneMatch: weak comparison, lists, *, arrays, quoted commas, malformed',
   assert.equal(ifNoneMatch('* garbage', e), false, 'trailing junk after *');
   assert.equal(ifNoneMatch('"s111-abc" junk', e), false, 'trailing junk after a tag');
   assert.equal(ifNoneMatch('"s111-abc"  ,"x"', e), true, 'spaces before the comma are fine');
-  assert.equal(ifNoneMatch('"x", *', e), true);
+  assert.equal(ifNoneMatch('"x", *', e), false, '* is only valid alone');
+  assert.equal(ifNoneMatch('*, "s111-abc"', e), false);
+  assert.equal(ifNoneMatch(' * ', e), true);
   assert.equal(ifNoneMatch('"x" , "s111-abc" \t', e), true);
   assert.equal(ifNoneMatch('W/"s111-abc"', '"s111-abc"'), true, 'W/ on the tag side missing');
   assert.equal(ifNoneMatch('"s111-abc"', '"s111-abc"'), true);
@@ -355,7 +359,7 @@ test('ifNoneMatch: weak comparison, lists, *, arrays, quoted commas, malformed',
   assert.equal(ifNoneMatch('"x","y"', e), false);
   assert.equal(ifNoneMatch('*', e), true);
   assert.equal(ifNoneMatch(' * ', e), true);
-  assert.equal(ifNoneMatch('"x", *', e), true);
+  assert.equal(ifNoneMatch('"x", *', e), false);
   assert.equal(ifNoneMatch('"*"', e), false, 'a quoted star is an ordinary tag');
   assert.equal(ifNoneMatch(['"x"', 'W/"s111-abc"'], e), true, 'array of header lines');
   assert.equal(ifNoneMatch(['"x"', '"y"'], e), false);
@@ -594,4 +598,29 @@ test('s111Etag: a far file that drops a duplicate station id of a near file move
   doc.dataset.features.push({ ...doc.dataset.features[0], id: 'N1', geometry: { type: 'Point', coordinates: [151, -41] } });
   fs.writeFileSync(path.join(utcefDir!, 'a-far.utcef'), JSON.stringify(doc));
   assert.notEqual(s111Etag(state, req), base, 'the duplicate drop is part of the ETag');
+});
+
+test('UTCEF: a file replaced while it is read is skipped, and the source reloads at its next check', () => {
+  const { state, utcefDir } = stateOf({ utcef: { 'u.utcef': [['S1', 53.2, 5.2]] } });
+  const target = path.join(utcefDir!, 'u.utcef');
+  const real = fsCjs.statSync;
+  let calls = 0;
+  // Every stat of the file differs from the one before: it keeps changing under the loader.
+  (fsCjs as any).statSync = (p: unknown, ...rest: unknown[]) => {
+    const st = (real as any)(p, ...rest);
+    if (p !== target) return st;
+    return Object.assign(Object.create(st), { size: st.size, mtimeMs: st.mtimeMs + ++calls });
+  };
+  syncBuiltinESMExports();
+  try {
+    const unstable = state.utcef!.get();
+    assert.ok(unstable?.retry, 'the load reports a skipped file');
+    assert.equal(unstable!.currentStations.length, 0, 'left out this round');
+  } finally {
+    (fsCjs as any).statSync = real;
+    syncBuiltinESMExports();
+  }
+  const settled = state.utcef!.get();
+  assert.equal(settled?.currentStations.length, 1, 'the next check reloads even though the directory signature did not change');
+  assert.equal(settled!.retry, undefined);
 });

@@ -28,8 +28,16 @@ import { NO_CURRENT_DATA, isoDuration, noCurrentData } from './s100Coverage.js';
 import { AnswerPool, createAnswerPool } from './s100Pool.js';
 import { QueueFullError, createGenerationQueue, type GenerationQueue, type JobContext } from './s100Queue.js';
 import { S111Layout, S111Request, ifNoneMatch, parseS111Query, s111Contributing, s111Etag, s111FileName, s111Issued } from './s100S111.js';
-import { S100BudgetError, S100NoDataError, S100RequestError, S100Suggestion, abortError, sampleS111Grid } from './s100Sample.js';
-import { sampleS111Stations } from './s100SampleStations.js';
+import {
+  S100BudgetError,
+  S100NoDataError,
+  S100RequestError,
+  S100Suggestion,
+  abortError,
+  precheckS111Grid,
+  sampleS111Grid,
+} from './s100Sample.js';
+import { precheckS111Stations, sampleS111Stations } from './s100SampleStations.js';
 import type { S111Data } from './s100Types.js';
 import {
   S100FileStream,
@@ -231,6 +239,20 @@ async function generate(
 
 // ── The core ──
 
+/** The plan-only check behind the 304 / HEAD shortcuts: throws as the sampler would (404 / 400), true when it fits the budget. */
+function precheck(state: ApiState, req: S111Request): boolean {
+  return req.layout === 'grid'
+    ? precheckS111Grid(state, {
+        box: req.box,
+        start: req.start,
+        end: req.end,
+        source: req.source,
+        stride: req.res,
+        ...(req.depth !== undefined ? { depth: req.depth } : {}),
+      }).fits
+    : precheckS111Stations(state, { box: req.box, start: req.start, end: req.end, source: req.source, stepMs: req.stepMs }).fits;
+}
+
 /**
  * Answers one `/s111` request: an error, a 304, or the file as an independent reader the caller must consume or
  * destroy. Throws an `AbortError` when `opts.signal` aborts before the answer (the request is gone).
@@ -269,8 +291,20 @@ export async function runS111(state: ApiState, query: Record<string, unknown>, o
   } catch (e) {
     return mapS111Failure(e);
   }
-  if (ifNoneMatch(opts.ifNoneMatch, etag)) return { kind: 'notModified', etag, fileName };
-  if (opts.headOnly) return { kind: 'head', etag, fileName };
+  // A 304 or a HEAD answer promises that a file could be made: check the plan first (no sampling, no writing). An empty plan
+  // is the 404 the generation would give, an over-budget plan skips the shortcut and goes through the queue, which produces
+  // the 413 with verified suggestions. Emptiness that depends on ownership (every node shadowed, all land) is only known by
+  // sampling, so such a request can still be answered 304 / HEAD 200.
+  const matched = ifNoneMatch(opts.ifNoneMatch, etag);
+  if (matched || opts.headOnly) {
+    let fits: boolean;
+    try {
+      fits = precheck(state, req);
+    } catch (e) {
+      return mapS111Failure(e);
+    }
+    if (fits) return matched ? { kind: 'notModified', etag, fileName } : { kind: 'head', etag, fileName };
+  }
 
   let answer: Answer;
   try {
@@ -330,6 +364,11 @@ export async function handleS111Request(state: ApiState, req: Req, res: Res, isR
     return;
   }
   if (out.kind === 'file') reader = out.reader;
+  if (out.kind === 'file' && req.method === 'HEAD') {
+    // An over-budget plan went through the queue and (the data having changed) made a file: HEAD never sends the body.
+    out.reader.destroy();
+    out = { kind: 'head', etag: out.etag, fileName: out.fileName };
+  }
   if (ac.signal.aborted) {
     reader?.destroy();
     return;
@@ -341,7 +380,9 @@ export async function handleS111Request(state: ApiState, req: Req, res: Res, isR
     return;
   }
   res.setHeader?.('ETag', out.etag);
-  res.setHeader?.('Cache-Control', 'no-cache');
+  // no-transform: a compressing wrapper (`compression`) skips such responses; it does not forward write callbacks when it
+  // compresses, which pipeS100Stream's backpressure relies on.
+  res.setHeader?.('Cache-Control', 'no-cache, no-transform');
   if (out.kind === 'notModified') {
     res.status(304);
     res.end?.();
@@ -395,8 +436,11 @@ function queryOf(bbox: S100Bbox, opts: S111InProcessOptions): Record<string, unk
   const b = bbox ?? ({} as Partial<S100Bbox>);
   const q: Record<string, unknown> = { bbox: `${b.west},${b.south},${b.east},${b.north}` };
   for (const k of ['start', 'end', 'step', 'source', 'layout'] as const) if (opts[k] !== undefined) q[k] = opts[k];
-  if (opts.depth !== undefined) q.depth = typeof opts.depth === 'number' ? plainDecimal(opts.depth) : opts.depth;
-  if (opts.res !== undefined) q.res = typeof opts.res === 'number' ? plainDecimal(opts.res) : opts.res;
+  // A number the query grammar refuses must not be turned into a valid one on the way (-1e-13 -> "0" would select the surface).
+  const bad = (v: number): string => (Number.isFinite(v) ? 'x' : String(v)); // a non-numeric string: the parser's 400
+  if (opts.depth !== undefined)
+    q.depth = typeof opts.depth === 'number' ? (opts.depth < 0 ? bad(NaN) : plainDecimal(opts.depth)) : opts.depth;
+  if (opts.res !== undefined) q.res = typeof opts.res === 'number' ? (opts.res < 1 ? bad(NaN) : plainDecimal(opts.res)) : opts.res;
   return q;
 }
 

@@ -104,6 +104,8 @@ export interface UtcefData {
   fileSigs?: ReadonlyMap<string, string>;
   /** Digest of the duplicate-station-id drops of this load (JSON tuples `[id, loser file, winner file]`, sorted); '' when none. A file can lose a station to a file that never reaches a given box, so the `/s111` ETag hashes it. */
   dupSig?: string;
+  /** A file changed while it was read and was left out of this load: the source reloads at its next check even if the directory signature matches. */
+  retry?: boolean;
   title?: string;
   /** Legal copyright/attribution statement (`metadata.copyright`). */
   copyright?: string;
@@ -478,6 +480,7 @@ export function loadUtcefDir(dir: string, cache?: UtcefFileCache): UtcefData | n
   const fileSigs = new Map<string, string>();
   const seenIds = new Map<string, string>(); // station id -> the file that kept it
   const dupLines: string[] = [];
+  let retry = false;
   const present = new Set<string>();
   let title: string | undefined;
   let copyright: string | undefined;
@@ -524,7 +527,10 @@ export function loadUtcefDir(dir: string, cache?: UtcefFileCache): UtcefData | n
         if (after === sig) stable = true;
         else sig = after;
       }
-      if (!stable) continue;
+      if (!stable) {
+        retry = true; // replaced while read: leave it out this round and reload at the next check
+        continue;
+      }
       entry = { sig, parsed, warnings: fileWarnings };
       cache?.set(name, entry);
     }
@@ -571,6 +577,7 @@ export function loadUtcefDir(dir: string, cache?: UtcefFileCache): UtcefData | n
     dir,
     files,
     fileSigs,
+    ...(retry ? { retry: true } : {}),
     dupSig: dupLines.length === 0 ? '' : crypto.createHash('sha1').update(dupLines.sort().join('\n')).digest('hex'),
     title,
     copyright,
@@ -936,8 +943,10 @@ export function createUtcefSource(dir: string, checkIntervalMs = 60_000): UtcefS
         if (sig !== signature) {
           signature = sig;
           try {
-            data = loadUtcefDir(dir, fileCache);
+            const loaded = loadUtcefDir(dir, fileCache);
+            data = loaded;
             error = null;
+            if (loaded?.retry) signature = ''; // an unstable file was skipped: the next check must reload (the per-file cache keeps it cheap)
           } catch (e) {
             data = null;
             error = e instanceof Error ? e.message : String(e);

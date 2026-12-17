@@ -486,15 +486,18 @@ export async function sampleS111Grid(state: ApiState, req: S100SampleRequest, op
 }
 
 /**
- * The sampler. With `probe` it runs the same planning, ownership and value code but returns `true` at the first value
- * it would write and `false` when it would write none; it allocates no answer arrays and throws a plain
- * {@link S100BudgetError} without suggestion when the request does not fit (used by {@link verifySuggestion}).
+ * Cheap plan-only check of a grid request (no sampling, no writing): throws {@link S100RequestError} / {@link S100NoDataError}
+ * as the sampler would, else says whether the planned values (nodes x in-window slots) fit the budget and step cap.
+ * Ownership-dependent emptiness (every node shadowed, all land) is only known by sampling and is not checked.
  */
-async function sampleGrid(state: ApiState, req: S100SampleRequest, opts: S100SampleOptions, probe: boolean): Promise<S111Data | boolean> {
+export function precheckS111Grid(state: ApiState, req: S100SampleRequest, opts: S100SampleOptions = {}): { fits: boolean } {
+  const p = planGrid(state, req, opts);
+  return { fits: !(p.total > p.budget || stepsOf(p.plans) > S100_MAX_STEPS) };
+}
+
+/** Validation, the resolve context, the explicit source and the plans of a grid request: everything before the budget. */
+function planGrid(state: ApiState, req: S100SampleRequest, opts: S100SampleOptions) {
   const budget = opts.budget ?? S100_DEFAULT_BUDGET;
-  const yieldMs = opts.yieldMs ?? S100_DEFAULT_YIELD_MS;
-  const now = opts.now ?? (() => performance.now());
-  const answerAlloc = opts.alloc ?? ((n: number) => new Float32Array(n).fill(NaN));
   const stride = req.stride ?? 1;
   const source = req.source ?? 'merged';
   const { box, start, end } = req;
@@ -528,6 +531,19 @@ async function sampleGrid(state: ApiState, req: S100SampleRequest, opts: S100Sam
         : `no GRIB nodes and times at depth ${wantDepth} m inside the requested box and window`,
     );
   const total = valuesOf(plans);
+  return { budget, stride, source, box, start, end, wantDepth, ctx, layers, explicit, plans, total };
+}
+
+/**
+ * The sampler. With `probe` it runs the same planning, ownership and value code but returns `true` at the first value
+ * it would write and `false` when it would write none; it allocates no answer arrays and throws a plain
+ * {@link S100BudgetError} without suggestion when the request does not fit (used by {@link verifySuggestion}).
+ */
+async function sampleGrid(state: ApiState, req: S100SampleRequest, opts: S100SampleOptions, probe: boolean): Promise<S111Data | boolean> {
+  const yieldMs = opts.yieldMs ?? S100_DEFAULT_YIELD_MS;
+  const now = opts.now ?? (() => performance.now());
+  const answerAlloc = opts.alloc ?? ((n: number) => new Float32Array(n).fill(NaN));
+  const { budget, stride, box, start, end, wantDepth, ctx, layers, explicit, plans, total } = planGrid(state, req, opts);
   // Plan-wide step cap on purpose (see `fits`): >= every per-file instance emitted, so the writer limit holds; conservative.
   if (total > budget || stepsOf(plans) > S100_MAX_STEPS) {
     if (probe) throw new S100BudgetError(total, budget, {}, stepsOf(plans));
@@ -658,8 +674,8 @@ async function sampleGrid(state: ApiState, req: S100SampleRequest, opts: S100Sam
       const t = slot.time;
       const own = await ownFor(t);
       const step = stepNo++;
-      const sp = allSp.subarray(step * nodes, (step + 1) * nodes);
-      const di = allDi.subarray(step * nodes, (step + 1) * nodes);
+      const sp = probe ? allSp : allSp.subarray(step * nodes, (step + 1) * nodes); // a probe stores no per-step views
+      const di = probe ? allDi : allDi.subarray(step * nodes, (step + 1) * nodes);
       let chunk = 0;
       slotNodes: for (let r = 0; r < plan.rows; r++) {
         const la = lat(r);
@@ -708,9 +724,11 @@ async function sampleGrid(state: ApiState, req: S100SampleRequest, opts: S100Sam
         grp.any = true;
         grp.depths.add(depthKey(slot.depth)); // decimal scale noise (0.30000000000000004 vs 0.3) is one depth
       }
-      grp.times.push(t);
-      grp.speeds.push(sp);
-      grp.directions.push(di);
+      if (!probe) {
+        grp.times.push(t);
+        grp.speeds.push(sp);
+        grp.directions.push(di);
+      }
     }
     // A single node row / column has no spacing of its own: report a positive one without moving the node.
     const dLon = Math.abs(g.di * stride) || Math.abs(g.dj * stride) || 1;

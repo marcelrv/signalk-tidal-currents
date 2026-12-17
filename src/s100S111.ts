@@ -438,9 +438,9 @@ export function s111FileName(req: S111Request, depthEntries: readonly number[]):
 
 // ── If-None-Match ──
 
-/** Opaque tags of an entity-tag list header, a bare `*` as null; malformed entries are skipped. */
-function opaqueTags(header: string): Array<string | null> {
-  const out: Array<string | null> = [];
+/** Opaque tags of an entity-tag list header; malformed entries (including a `*` inside a list) are skipped. */
+function opaqueTags(header: string): string[] {
+  const out: string[] = [];
   let i = 0;
   const n = header.length;
   while (i < n) {
@@ -448,9 +448,7 @@ function opaqueTags(header: string): Array<string | null> {
     if (i >= n) break;
     const itemStart = i;
     if (header[i] === '*') {
-      i++;
-      while (i < n && (header[i] === ' ' || header[i] === '\t')) i++;
-      if (i >= n || header[i] === ',') out.push(null); // `* garbage` is malformed
+      i++; // `*` is a wildcard only as the whole field value (ifNoneMatch checks that): inside a list it is malformed
     } else {
       if (header.startsWith('W/', i)) i += 2;
       if (header[i] === '"') {
@@ -476,13 +474,15 @@ function opaqueTags(header: string): Array<string | null> {
 
 /**
  * RFC 9110 `If-None-Match` with the weak comparison: true when the header lists the tag (the `W/` prefix on either side is
- * ignored) or is `*`. A string, or an array of header lines (joined as a list).
+ * ignored) or the whole field value is `*` (`*, "x"` is invalid: no match). A string, or an array of header lines (joined as a list).
  */
 export function ifNoneMatch(header: unknown, etag: string): boolean {
   const text = Array.isArray(header) ? header.filter((h): h is string => typeof h === 'string').join(',') : header;
   if (typeof text !== 'string' || text === '') return false;
-  const mine = opaqueTags(etag).filter((t): t is string => t !== null);
-  return opaqueTags(text).some((t) => t === null || mine.includes(t));
+  if (text.trim() === '*') return true;
+  if (/\*/.test(text.replace(/"[^"]*"/g, ''))) return false; // a `*` inside a list makes the whole field invalid
+  const mine = opaqueTags(etag);
+  return opaqueTags(text).some((t) => mine.includes(t));
 }
 
 // ── Issue time ──
