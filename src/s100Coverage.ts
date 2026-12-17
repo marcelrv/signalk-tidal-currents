@@ -51,6 +51,7 @@ import { CtxLayer, ResolveCtx, stationReachKm } from './resolve.js';
 import { S100_DEFAULT_BUDGET, S100_MAX_STEPS, gridHasValueInBox, gridNodesInBox } from './s100Sample.js';
 import { S100_DEFAULT_STEP_MS, ranksIn } from './s100SampleStations.js';
 import { LEGACY_HARMONIC_ID } from './s100Types.js';
+import { waterLevelEligibility } from './waterLevelDatum.js';
 
 /** Version of the `/coverage` body shape; part of the top-level ETag so an upgrade that changes the body changes it. */
 export const COVERAGE_SCHEMA = 1;
@@ -59,66 +60,9 @@ export type CoverageQuantity = 'current' | 'waterLevel';
 
 // ── Water level: datum vocabulary and the S-104 eligibility rule ──
 
-/**
- * `datum` strings of the catalog (router-data#45) and the S-100 vertical datum code each maps to.
- * `null` = no code chosen yet (the string is known, the mapping is not).
- * PROVISIONAL: the mapping is agreed with router-data#29; only the obvious codes are filled in.
- */
-export const WATER_LEVEL_DATUMS: Readonly<Record<string, number | null>> = {
-  // TODO(router-data#29): model-native has no S-100 code until reference-level grids exist (router-data#28).
-  model_native: null,
-  msl: 3,
-  lat: 23,
-  mllw: 12,
-  // TODO(router-data#29): chart datum of the Canadian Hydrographic Service, no S-100 code chosen.
-  chs_cd: null,
-  // TODO(router-data#29): International Great Lakes Datum 1985, no S-100 code chosen.
-  igld85: null,
-  // TODO(router-data#29): low water datum, no S-100 code chosen.
-  lwd: null,
-};
-
-/** `datum_method` values of the catalog (router-data#45): how the level was tied to its datum. */
-export const WATER_LEVEL_DATUM_METHODS: readonly string[] = [
-  'raw',
-  'model_mdt',
-  'model_mean',
-  'provider_field',
-  'official_grid',
-  'tide_model_grid',
-];
-
-export interface WaterLevelEligibility {
-  /** S-100 vertical datum code; null when the datum is missing, unknown or has no code yet. */
-  s100VerticalDatum: number | null;
-  s104Eligible: boolean;
-  notEligibleReason?: string;
-}
-
-/**
- * Can a water-level source be served as S-104? Pure. A missing datum is never
- * defaulted. Eligible only when the datum maps to an S-100 code, is not
- * `model_native` and the method is not `raw` (model level is refused until the
- * reference-level grids of router-data#28 convert it). A method that is not in
- * the vocabulary is refused; a missing method is not (the datum alone says what
- * the level refers to).
- */
-export function waterLevelEligibility(datum: string | null | undefined, datumMethod: string | null | undefined): WaterLevelEligibility {
-  const no = (s100VerticalDatum: number | null, notEligibleReason: string): WaterLevelEligibility => ({
-    s100VerticalDatum,
-    s104Eligible: false,
-    notEligibleReason,
-  });
-  if (datum === null || datum === undefined || datum === '') return no(null, 'vertical datum unknown');
-  if (!Object.prototype.hasOwnProperty.call(WATER_LEVEL_DATUMS, datum)) return no(null, `unknown vertical datum '${datum}'`);
-  const code = WATER_LEVEL_DATUMS[datum];
-  if (datum === 'model_native') return no(null, 'model-native water level is refused until reference-level grids exist (router-data#28)');
-  if (code === null) return no(null, `no S-100 vertical datum code for '${datum}' yet (router-data#29)`);
-  if (datumMethod === 'raw') return no(code, 'raw model level is refused until reference-level grids exist (router-data#28)');
-  if (datumMethod !== null && datumMethod !== undefined && !WATER_LEVEL_DATUM_METHODS.includes(datumMethod))
-    return no(code, `unknown datum method '${datumMethod}'`);
-  return { s100VerticalDatum: code, s104Eligible: true };
-}
+// One rule for the catalog, the download planner and /coverage: defined in waterLevelDatum.ts, re-exported here.
+export { WATER_LEVEL_DATUMS, WATER_LEVEL_DATUM_METHODS, waterLevelEligibility } from './waterLevelDatum.js';
+export type { WaterLevelEligibility } from './waterLevelDatum.js';
 
 /**
  * A water-level source for the builder. Nothing in the plugin supplies one yet (the loader in
