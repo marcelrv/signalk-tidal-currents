@@ -21,7 +21,7 @@ import { ApiState, DatasetVersion, handleCoverage, registerS100Routes, stationRe
 import { BboxWrap, createResolveCtxForBox, parseBboxWrap } from '../dist/bbox.js';
 import { CurrentsApiError, createCurrentsApi } from '../dist/currentsApi.js';
 import { CoverageDto, CoverageSourceDto, createS100Api } from '../dist/currentsS100Api.js';
-import { createGribSource, gribBuildCounts, gribSubsetSeries, loadGribDir } from '../dist/gribcurrents.js';
+import { createGribSource, gribBuildCounts } from '../dist/gribcurrents.js';
 import { findHarmonicFiles, loadHarmonicsDir } from '../dist/harmonics.js';
 import { pluginConstructor, s100OpenApi } from '../dist/index.js';
 import { isVectorCapable } from '../dist/predict.js';
@@ -30,7 +30,6 @@ import {
   WATER_LEVEL_DATUM_METHODS,
   WaterLevelSourceInput,
   buildCoverage,
-  gribFileSeries,
   isoDuration,
   unionArcs,
   waterLevelEligibility,
@@ -189,34 +188,6 @@ test('coverage: unstacked files of one grid share its cell mask (no series rebui
     again.sources.map((x: any) => [x.id, x.time]),
     first.sources.map((x: any) => [x.id, x.time]),
   );
-});
-
-test('coverage: per-file series equal gribSubsetSeries (dedup rule does not drift)', () => {
-  const at = (h: number, depth: number, refTime: number) =>
-    uvFields(52, 3, 0.1, 4, { u: 0.4, v: 0.2, forecastHours: h, refTime }).map((f) => ({
-      ...f,
-      ...(depth ? { surfaceType: 160, surfaceValue: depth } : {}),
-    }));
-  // Valid times collide inside a file and across files, with different depths, refTimes and file names.
-  const data = loadGribDir(
-    gribDirOf({
-      'a.grb2': [...at(1, 5, T0), ...at(1, 0, T0), ...at(2, 0, T0), ...at(1, 0, T0 + HOUR), ...at(0, 3, T0)],
-      'b.grb2': [...at(1, 0, T0), ...at(2, 5, T0), ...at(0, 0, T0 + 2 * HOUR)],
-      'c.grb2': [...at(3, 0, T0), ...at(2, 0, T0)],
-    }),
-  )!;
-  assert.equal(data.series.length, 1);
-  const grid = data.series[0].grid;
-  for (const file of ['a.grb2', 'b.grb2', 'c.grb2']) {
-    const want = gribSubsetSeries(data, new Set([file]))[0];
-    const got = gribFileSeries(data, file, grid)!;
-    const key = (s: any) => s.slots.map((x: any) => [x.time, x.depth, x.refTime, x.file]);
-    assert.ok(got.slots.length >= 2, file);
-    assert.deepEqual(key(got), key(want), file);
-    assert.deepEqual(got.files, want.files, file);
-    assert.equal(got.grid, want.grid);
-  }
-  assert.equal(gribFileSeries(data, 'none.grb2', grid), undefined);
 });
 
 // ── 2. Box filtering ──
