@@ -232,6 +232,9 @@ test('coverage: extent rounding is outward, so a positive-width arc never collap
   // A positive-width arc narrower than the 1e-9 decimal tolerance still gets a positive width and covers the arc.
   const narrow = unionArcs([{ start: 10, width: 5e-11 }])!;
   assert.ok(narrow.east > narrow.west && narrow.west <= 10 && narrow.east >= 10 + 5e-11);
+  // Only float noise is forgiven: a real 5e-11 degree offset rounds strictly outward, 0.1 + 0.2 still snaps to 0.3.
+  assert.deepEqual(unionArcs([{ start: 4.00000000005, width: 0 }]), { west: 4, east: 4.000001 });
+  assert.deepEqual(unionArcs([{ start: 0.1 + 0.2, width: 0 }]), { west: 0.3, east: 0.3 });
   // An exact point stays a point.
   assert.deepEqual(unionArcs([{ start: 10, width: 0 }]), { west: 10, east: 10 });
   // One longitude (one station, or several on the same meridian) keeps its single value, 180 on the antimeridian.
@@ -247,6 +250,16 @@ test('coverage: extents never shrink: a point and a grid edge stay inside their 
   assert.ok(g.extent.south <= 52.999999, JSON.stringify(g.extent));
   assert.deepEqual(unionArcs([{ start: 5.0000004, width: 0 }]), { west: 5, east: 5.000001 });
   assert.deepEqual(unionArcs([{ start: -180, width: 0 }]), { west: 180, east: 180 });
+});
+
+test('coverage: lat extent rounds a real 5e-11 offset outward, float noise not', async () => {
+  const at = async (lat: number) =>
+    sourceOf(await cover(stateOf({ utcef: { 'u.utcef': [['P', lat, 5]] } }), '4,-1,6,60'), 'utcef:u.utcef').extent;
+  const hi = await at(4.00000000005);
+  assert.equal(hi.south, 4);
+  assert.equal(hi.north, 4.000001, 'north rounds up past the 5e-11 offset');
+  const noisy = await at(0.1 + 0.2);
+  assert.deepEqual([noisy.south, noisy.north], [0.3, 0.3]);
 });
 
 test('coverage: unionArcs picks the smallest arc, whatever the frame', () => {
@@ -1209,7 +1222,11 @@ test('openapi: /s111 and /s104 are drafts with the agreed parameters and respons
   assert.doesNotMatch(draft.paths['/s104'].get.responses['400'].description, /step/);
   assert.match(draft.paths['/s111'].get.responses['400'].description, /step/);
   const cov = spec.paths['/coverage'].get;
-  assert.deepEqual(Object.keys(cov.responses).sort(), ['200', '400', '500', '503'], 'no 304 on /coverage');
+  assert.deepEqual(
+    Object.keys(cov.responses).sort(),
+    ['200', '304', '400', '500', '503'],
+    '304 is documented as host-produced (If-None-Match)',
+  );
   assert.equal(cov['x-status'], 'implemented');
   assert.match(cov.description, /router-data#29/);
   for (const d of ['msl', 'lat', 'mllw', 'model_native', 'chs_cd', 'igld85', 'lwd', 'raw', 'model_mdt', 'tide_model_grid'])
@@ -2152,4 +2169,10 @@ test("coverage: an unstacked older file shadowed by a newer file's NaN-winning s
   const [listed, sampled] = await listedAndSampled(state, W, 'grib:old.grb2');
   assert.equal(sampled, true, 'the sampler finds values from the older file');
   assert.equal(listed, true, '/coverage lists grib:old.grb2');
+});
+
+test('openapi: the download SSE responses declare a text/event-stream body', () => {
+  const spec = pluginSpec();
+  for (const p of ['/downloads/events', '/downloads/{id}/events'])
+    assert.deepEqual(spec.paths[p].get.responses['200'].content, { 'text/event-stream': { schema: { type: 'string' } } }, p);
 });

@@ -1416,14 +1416,17 @@ const openApiSpec = {
     '/downloads/events': {
       get: {
         summary: 'Server-sent events: every download job that reaches a terminal state',
-        responses: { '200': { description: 'text/event-stream' } },
+        responses: { '200': { description: 'OK', content: { 'text/event-stream': { schema: { type: 'string' } } } } },
       },
     },
     '/downloads/{id}/events': {
       get: {
         summary: 'Server-sent events: progress of one download job',
         parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }],
-        responses: { '200': { description: 'text/event-stream' }, '404': { description: 'Unknown job id' } },
+        responses: {
+          '200': { description: 'OK', content: { 'text/event-stream': { schema: { type: 'string' } } } },
+          '404': { description: 'Unknown job id' },
+        },
       },
     },
     '/coverage': structuredClone(s100OpenApi.paths['/coverage']),
