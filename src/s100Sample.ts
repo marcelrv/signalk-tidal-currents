@@ -271,9 +271,10 @@ export function gridNodesInBox(g: GridSeries['grid'], box: BboxWrap, stride = 1)
  * value only from the node's own stored pair, never an interpolated one, so a node whose own values are NaN does not
  * count even when a neighbour has a value (the sea test `gribSeriesDefinedAt` renormalises over the cell's corners and
  * would accept it). No interpolation and no `gribSeriesDefinedAt` here: typed-array reads with an early exit, at
- * most nodes x slots (an all-NaN depth is the worst case). `series.cellMask` (built over every slot of the series,
- * so a superset of any depth subset) is only a cheap pre-filter: bit 0 is clear when no corner of the node's cell
- * has a value in any slot, and a node with its own pair always has bit 0 set.
+ * most nodes x slots (an all-NaN depth over sea nodes is the worst case). `series.cellMask` (built over every slot of
+ * the series, so a superset of any depth subset) is a cheap per-node pre-filter checked before any slot is read: bit 0
+ * is clear when no corner of the node's cell has a value in any slot, and a node with its own pair always has bit 0
+ * set, so an all-land box costs one mask read per node, independent of the slot count.
  */
 export function gridHasValueInBox(series: GridSeries, box: BboxWrap, stride = 1): boolean {
   const g = series.grid;
@@ -281,16 +282,15 @@ export function gridHasValueInBox(series: GridSeries, box: BboxWrap, stride = 1)
   if (rows.length === 0 || series.slots.length === 0) return false;
   const runs = columnRuns(g, box, stride);
   const { cellMask } = series;
-  // Slot by slot, node by node: a node counts when its own u and v are both defined in the same slot (no node-sized list).
-  for (const slot of series.slots) {
-    const { u, v } = slot;
-    for (const j of rows)
-      for (const run of runs)
-        for (const c of run) {
-          const idx = j * g.ni + c.k;
-          if ((cellMask[idx] & 1) !== 0 && !Number.isNaN(u[idx]) && !Number.isNaN(v[idx])) return true;
-        }
-  }
+  // Node by node (pre-filter once per node), then slot by slot: a node counts when its own u and v are both defined
+  // in the same slot. No node-sized list; the first hit returns.
+  for (const j of rows)
+    for (const run of runs)
+      for (const c of run) {
+        const idx = j * g.ni + c.k;
+        if (!(cellMask[idx] & 1)) continue;
+        for (const slot of series.slots) if (!Number.isNaN(slot.u[idx]) && !Number.isNaN(slot.v[idx])) return true;
+      }
   return false;
 }
 
