@@ -434,7 +434,7 @@ test('an explicit source labels the instance with the requested id even when ano
     b.instances.map((i) => i.datasetId),
     ['B'],
   );
-  // Two harmonic entries: the legacy source has no per-file provenance, the answer still carries the requested one.
+  // Two harmonic entries: the legacy stations are named by the first one only (the id /coverage lists); a later one is unknown.
   const legacy: ApiState = {
     data: legacyData,
     error: null,
@@ -444,8 +444,9 @@ test('an explicit source labels the instance with the requested id even when ano
       { id: 'H2', type: 'harmonic', files: [] },
     ],
   };
-  const lb = await sampleS111Stations(legacy, { box: box('5,53,5.5,53.5'), ...WIN, source: 'H2' });
-  assert.equal(lb.instances[0].datasetId, 'H2');
+  const lb = await sampleS111Stations(legacy, { box: box('5,53,5.5,53.5'), ...WIN, source: 'H1' });
+  assert.equal(lb.instances[0].datasetId, 'H1');
+  await assert.rejects(sampleS111Stations(legacy, { box: box('5,53,5.5,53.5'), ...WIN, source: 'H2' }), /unknown source/);
   const lm = await sampleS111Stations(legacy, { box: box('5,53,5.5,53.5'), ...WIN });
   assert.equal(lm.instances[0].datasetId, 'H1');
 });

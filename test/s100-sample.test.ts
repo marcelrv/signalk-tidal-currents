@@ -7,6 +7,8 @@
  */
 
 import { strict as assert } from 'node:assert';
+import * as fs from 'node:fs';
+import * as path from 'node:path';
 import { test } from 'node:test';
 
 import { ApiState, resolveVector } from '../dist/api.js';
@@ -533,6 +535,53 @@ test('a fallback instance is labelled from its answering file, grib:<basename> w
   );
 });
 
+test('merged: unstacked files on one grid are separate instances, one grib:<file> id each, values equal the per-file samples', async () => {
+  const fields = (hours: number[], a: number) => series(52.9, 4.9, 0.1, 3, hours, ramp(3, a, 0.1), ramp(3, 0.1, 0.1));
+  const dir = gribDirOf({ 'a.grb2': fields([0, 1], 0.4), 'b.grb2': fields([2, 3], 0.9) });
+  fs.mkdirSync(path.join(dir, 'sub'));
+  fs.renameSync(path.join(dir, 'b.grb2'), path.join(dir, 'sub', 'b.grb2'));
+  const state: ApiState = { data: null, error: null, preferGrib: true, grib: createGribSource(dir, 0) };
+  const req = { box: W, start: T0, end: T0 + 3 * HOUR };
+  const merged = await sampleS111Grid(state, req);
+  assert.deepEqual(
+    merged.instances.map((i) => i.datasetId),
+    ['grib:a.grb2', 'grib:sub/b.grb2'],
+  );
+  assert.deepEqual(merged.instances[0].times, [T0, T0 + HOUR]);
+  assert.deepEqual(merged.instances[1].times, [T0 + 2 * HOUR, T0 + 3 * HOUR]);
+  for (const [k, id] of ['grib:a.grb2', 'grib:sub/b.grb2'].entries()) {
+    const own = await sampleS111Grid(state, { ...req, source: id });
+    const times = merged.instances[k].times;
+    const idx = times.map((t) => own.instances[0].times.indexOf(t));
+    assert.ok(idx.every((i) => i >= 0));
+    times.forEach((_, ti) => {
+      assert.deepEqual(Array.from(merged.values[k].speeds[ti]), Array.from(own.values[0].speeds[idx[ti]]));
+      assert.deepEqual(Array.from(merged.values[k].directions[ti]), Array.from(own.values[0].directions[idx[ti]]));
+    });
+  }
+});
+
+test('merged: a request between two unstacked files still brackets on the merged series, each time in its own file instance', async () => {
+  const fields = (hours: number[], a: number) => series(52.9, 4.9, 0.1, 3, hours, ramp(3, a, 0.1), ramp(3, 0.1, 0.1));
+  const dir = gribDirOf({ 'a.grb2': fields([0, 1], 0.4), 'b.grb2': fields([3, 4], 0.9) });
+  const state: ApiState = { data: null, error: null, preferGrib: true, grib: createGribSource(dir, 0) };
+  const out = await sampleS111Grid(state, { box: W, start: T0 + 2 * HOUR, end: T0 + 2 * HOUR });
+  assert.deepEqual(
+    out.instances.map((i) => i.datasetId),
+    ['grib:a.grb2', 'grib:b.grb2'],
+  );
+  assert.deepEqual(out.instances[0].times, [T0 + HOUR]);
+  assert.deepEqual(out.instances[1].times, [T0 + 3 * HOUR]);
+});
+
+test('merged: claims do not scale with the slot count for one unstacked grid', async () => {
+  const state = stateOf({ 'a.grb2': series(52.0, 4.0, 0.1, 9, hoursTo(10), ramp(9, 0.3, 0.02), ramp(9, 0.1, 0.01)) });
+  const counters = newCounters();
+  const out = await sampleS111Grid(state, { box: box('4,52,4.8,52.8'), ...WIN }, { counters });
+  assert.equal(out.instances[0].times.length, 10);
+  assert.equal(counters.claims, 81);
+});
+
 test('times include the bracketing slots when the window lies between slots', async () => {
   const state = stateOf({ 'a.grb2': series(52.0, 4.0, 0.1, 4, hoursTo(4), ramp(4, 0.3, 0.02), ramp(4, 0.1, 0.01)) }, [
     { id: 'dsA', files: ['a.grb2'] },
@@ -804,4 +853,142 @@ test('depth: a shadowed instance at another depth does not count', async () => {
     'the shadowed instance is dropped',
   );
   assert.equal(out.depth, undefined);
+});
+
+test('depth selector: interleaved 5 m / 20 m / 5 m slots are rejected without depth, selected with it', async () => {
+  const mk = (h: number, m: number, u0: number) => atDepth(series(52.9, 4.9, 0.1, 7, [h], ramp(7, u0, 0.03), ramp(7, -0.1, 0.02)), m);
+  const files = { 'a.grb2': [...mk(0, 5, 0.2), ...mk(1, 20, 0.6), ...mk(2, 5, 0.3)] };
+  const state = stateOf(files, [{ id: 'A', files: ['a.grb2'] }]);
+  const win = { box: W, start: T0, end: T0 + 2 * HOUR };
+  for (const source of [undefined, 'A']) {
+    await assert.rejects(
+      sampleS111Grid(state, { ...win, source }),
+      (e: unknown) => e instanceof S100RequestError && /mix current depths/.test(e.message) && /depth=/.test(e.message),
+    );
+    const shallow = await sampleS111Grid(state, { ...win, source, depth: 5 });
+    assert.deepEqual(shallow.depth, { kind: 'heightOrDepth', depth: 5, verticalDatum: 3 });
+    assert.deepEqual(shallow.instances[0].times, [T0, T0 + 2 * HOUR]);
+    const deep = await sampleS111Grid(state, { ...win, source, depth: 20 });
+    assert.deepEqual(deep.depth, { kind: 'heightOrDepth', depth: 20, verticalDatum: 3 });
+    assert.deepEqual(deep.instances[0].times, [T0 + HOUR]);
+    // A window between the 5 m slots, holding only the 20 m one: depth filtering happens before bracketing, so the
+    // 5 m slots on both sides are used (not the 20 m slot inside the window).
+    const between = await sampleS111Grid(state, { ...win, source, start: T0 + 45 * MIN, end: T0 + 75 * MIN, depth: 5 });
+    assert.deepEqual(between.instances[0].times, [T0, T0 + 2 * HOUR]);
+    // Without the depth the same window holds the 20 m slot (01:00) and its 5 m brackets: refused as a mix.
+    await assert.rejects(sampleS111Grid(state, { ...win, source, start: T0 + 45 * MIN, end: T0 + 75 * MIN }), /mix current depths/);
+  }
+  // Values at the selected depth are the slot values: the 20 m slot at hour 1 against a window of that hour alone.
+  const alone = await sampleS111Grid(stateOf({ 'a.grb2': mk(1, 20, 0.6) }), { box: W, start: T0 + HOUR, end: T0 + HOUR });
+  const picked = await sampleS111Grid(state, { box: W, start: T0, end: T0 + 2 * HOUR, depth: 20 });
+  assert.deepEqual(picked.values[0].speeds[0], alone.values[0].speeds[0]);
+  assert.deepEqual(picked.values[0].directions[0], alone.values[0].directions[0]);
+  // A depth nothing has, and a bad depth.
+  await assert.rejects(sampleS111Grid(state, { ...win, depth: 7 }), /at depth 7 m/);
+  await assert.rejects(sampleS111Grid(state, { ...win, depth: -1 }), S100RequestError);
+});
+
+test('depth selector: another geometry at another depth is not pulled in by bracketing', async () => {
+  const files = {
+    'fine.grb2': atDepth(series(52.9, 4.9, 0.1, 7, [0, 2], ramp(7, 0.2, 0.03), ramp(7, -0.1, 0.02)), 5),
+    // Coarser grid at 20 m, with a slot between the 5 m ones.
+    'coarse.grb2': atDepth(series(52.0, 4.0, 0.5, 9, [1], ramp(9, 1, 0.1), ramp(9, 0.5, 0.05)), 20),
+  };
+  const state = stateOf(files, [
+    { id: 'fine', files: ['fine.grb2'] },
+    { id: 'coarse', files: ['coarse.grb2'] },
+  ]);
+  const req = { box: box('4,52,8,56'), start: T0, end: T0 + 2 * HOUR };
+  await assert.rejects(sampleS111Grid(state, req), /mix current depths/);
+  const out = await sampleS111Grid(state, { ...req, depth: 5 });
+  assert.deepEqual(
+    out.instances.map((i) => i.datasetId),
+    ['fine'],
+  );
+  assert.deepEqual(out.depth, { kind: 'heightOrDepth', depth: 5, verticalDatum: 3 });
+  // A window between the 5 m slots, where only the other geometry's 20 m slot lies: the 5 m slots bracket it.
+  const between = await sampleS111Grid(state, { ...req, start: T0 + 45 * MIN, end: T0 + 75 * MIN, depth: 5 });
+  assert.deepEqual(
+    between.instances.map((i) => [i.datasetId, i.times]),
+    [['fine', [T0, T0 + 2 * HOUR]]],
+  );
+  // The budget counts only the selected depth's slots.
+  const counters = newCounters();
+  await sampleS111Grid(state, { ...req, depth: 20 }, { counters });
+  assert.equal(counters.values, counters.nodes * 1);
+});
+
+/** Per time, the dataset ids that emit a finite value at a node (merged output must give each node one owner). */
+function ownersByTime(out: S111Data): Map<number, string[]> {
+  const owners = new Map<number, string[]>();
+  out.instances.forEach((inst, i) => {
+    inst.times.forEach((t, k) => {
+      if (Array.from(out.values[i].speeds[k]).some((sp) => Number.isFinite(sp))) owners.set(t, [...(owners.get(t) ?? []), inst.datasetId]);
+    });
+  });
+  return owners;
+}
+
+test('a node two non-global grids both hold near the western edge has exactly one owner, the higher priority one', async () => {
+  // A (priority, lon0 359.8) and B (lon0 359.5) both store the node at -0.2, lat 0.
+  const state = stateOf(
+    {
+      'a.grb2': series(-0.2, 359.8, 0.1, 5, [0, 1, 2], ramp(5, 1, 0.1), ramp(5, 0.5, 0.1)),
+      'b.grb2': series(-0.2, 359.5, 0.1, 8, [0, 1, 2], ramp(8, 3, 0.1), ramp(8, 2, 0.1)),
+    },
+    [
+      { id: 'A', files: ['a.grb2'] },
+      { id: 'B', files: ['b.grb2'] },
+    ],
+  );
+  const out = await sampleS111Grid(state, { box: box('-0.21,-0.01,-0.19,0.01'), start: T0, end: T0 + 2 * HOUR });
+  const owners = ownersByTime(out);
+  assert.equal(owners.size, 3);
+  for (const [t, who] of owners) assert.deepEqual(who, ['A'], `time ${t}`);
+  assert.ok(assertMatchesVector(state, out) >= 3);
+  const r = resolveVector(state, 0, -0.2, T0);
+  assert.ok(r && r.source === 'grib' && r.series?.grid.ni === 5);
+});
+
+test("coastline: a sea node of B on A's land column is emitted by B with the value /vector gives", async () => {
+  const nan = Number.NaN;
+  const state = stateOf(
+    {
+      'a.grb2': series(52.0, 4.0, 0.25, 3, [0, 1], [1, nan, 1, 1, nan, 1, 1, nan, 1], [0.5, nan, 0.5, 0.5, nan, 0.5, 0.5, nan, 0.5]),
+      'b.grb2': series(52.0, 3.75, 0.25, 5, [0, 1], ramp(5, 2, 0.2), ramp(5, 1, 0.1)),
+    },
+    [
+      { id: 'A', files: ['a.grb2'] },
+      { id: 'B', files: ['b.grb2'] },
+    ],
+  );
+  const out = await sampleS111Grid(state, { box: box('4.2,52.2,4.3,52.3'), start: T0, end: T0 + HOUR });
+  const owners = ownersByTime(out);
+  assert.ok(owners.size > 0);
+  for (const [t, who] of owners) assert.deepEqual(who, ['B'], `time ${t}`);
+  assert.ok(assertMatchesVector(state, out) >= 1);
+  const r = resolveVector(state, 52.25, 4.25, T0);
+  assert.ok(r && r.source === 'grib' && r.series?.grid.ni === 5);
+});
+
+test('fine grid east edge: a coincident node of a coarser lower-priority grid is FILL, A owns it like /vector', async () => {
+  const lo0 = 5.1237;
+  const east = lo0 + 5 * 0.001;
+  const state = stateOf(
+    {
+      'a.grb2': series(52.3, lo0, 0.001, 6, [0, 1], ramp(6, 1, 0.1), ramp(6, 0.5, 0.1)),
+      'b.grb2': series(52.29, east - 0.01, 0.005, 4, [0, 1], ramp(4, 3, 0.1), ramp(4, 2, 0.1)),
+    },
+    [
+      { id: 'A', files: ['a.grb2'] },
+      { id: 'B', files: ['b.grb2'] },
+    ],
+  );
+  const out = await sampleS111Grid(state, { box: box(`${east - 0.0004},52.2995,${east + 0.0004},52.3005`), start: T0, end: T0 + HOUR });
+  const owners = ownersByTime(out);
+  assert.ok(owners.size > 0);
+  for (const [t, who] of owners) assert.deepEqual(who, ['A'], `time ${t}`);
+  assert.ok(assertMatchesVector(state, out) >= 1);
+  const r = resolveVector(state, 52.3, east, T0);
+  assert.ok(r && r.source === 'grib' && r.series?.grid.ni === 6);
 });

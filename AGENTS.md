@@ -117,8 +117,32 @@ harmonic currents — see `specs/utcef-specification.md` in `router-data`).
   `stations`, own `times`, one `Float32Array` per time; NaN = FILL). Plain data
   only: no import from `@dirkwa/s-100` (an optional dependency), so nothing
   that runs for a non-S-100 user pulls it in.
+- `src/s100Coverage.ts` — `GET /coverage` (plugin router only, behind
+  `router.access('readonly')`; NOT on the `/signalk/v2/api/currents` mount) and
+  `coverage(bbox, {quantity?})` on the separate in-process handle `tidalCurrentsS100` (`src/currentsS100Api.ts`): one JSON answer
+  from one handler (`handleCoverage` stub in `api.ts` does
+  `await import('./s100Coverage.js')`, so nothing S-100 loads, or stays in
+  memory, until the first request; a test pins this with a loader hook).
+  Metadata only: `sources[]` per dataset with data INSIDE the box (nothing in the box = not listed, not filed)
+  in the resolver's layer order, each describing its whole dataset (full extent, times, finest resolution;
+  only `nodesInBox` depends on the box). Ids are the samplers' `source=` vocabulary, each sampler accepting its own kind:
+  `sampleS111Grid` the stack ids of GRIB datasets and `grib:<file>`; `sampleS111Stations` the stack ids of UTCEF /
+  harmonic datasets, `utcef:<file>` and `legacy:harmonic` (`LEGACY_HARMONIC_ID`, s100Types.ts; the legacy stations when the stack has no harmonic entry or its first harmonic entry has a reserved id; only `legacyHarmonicLabel` is accepted for them; file = dataset-relative
+  path). Reserved ids: `merged` and the prefixes `grib:`, `utcef:`, `orphan:`, `legacy:` belong to the selector vocabulary (`RESERVED_SOURCE_ID`, catalogTypes.ts); `validateSource` drops a catalog source using one, and /coverage skips a stack dataset with a `merged`, `grib:`, `utcef:` or `legacy:` id (an older manifest). A GRIB dataset with several depths is listed once PER DEPTH (same id, own depth/time/nodes; select a depth
+  with the sampler's `depth` = the entry's `depth.depth`, `depth` is required only when more than one depth CONTRIBUTES values to the response after ownership (a fully shadowed depth, or one whose values are all land/NaN in the response, does not count, only depths that contribute values count; with an explicit `source=` there is no ownership step, all of that dataset's values in the window count; the window and its bracketing slots are considered, across all datasets), otherwise that single depth is returned; known limitation: the loader keeps only the shallowest complete level per valid time and grid, so a deeper level at such a time is not loaded and the deeper entry lacks that time). `files[]` = how they split into S-111 (layout, depth) and S-104 (vertical datum). ETags (per source:
+  id + manifest version from `ApiState.datasetVersions()` + file size/mtime + the served extent/resolution/depth/
+  time; top level hashes the whole body inputs incl. `COVERAGE_SCHEMA`, budget and step cap; no cache, so they
+  follow a download, delete or priority change at once; a file replaced outside the manager shows when the loader re-reads it, about every 60 s, and a source ETag may change before the body in that window). The 500 and 503 bodies are fixed messages (causes are
+  logged); `HarmonicsData.loadedFiles` records the HARMONIC/IDX pair, so coverage never searches for the harmonic pair; a coverage request may still refresh the dataset rank, which walks the data directory for GRIB/UTCEF files. `nodesInBox` uses `gridNodesInBox` (s100Sample.ts, same row/column
+  selection as the plans) and `ranksIn` (stations). Water level is schema
+  only: `waterLevelEligibility` is the pure rule (datum vocabulary of
+  router-data#45; codes provisional, router-data#29), `buildCoverage` takes
+  optional `waterLevelSources`; nothing supplies them yet. The OpenAPI draft
+  (`/coverage`, `/s111`, `/s104`, with Dirk's settled decisions from #19) is the
+  exported `s100OpenApi` in `index.ts`; `npm run openapi:dump` writes it to
+  `docs/s100-openapi.json`.
 - `src/s100Sample.ts` — `sampleS111Grid(state, {box, start, end, source?,
-stride?}, {budget?, yieldMs?, signal?, now?, counters?})` → `S111Data`, GRIB
+stride?, depth?}, {budget?, yieldMs?, signal?, now?, counters?})` → `S111Data`, GRIB
   only (UTCEF/stations = 4b). Not imported by `index.ts`/`api.ts`, no module
   cache. One instance per (layer, grid geometry) reaching the box, on the
   source's OWN nodes (no resampling; `stride` = every n-th node from grid index
@@ -127,7 +151,9 @@ stride?}, {budget?, yieldMs?, signal?, now?, counters?})` → `S111Data`, GRIB
   (hourly slots, request 01:10–01:50 → 01:00 and 02:00; the budget counts them
   too), values straight from the slot (u/v m/s → knots, direction TOWARD), never
   interpolated. `S111Data.depth` is set when the contributing slots are
-  subsurface (type 160, one depth; mixed depths → `S100RequestError`). Ownership per (node,
+  subsurface (type 160, one depth; mixed depths → `S100RequestError` telling the caller to pass `depth=<m>`). `depth`
+  (m below the surface, 1e-6 compare) filters each series' slots to that depth BEFORE windowing/bracketing
+  (merged and explicit sources, budget and suggestions too); ownership is unchanged (`claimAt` on the full series). Ownership per (node,
   time) = `claimAt` (its optional `TimeDependence` out-flag) answers with this
   layer/series, else NaN; claims run once per range key (which GRIB series are
   in range) for all sea nodes, only flagged coastline nodes are re-claimed per
@@ -319,8 +345,10 @@ lon, limit?), getTimeline(id, startIso, endIso, stepMinutes?) }`; both
   `invoke` passes each body through a JSON round-trip (undefined keys dropped,
   NaN → null, no references into plugin state): keep it, it IS the parity. A
   route error status rejects with `CurrentsApiError {status, body}`; a
-  handler that returns without answering rejects with 500 (`invoke` guard —
-  the handlers must answer synchronously). ONE
+  handler that returns without answering rejects with 500 (`invoke` guard: a
+  sync handler must answer before it returns; an async one, such as
+  `handleCoverage`, may return a promise and must answer before that promise
+  settles). ONE
   frozen handle per plugin instance, reading `state` live and gated on the
   `running` flag (set as the LAST step of `start()`, so a start() that throws
   halfway never serves; cleared first thing in `stop()`), emitted
@@ -329,6 +357,19 @@ lon, limit?), getTimeline(id, startIso, endIso, stepMinutes?) }`; both
   at 1000 values per name, so never emit on a data reload or a restart. Bump
   `CURRENTS_API_VERSION` (and document it) only for a change that would break
   a consumer; adding a method or a JSON field is not one.
+- `src/currentsS100Api.ts` — the SEPARATE in-process handle for S-100, property
+  **`tidalCurrentsS100`** (`S100_API_PROPERTY`, `apiVersion` 1): `{ apiVersion,
+providerId, coverage(bbox, {quantity?}) }` (types only, not on the object:
+  `s111`, `s104`, `onChange` for subprojects 6/7; `/s111` answers must carry a
+  DISTINCT `fileName`, the charts provider keys datasets by file name). It
+  calls `handleCoverage` (the api.ts stub: lazy import of `s100Coverage.js`,
+  `running` re-check after it) through `invoke`, so the JSON is the HTTP JSON.
+  Same lifecycle as `currentsApi`: ONE frozen object per plugin instance,
+  gated on `running`, emitted once in `start()` after `currentsApi` (each emit
+  in its own try/catch; a failed emit is retried on the next start). It must
+  import NO S-100 runtime code and is deliberately not named `s100*` (the
+  zero-cost test's S-100 module pattern; the test asserts it loads at start).
+  The `Coverage*Dto` types live here. `currentsApi` has no S-100 methods.
 - `src/api.ts` — REST routes, express-free (`RouterLike` shim). Mounted at
   `/plugins/signalk-tidal-currents` (via `registerWithRouter`) **and**
   `/signalk/v2/api/currents` (via an app.get prefix shim in `start()`).

@@ -4,7 +4,7 @@
 import { strict as assert } from 'node:assert';
 import { test } from 'node:test';
 
-import { parseGrib2, sampleGrid, Grib2Grid } from '../dist/grib2.js';
+import { parseGrib2, sampleGrid, locateGridCell, Grib2Grid } from '../dist/grib2.js';
 import {
   BitWriter,
   encodeGrib2File,
@@ -328,3 +328,40 @@ test(
     }
   },
 );
+
+// ── locateGridCell at the edges of a non-global grid ──────────────────
+
+/** A longitude in [-180, 180), the way node longitudes are normalised for output. */
+const norm180 = (lon: number): number => ((((lon + 180) % 360) + 360) % 360) - 180;
+
+test('locateGridCell: a non-global grid with lon0 359.8 accepts its own west-edge column, not a position west of it', () => {
+  const g: Grib2Grid = { ni: 5, nj: 3, lat0: 0, lon0: 359.8, di: 0.1, dj: 0.1, globalLon: false };
+  const west = norm180(359.8); // -0.20000000000004547: a hair west of lon0 in the wrapped frame
+  const c = locateGridCell(g, 0, west);
+  assert.ok(c, 'west-edge node is inside its own grid');
+  assert.equal(c.i0, 0);
+  assert.ok(c.wx < 1e-6);
+  assert.equal(locateGridCell(g, 0, norm180(359.8 - 0.01)), null);
+  assert.equal(locateGridCell(g, 0, west - 1e-6), null);
+  const east = locateGridCell(g, 0, 0.2);
+  assert.ok(east, 'east-edge node is accepted');
+  assert.ok(east.i0 + east.wx > 4 - 1e-6, 'at column 4 (cell 3 with weight ~1 is the same node)');
+  assert.equal(locateGridCell(g, 0, 0.21), null);
+});
+
+test('locateGridCell: the east-edge node of a fine non-global grid is located', () => {
+  for (const di of [0.001, 0.0005]) {
+    for (const lon0 of [0.1237, 5.4321, 179.9991, 180.0007, 271.31337, 359.9999, 359.9, 123.456789]) {
+      const ni = 7;
+      const g: Grib2Grid = { ni, nj: 2, lat0: 52, lon0, di, dj: di, globalLon: false };
+      for (const lon of [lon0 + (ni - 1) * di, norm180(lon0 + (ni - 1) * di)]) {
+        const c = locateGridCell(g, 52, lon);
+        assert.ok(c, `east edge di=${di} lon0=${lon0} lon=${lon}`);
+        assert.ok(c.i0 + c.wx > ni - 1 - 1e-6, `at column ${ni - 1}`);
+      }
+      const w = locateGridCell(g, 52, norm180(lon0));
+      assert.ok(w && w.i0 === 0, `west edge di=${di} lon0=${lon0}`);
+      assert.equal(locateGridCell(g, 52, norm180(lon0 + (ni - 1) * di + di / 2)), null);
+    }
+  }
+});

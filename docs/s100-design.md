@@ -10,17 +10,19 @@ Related issues:
 
 | Issue                                                                             | Topic                                                     |
 | --------------------------------------------------------------------------------- | --------------------------------------------------------- |
-| [tidal-currents#19](https://github.com/marcelrv/signalk-tidal-currents/issues/19) | proposal, agreed architecture, open questions to Dirk     |
+| [tidal-currents#19](https://github.com/marcelrv/signalk-tidal-currents/issues/19) | proposal, agreed architecture, Dirk's answers            |
 | [router-data#27](https://github.com/marcelrv/signalk-router-data/issues/27)       | water level from all GRIB forecast sources                |
 | [router-data#28](https://github.com/marcelrv/signalk-router-data/issues/28)       | reference-level grids (model mean, MSL to LAT) for S-104  |
 | [router-data#29](https://github.com/marcelrv/signalk-router-data/issues/29)       | UTCEF 1.1.0: `chart_datum` list, optional `metadata.grid` |
 
-Status (2026-12-15): architecture posted on #19; `@dirkwa/s-100` 1.4.0
-released with the S-111/S-104 writer. A review of this plan against the
+Status (2026-12-16): architecture posted on #19; `@dirkwa/s-100` 1.4.0
+released with the S-111/S-104 writer, 1.4.1 with ISO 19115 bounds for files
+crossing ±180°. A review of this plan against the
 code and that release changed the plan below (in-process interface, one
 coding format per file, native grids, child process, antimeridian, no cost for
-users who do not use S-100). Nothing of the S-100 output is implemented
-yet.
+users who do not use S-100). Status: the groundwork (sampler, types,
+writer) is merged in #21; `/coverage` and the `tidalCurrentsS100` handle are
+in #23; `/s111` is next.
 
 ## Decisions and rejected options
 
@@ -33,7 +35,7 @@ yet.
 | Fixed-station layout with one HDF5 group per station                           | rejected                              | 3× larger than one group per time step (182 vs 59 MB, NorKyst).                                                                                                                                          |
 | Separate "S-100 only" plugin mode                                              | not needed                            | Downloads/refresh are shared; `Publish environment.current` already turns off deltas; the overlay only runs when opened.                                                                                 |
 | Merge forecast and astronomical prediction into one feature instance           | rejected                              | S-111 marks `dataDynamicity` per instance. One instance per source in one file instead.                                                                                                                  |
-| HTTP/SSE as the only link to the charts provider                               | replaced                              | Both plugins run in one server process. Over HTTP the caller needs the server's port, TLS setup and a token when security is on. The in-process `currentsApi` handle avoids that and the loopback copy.  |
+| HTTP/SSE as the only link to the charts provider                               | replaced                              | Both plugins run in one server process. Over HTTP the caller needs the server's port, TLS setup and a token when security is on. The in-process handle (`tidalCurrentsS100`) avoids that and the loopback copy.  |
 | Resample every source onto one bbox lattice                                    | rejected                              | Double interpolation for GRIB, shifted coastline masks, and a fine nest inside a coarse grid blows up the node count. Each gridded source keeps its own native nodes.                                    |
 | Grid and station instances in one S-111 file                                   | impossible                            | `dataCodingFormat` is a container attribute; `@dirkwa/s-100` throws `series of one file must all be on grids or all at stations`.                                                                        |
 | Yield with `setImmediate` inside the writer                                    | impossible                            | The writer's `values(time)` callback is synchronous and h5wasm deflate runs on the calling thread. Sampling yields on the main thread; encoding runs in a child process.                                        |
@@ -75,7 +77,7 @@ before compression.
 
 ## Constraints from the standard and the writer
 
-Checked against `@dirkwa/s-100` 1.4.0 (`time-series-write.js`, `s111.js`,
+Checked against `@dirkwa/s-100` 1.4.0 and 1.4.1 (`time-series-write.js`, `s111.js`,
 `s104.js`); they decide the shape of every response.
 
 - **One data coding format per file.** A file holds grid instances
@@ -93,8 +95,10 @@ Checked against `@dirkwa/s-100` 1.4.0 (`time-series-write.js`, `s111.js`,
   and deflate runs on the calling thread.
 - **Deflate without shuffle**; `precision` rounds floats before
   compression (`period` wraps directions at 360).
-- **Root bounds are min/max over all instances.** An answer split at ±180°
-  gets a root extent of -180..180 (see the antimeridian rule below).
+- **Root bounds are min/max over all instances, except across ±180°.**
+  1.4.0 stated -180..180 for an answer split at ±180°. 1.4.1 writes ISO 19115
+  bounds for such a file: `westBoundLongitude > eastBoundLongitude` within
+  -180..180, in the root and per instance (see the antimeridian rule below).
 - **Dependencies:** Node >= 22.18 (the plugin declares >= 18); h5wasm
   (~15 MB WASM), wasmoon and xslt-processor, the last two for portrayal,
   which we do not use. `ol` is an optional peer and is not installed.
@@ -152,9 +156,11 @@ Order: OpenAPI and the in-process contract first, then `/coverage`, then
 
 1. **Contract.** OpenAPI in `src/index.ts` (next to `/grid`, ~line 639)
    for `/coverage`, `/s111`, later `/s104`, and the same operations on
-   the in-process handle (`src/currentsApi.ts`): `getCoverage`, `getS111`,
-   `getS104` (returning the bytes plus `etag`, `source`, `dataCodingFormat`)
-   and `onChange(listener) → unsubscribe`. Both call one handler, as
+   a separate in-process PropertyValue `tidalCurrentsS100`
+   (`src/currentsS100Api.ts`, `{ apiVersion, coverage, s111, s104, onChange }`,
+   agreed with Dirk on #19; `currentsApi` stays as it was): `coverage`,
+   `s111`, `s104` (returning the bytes plus `etag`, `source`, `dataCodingFormat`
+   and a distinct `fileName`) and `onChange(listener) → unsubscribe`. Both call one handler, as
    `findStations` / `getTimeline` do today, so HTTP and in-process answers
    are identical by construction. Additive to contract version 1, no bump.
    The HTTP routes are for external tools and tests. They go on the
@@ -198,8 +204,9 @@ Order: OpenAPI and the in-process contract first, then `/coverage`, then
      range key for the whole node set, and re-claim only the nodes flagged
      time-dependent, per step. Times where an instance owns no node are
      still written (all FILL) so every instance has a complete,
-     increasing time axis. Open with Dirk: how his reader combines
-     instances whose time steps differ (GRIB 1 h, UTCEF 30 min).
+     increasing time axis. Settled with Dirk (#19): his reader handles
+     instances whose time steps differ (GRIB 1 h, UTCEF 30 min) and an
+     instance that is FILL at a step where another has data.
    - **No arrows on land.** A node is written only where the instance's own
      source has a value (GRIB: the cell mask, `gribSeriesDefinedAt`; UTCEF
      grid: a defined cell). The resolver's fall-through to the nearest
@@ -259,10 +266,10 @@ Order: OpenAPI and the in-process contract first, then `/coverage`, then
    `[west, 180]` and `[-180, east]`, for layer pruning and the cell index
    (whose keys already wrap). Output keeps longitudes in -180..180: a GRIB
    grid stored 0–360 that crosses 180 becomes two instances, one each
-   side; stations are normalised. Because the writer's root bounds are a
-   min/max, such a file states -180..180 as its extent. Open with Dirk:
-   whether his reader is fine with that, or whether the writer should
-   write `westBoundLongitude > eastBoundLongitude` for a crossing file.
+   side; stations are normalised. The file's bounds follow ISO 19115
+   (settled with Dirk on #19): `west > east` within -180..180 for a file
+   crossing ±180°, which `@dirkwa/s-100` 1.4.1 writes, root bounds included
+   (1.4.0 wrote -180..180 there, hence the ^1.4.1 requirement).
    `/coverage` reports crossing extents the same way (`west > east`).
 6. **Change event.** `onChange` on the in-process handle (and SSE at
    `/s100/events` for external tools), fired from `onDataChanged` and the
@@ -304,7 +311,7 @@ Order: OpenAPI and the in-process contract first, then `/coverage`, then
 - Same-ETag requests in flight share one generation; a fifth queued
   request gets `503`.
 - `/s104` refuses a source without a datum and never mixes datums.
-- In-process `getS111` returns the same bytes as `GET /s111`.
+- In-process `s111` returns the same bytes as `GET /s111`.
 - Writer missing or old Node → `501`, the rest of the plugin unaffected.
 - Round trip through Dirk's reader (and GDAL/s100py in CI if cheap).
 - Benchmark gate (see "No cost for users who do not use S-100").
@@ -392,11 +399,11 @@ numbers refer to "Plugin implementation plan" above.
 | 0   | Benchmark baseline               | `test/bench.ts` covers `/vector`, `/timeline`, `/grid`; plugin RSS after start. Numbers recorded on the dev server and a Pi.                                             | Gives the before numbers; every later PR reruns it and stays within noise.                                                            | none                   |
 | 1   | Dataset identity in the resolver | `Layer.datasetId`; fallback-layer answers mapped to a dataset by the answering file (step 2).                                                                            | Unit tests: install, orphan and fallback layers give the right id. Benchmark unchanged.                                               | 0                      |
 | 2   | Antimeridian boxes               | `parseBboxWrap`, split into two boxes, layer pruning on both halves (step 5).                                                                                            | Unit tests: boxes either side of ±180°, pruning, longitudes stay in -180..180.                                                        | none                   |
-| 3   | `/coverage` and the contract     | JSON `/coverage`, `getCoverage` on the in-process handle, OpenAPI for all S-100 routes, and the instance type shared by 4 and 5 (steps 1, 3).                            | Fixture tests: priority order, extents, native resolution, coding format. HTTP and in-process give identical JSON.                    | 1, 2                   |
+| 3   | `/coverage` and the contract     | JSON `/coverage`, `coverage` on the `tidalCurrentsS100` handle, OpenAPI for all S-100 routes, and the instance type shared by 4 and 5 (steps 1, 3).                            | Fixture tests: priority order, extents, native resolution, coding format. HTTP and in-process give identical JSON.                    | 1, 2                   |
 | 4a  | Sampling engine, GRIB            | Instances on the source's own nodes, ownership per (node, time), no land nodes, yields between steps, budget and `413`. Output: typed arrays, no HDF5 (step 4).          | Values equal `/vector` at sea nodes; no land values; 72 h GRIB in a 7-day window hands over; antimeridian split; budget.              | 1, 2                   |
 | 4b  | Sampling engine, UTCEF, stations | Each station predicted once per time step; `layout=stations`; UTCEF grids from router-data#29 (step 4).                                                                  | Station values equal `/vector`; counters show no per-value `resolveAt`; Pi timing for the budget.                                     | 4a                     |
 | 5   | Writer integration               | `@dirkwa/s-100` optional, loaded on first use; lazy child process (temp-file data path, streamed result), idle kill after 60 s; `precision`; `501` without writer or on Node < 22.18 (step 4). | Synthetic instances through the child, read back with Dirk's reader; `501` cases; child exits when idle; RSS without requests flat. | the instance type in 3 |
-| 6   | `/s111` endpoint                 | Joins 4 and 5: `getS111`, ETag and `304`, one generation at a time, queue of 4, shared results for the same ETag, `503` when full (step 4).                              | End to end: ETag changes after download, delete or priority change; shared runs; `503`; HTTP and in-process give the same bytes.      | 3, 4a, 5               |
+| 6   | `/s111` endpoint                 | Joins 4 and 5: `s111` (every file with a distinct `fileName` / `Content-Disposition` filename, #19), ETag and `304`, one generation at a time, queue of 4, shared results for the same ETag, `503` when full (step 4).                              | End to end: ETag changes after download, delete or priority change; shared runs; `503`; HTTP and in-process give the same bytes.      | 3, 4a, 5               |
 | 7   | Change events                    | `onChange` and SSE from `onDataChanged`; no work without a listener (step 6).                                                                                            | Events after download, delete, priority change; nothing computed without a listener.                                                  | 1, 3                   |
 | 8a  | Water-level GRIB loader          | Own loader for discipline 10 / category 3; `loadGribDir` skips those files without a warning (step 7).                                                                   | Synthetic GRIB tests; current tests unchanged.                                                                                        | none                   |
 | 8b  | Datum from the data              | Vertical datum read from the downloaded files or a sidecar; unknown datum refused (step 7).                                                                              | Fixtures with and without a datum.                                                                                                    | 8a, router-data#27/#28 |
@@ -424,20 +431,28 @@ Order and parallel work:
 - GitHub issues per subproject, linked from #19, once Dirk has agreed the
   contract.
 
-## Open points
+## Settled with Dirk (#19)
 
-- Pi follow-up: `ownWinFor` scans every station of a source per range key without yielding (43 ms for 90k stations on the dev box, about 200 ms per build on a Pi); the station sampler inherits it. Yield inside the fill loop if it shows up on the Pi.
-- Dirk's answers on #19 (settled): one bbox per request (he tiles larger
+- Dirk's answers on #19 (first round): one bbox per request (he tiles larger
   areas); size budget about 4 M cells × steps, `413` above it; change
   notification as SSE like `/downloads/events`; editions S-111 2.0 and S-104
   2.0 (the GDAL 3.13 editions).
-- New for Dirk: will the charts provider use the in-process handle; can
-  it request grid and station files separately (driven by `/coverage`);
-  how does his reader combine instances with different time steps, and
-  an instance that is all FILL at a time another instance has values;
-  root bounds of an antimeridian file (-180..180 or `west > east`); can
-  the writer be imported without the portrayal code (wasmoon,
-  xslt-processor).
+- Second round: (1) the charts provider
+  reads the in-process PropertyValue `tidalCurrentsS100`; HTTP stays for other
+  clients. (2) Separate grid and station files are fine; the provider keys
+  datasets by FILE NAME, so every `/s111` and `/s104` answer must carry a
+  distinct file name (`Content-Disposition` filename over HTTP, `fileName` in
+  the in-process answer): a requirement of subproject 6, not implemented
+  yet. (3) Instances with different time steps and FILL at a step are fine in
+  his reader. (4) Bounds of a file crossing ±180°: ISO 19115, `west > east`
+  within -180..180; `@dirkwa/s-100` 1.4.1 writes that.
+
+## Open points
+
+- Pi follow-up: `ownWinFor` scans every station of a source per range key without yielding (43 ms for 90k stations on the dev box, about 200 ms per build on a Pi); the station sampler inherits it. Yield inside the fill loop if it shows up on the Pi.
+- Multi-depth GRIB files: only the shallowest complete level per valid time (and grid) is loaded; serving deeper levels needs a loader keyed by (time, depth) and a default-depth rule for /vector and /grid. Until then `/coverage` lists a deeper entry without those times and `depth=<deeper>` cannot return them (decided: document, keep the loader).
+- Still open: can the writer be imported without the portrayal code
+  (wasmoon, xslt-processor).
 - Re-measure file sizes with the real writer (deflate, no shuffle) and the
   chosen `precision`; measure the budget and the child start on a Pi;
   check h5wasm on armv7.

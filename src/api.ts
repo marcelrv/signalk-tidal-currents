@@ -24,6 +24,7 @@
  */
 
 import { GribSource, GridSeries, gribLatticeWindow, gribSeriesDefinedAt, gribSummary } from './gribcurrents.js';
+import { CURRENTS_API_PROVIDER_ID } from './currentsApi.js';
 import { HarmonicsData, IdxStation } from './harmonics.js';
 import { DatasetRankEntry, SourceType } from './priority.js';
 import { CurrentSample, isVectorCapable, nearestCurrentStations, stationsInBbox, timeline } from './predict.js';
@@ -81,6 +82,21 @@ export interface ApiState {
    * REST_FALLBACK_MAX_KM (see stationReachKm). Unset = REST_FALLBACK_MAX_KM.
    */
   maxStationKm?: number;
+  /**
+   * Version info of the manifest installs, by install id (cycle, download time, sha256). Read per request
+   * by `/coverage` for its ETags; a getter (no snapshot, no cache) because installs change with every
+   * download or delete. Unset in tests and for orphans (no entry): the ETag then uses file stats only.
+   */
+  datasetVersions?: () => ReadonlyMap<string, DatasetVersion>;
+}
+
+/** Version fields of a manifest install, as far as the manifest knows them. */
+export interface DatasetVersion {
+  /** Forecast cycle (ISO 8601), expiry-type GRIB installs. */
+  cycle?: string;
+  /** ISO 8601 time of the download. */
+  downloadedAt?: string;
+  sha256?: string;
 }
 
 export { REST_FALLBACK_MAX_KM, UTCEF_DATASET_FALLBACK_MAX_KM, resolvedStationName, stationReachKm } from './resolve.js';
@@ -428,6 +444,52 @@ export function handleStationTimeline(state: ApiState, req: Req, res: Res): void
   }
 
   res.status(404).json({ error: `unknown station: ${req.params.id}` });
+}
+
+/**
+ * `GET /coverage` (S-100): a stub that loads `s100Coverage.js` on its first
+ * request, so nothing S-100 is imported, parsed or kept in memory for a user
+ * who never calls it. The in-process `tidalCurrentsS100.coverage` (src/currentsS100Api.ts) runs this same function.
+ * The handler itself answers every 4xx/5xx, so a rejection here is a bug (500
+ * with a fixed message; the cause is logged). `stillRunning` (the handle's
+ * `running` flag) is checked again after the lazy import, right before the
+ * handler reads live state: the import is async, the plugin may have stopped.
+ */
+export async function handleCoverage(state: ApiState, req: Req, res: Res, stillRunning?: () => boolean): Promise<void> {
+  try {
+    const { handleCoverageRequest } = await import('./s100Coverage.js');
+    if (stillRunning && !stillRunning()) {
+      res.status(503).json({ error: `${CURRENTS_API_PROVIDER_ID} is not running` });
+      return;
+    }
+    handleCoverageRequest(state, req, res);
+  } catch (e) {
+    // A failed dynamic import is cached by Node until the process restarts (e.g. after an in-place plugin update).
+    console.warn(
+      `[signalk-tidal-currents] /coverage failed, coverage unavailable (could not import s100Coverage.js or it threw; a failed import stays cached until the server is restarted): ${e instanceof Error ? (e.stack ?? e.message) : String(e)}`,
+    );
+    res.status(500).json({ error: 'coverage unavailable' });
+  }
+}
+
+/**
+ * The S-100 routes. Registered only on the `/plugins/signalk-tidal-currents`
+ * router (behind `router.access('readonly')`), never on the
+ * `/signalk/v2/api/currents` mount, which has no access gate.
+ */
+export function registerS100Routes(router: RouterLike, state: ApiState, isRunning?: () => boolean): void {
+  router.get('/coverage', (req, res) => {
+    // Same 503 body as the in-process handle while the plugin is stopped.
+    if (isRunning && !isRunning()) {
+      res.status(503).json({ error: `${CURRENTS_API_PROVIDER_ID} is not running` });
+      return;
+    }
+    // The stub answers every request itself. If even its 500 cannot be sent (response already sent or the socket
+    // gone: `res.status().json()` throws), log it: never an unhandled rejection.
+    handleCoverage(state, req, res, isRunning).catch((e) => {
+      console.warn(`[signalk-tidal-currents] /coverage: could not answer: ${e instanceof Error ? (e.stack ?? e.message) : String(e)}`);
+    });
+  });
 }
 
 export function registerRoutes(router: RouterLike, state: ApiState): void {

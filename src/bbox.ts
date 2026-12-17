@@ -22,7 +22,7 @@ export interface Box {
 }
 
 export interface BboxWrap extends Box {
-  /** True when west > east: the box runs east across ±180°. */
+  /** True when the box runs east across ±180° (west > east); false for a plain box, including a west edge of 180 (read as -180) or an east edge of -180 (read as 180). */
   crosses: boolean;
   /** One box, or two for a crossing box (`[west,180]` then `[-180,east]`); longitudes within -180..180, west < east in each. */
   parts: Box[];

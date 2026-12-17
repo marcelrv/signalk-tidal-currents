@@ -376,6 +376,7 @@ interface CurrentsApiV1 {
   `message` is the body's `error` text. 404 means only "unknown station id":
   without station data every call answers 503, whatever the arguments. (A
   500 would mean an internal bug: the route answered nothing.)
+- The S-100 side is a **separate property**, `tidalCurrentsS100`, below.
 - The handle is emitted **once** per server run (the server keeps a bounded
   history per property name) and stays valid across a plugin config save.
   While the plugin is stopped or has no station data, every call rejects
@@ -384,6 +385,54 @@ interface CurrentsApiV1 {
 - Like any PropertyValue, it may arrive before or after your plugin starts
   (there is no load order): keep the `onPropertyValues` callback reactive.
 - A future incompatible change gets a new `version`; check it before use.
+
+### S-100 handle (`tidalCurrentsS100`)
+
+The S-100 output (S-111 currents, S-104 water level) has its own handle,
+emitted next to `currentsApi` under the name **`tidalCurrentsS100`**, so a
+consumer that wants only one of them does not depend on the other. Same
+lifecycle: one stable frozen object per plugin instance, created in the plugin
+constructor and emitted once from `start()`, valid across a config save, rejecting with status 503 while the plugin is stopped.
+Feature-detect by `apiVersion`:
+
+```js
+app.onPropertyValues('tidalCurrentsS100', (history) => {
+  const handle = history.filter(Boolean).pop()?.value;
+  if (handle?.apiVersion === 1) useS100(handle);
+});
+```
+
+```ts
+interface TidalCurrentsS100ApiV1 {
+  apiVersion: 1;
+  providerId: 'signalk-tidal-currents';
+  coverage(
+    bbox: { west: number; south: number; east: number; north: number },
+    opts?: { quantity?: 'current' | 'waterLevel' },
+  ): Promise<CoverageDto>;
+  // s111(bbox, { start, end, step?, source?, layout?, depth?, res? }) with the same units as the
+  // HTTP query (ISO date-time strings, ISO step like 'PT30M', depth in metres, integer res), s104(...) and
+  // onChange(listener) are reserved for later versions and not on the handle yet.
+}
+```
+
+- `coverage` returns exactly the JSON of
+  `GET /plugins/signalk-tidal-currents/coverage?bbox=west,south,east,north[&quantity=current|waterLevel]`:
+  the data sources that reach the box in the user's priority order (extent,
+  native resolution, time range and steps, depth, nodes in the box, version,
+  ETag) and how they split into S-111 / S-104 files. `west > east` is a box
+  crossing ±180° (`170,-10,-170,10`), except that ±180 are one meridian: a west
+  edge of 180 or an east edge of -180 gives a plain box (`crosses: false`), and
+  `180,-10,-180,10` is a 400. It reads metadata only and samples nothing. Errors reject
+  with the same `Error` shape as `currentsApi` (`status`, `body`): 400 (bad
+  box or quantity), 500 (could not be computed), 503 (stopped, or no data).
+  503 takes precedence over parameter validation: an invalid box or quantity
+  gets 503 while no current data is loaded, and 400 once data is loaded.
+  The route exists on the plugin path only, not on `/signalk/v2/api/currents`.
+  The OpenAPI draft is in [docs/s100-openapi.json](https://github.com/marcelrv/signalk-tidal-currents/blob/main/docs/s100-openapi.json).
+- No cost for users who do not use S-100: the handle is a tiny object created
+  with the plugin instance and emitted at start; the S-100 code loads on the
+  first `coverage()` (or `/coverage`) call.
 
 ## Plugin configuration
 

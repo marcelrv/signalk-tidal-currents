@@ -3,8 +3,8 @@
 
 /**
  * Water-level datum rule shared by the catalog validator (catalogTypes.ts), the download
- * companion planner (waterLevelCompanions.ts) and, later, `/coverage` (s100Coverage.ts on
- * its own branch carries the same code and will re-export from here). Pure, no I/O.
+ * companion planner (waterLevelCompanions.ts) and `/coverage` (s100Coverage.ts re-exports
+ * the vocabulary and the eligibility rule from here). Pure, no I/O.
  */
 
 // ── Water level: datum vocabulary and the S-104 eligibility rule ──

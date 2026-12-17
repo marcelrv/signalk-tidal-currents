@@ -74,7 +74,7 @@ export class CurrentsApiError extends Error {
 
 /** Runs a route handler against a capturing response; resolves with the 2xx body, rejects with CurrentsApiError otherwise. Exported for tests. */
 export function invoke(
-  handler: (state: ApiState, req: Req, res: Res) => void,
+  handler: (state: ApiState, req: Req, res: Res) => void | Promise<void>,
   state: ApiState,
   params: Record<string, string>,
   query: Record<string, unknown>,
@@ -88,29 +88,35 @@ export function invoke(
         return res;
       },
       json(body) {
-        answered = true;
         // Through JSON, like the HTTP response: undefined-valued keys vanish,
         // NaN becomes null, and the caller never holds references into the
         // plugin's own state.
         const wire: unknown = body === undefined ? undefined : JSON.parse(JSON.stringify(body));
+        // Only a successful serialization counts as an answer: a handler that swallows the throw must still hit the 500 guard.
+        answered = true;
         if (status >= 400) reject(new CurrentsApiError(status, wire));
         else resolve(wire);
       },
     };
+    let returned: void | Promise<void>;
     try {
-      handler(state, { params, query }, res);
+      returned = handler(state, { params, query }, res);
     } catch (e) {
       reject(e);
       return;
     }
-    // Handlers answer synchronously; one that returned without a response
-    // must fail loudly here rather than leave the caller awaiting forever.
-    if (!answered) reject(new CurrentsApiError(500, { error: 'handler returned without a response' }));
+    // An async handler (the lazy S-100 routes) answers when its promise settles; a sync one has answered by now.
+    // One that finished without a response must fail loudly here rather than leave the caller awaiting forever.
+    const unanswered = () => {
+      if (!answered) reject(new CurrentsApiError(500, { error: 'handler returned without a response' }));
+    };
+    if (returned && typeof (returned as Promise<void>).then === 'function') (returned as Promise<void>).then(unanswered, reject);
+    else unanswered();
   });
 }
 
 /** Only the keys that were given — an absent key must reach the handler as absent, exactly like an omitted query parameter. */
-function definedOnly(q: Record<string, unknown>): Record<string, unknown> {
+export function definedOnly(q: Record<string, unknown>): Record<string, unknown> {
   return Object.fromEntries(Object.entries(q).filter(([, v]) => v !== undefined));
 }
 

@@ -20,7 +20,7 @@ export const MANIFEST_VERSION = 1;
 export type InstallOrigin = 'user' | 'companion' | 'dependency';
 
 export interface ManifestInstall {
-  /** Stable id for this install: usually catalogSourceId, or `${catalogSourceId}:${region_id}` for a template multi-file install. */
+  /** Stable id for this install: usually catalogSourceId, or `${catalogSourceId}:${region_id}:${fileType}[:${variant}]` for a template multi-file install (see templateInstallId in downloads.ts). */
   id: string;
   catalogSourceId: string;
   type: CatalogSourceType;
@@ -83,12 +83,12 @@ function emptyManifest(): InstallManifest {
   return { manifest_version: MANIFEST_VERSION, installs: [] };
 }
 
-/** Tolerant read: missing file or corrupt JSON never throws, just returns an empty manifest. */
+/** Tolerant read: missing file or corrupt JSON never throws, just returns an empty manifest; non-object entries (null, numbers) are dropped. */
 export function readManifest(manifestPath: string): InstallManifest {
   try {
     const raw = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
     if (!raw || !Array.isArray(raw.installs)) return emptyManifest();
-    return { manifest_version: MANIFEST_VERSION, installs: raw.installs };
+    return { manifest_version: MANIFEST_VERSION, installs: raw.installs.filter((i: unknown) => !!i && typeof i === 'object') };
   } catch {
     return emptyManifest();
   }
