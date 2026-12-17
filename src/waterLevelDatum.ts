@@ -91,7 +91,7 @@ export const WATER_LEVEL_FILE_TAGS: Readonly<Record<string, string>> = {
   lwd: 'lwd',
 };
 
-/** Datums a `datum_method` may be combined with (router-data#45). `raw` is only for the model's own level. */
+/** Datums a `datum_method` may be combined with (router-data#45, updated in #49). `raw` is only for the model's own level. */
 export const WATER_LEVEL_METHOD_DATUMS: Readonly<Record<string, readonly string[]>> = {
   raw: ['model_native'],
   model_mdt: ['msl'],

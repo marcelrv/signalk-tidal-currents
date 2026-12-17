@@ -160,7 +160,7 @@ export function parseUtcef(
     // Reject unsupported MAJOR versions (spec §2) rather than mis-parse.
     throw new Error(`${sourceLabel}: schema_version ${version} major ${major} > supported ${SUPPORTED_SCHEMA_MAJOR}`);
   }
-  const requireChartDatum = Number.isFinite(major) && (major > 1 || (major === 1 && Number.isFinite(minor) && minor >= 1));
+  const requireChartDatum = major === 1 && Number.isFinite(minor) && minor >= 1;
 
   let grid: UtcefGridDescriptor | undefined;
   if (meta.grid !== undefined) {
@@ -170,8 +170,12 @@ export function parseUtcef(
       typeof g === 'object' &&
       typeof g.lon0 === 'number' &&
       Number.isFinite(g.lon0) &&
+      g.lon0 >= -180 &&
+      g.lon0 <= 360 &&
       typeof g.lat0 === 'number' &&
       Number.isFinite(g.lat0) &&
+      g.lat0 >= -90 &&
+      g.lat0 <= 90 &&
       typeof g.dlon === 'number' &&
       Number.isFinite(g.dlon) &&
       g.dlon > 0 &&
@@ -183,7 +187,9 @@ export function parseUtcef(
       g.nx >= 1 &&
       typeof g.ny === 'number' &&
       Number.isInteger(g.ny) &&
-      g.ny >= 1
+      g.ny >= 1 &&
+      g.lat0 + g.dlat * (g.ny - 1) <= 90 + 1e-6 &&
+      g.dlon * (g.nx - 1) <= 360 + 1e-6
     ) {
       grid = { lon0: g.lon0, lat0: g.lat0, dlon: g.dlon, dlat: g.dlat, nx: g.nx, ny: g.ny };
     } else {

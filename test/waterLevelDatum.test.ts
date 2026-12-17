@@ -38,7 +38,7 @@ test('every datum of the vocabulary has a file tag and the tags are the router-d
   });
 });
 
-test('method/datum pairs follow router-data#45', () => {
+test('method/datum pairs follow router-data#45 / #49', () => {
   assert.deepEqual(WATER_LEVEL_METHOD_DATUMS.raw, ['model_native']);
   assert.ok(datumMethodPairAllowed('msl', 'model_mean'));
   assert.ok(datumMethodPairAllowed('lwd', 'official_grid'));

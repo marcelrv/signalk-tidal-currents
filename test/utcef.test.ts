@@ -565,6 +565,22 @@ test('UTCEF 1.1.0: malformed metadata.grid warns and is ignored; 1.0.0 omits cha
   assert.equal(p11.grid, undefined);
   assert.ok(warnings11.some((w) => w.includes('metadata.grid')));
 
+  for (const bad of [
+    { lon0: 0, lat0: 500, dlon: 0.1, dlat: 0.1, nx: 2, ny: 2 },
+    { lon0: 0, lat0: 85, dlon: 0.1, dlat: 1, nx: 2, ny: 10 },
+    { lon0: -200, lat0: 0, dlon: 0.1, dlat: 0.1, nx: 2, ny: 2 },
+    { lon0: 0, lat0: 0, dlon: 10, dlat: 1, nx: 40, ny: 2 },
+  ]) {
+    const w: string[] = [];
+    const p = parseUtcef(
+      JSON.stringify({ metadata: { schema_version: '1.1.0', grid: bad }, dataset: { type: 'FeatureCollection', features: [] } }),
+      'oob.utcef',
+      w,
+    );
+    assert.equal(p.grid, undefined);
+    assert.ok(w.some((m) => m.includes('metadata.grid')));
+  }
+
   const warnings10: string[] = [];
   const p10 = parseUtcef(
     JSON.stringify({
