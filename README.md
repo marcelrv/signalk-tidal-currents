@@ -425,10 +425,10 @@ interface TidalCurrentsS100ApiV1 {
   with the same `Error` shape as `currentsApi` (`status`, `body`): 400 (bad
   box or quantity), 500 (could not be computed), 503 (stopped, or no data).
   The route exists on the plugin path only, not on `/signalk/v2/api/currents`.
-  The OpenAPI draft is in [docs/s100-openapi.json](docs/s100-openapi.json).
+  The OpenAPI draft is in [docs/s100-openapi.json](https://github.com/marcelrv/signalk-tidal-currents/blob/main/docs/s100-openapi.json).
 - No cost for users who do not use S-100: the handle is a tiny object created
-  at start; the S-100 code loads on the first `coverage()` (or `/coverage`)
-  call.
+  with the plugin instance and emitted at start; the S-100 code loads on the
+  first `coverage()` (or `/coverage`) call.
 
 ## Plugin configuration
 
