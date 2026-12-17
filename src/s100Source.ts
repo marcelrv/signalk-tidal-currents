@@ -10,7 +10,7 @@
 
 import { gribSubsetSeries } from './gribcurrents.js';
 import type { CtxLayer, ResolveCtx } from './resolve.js';
-import { LEGACY_HARMONIC_ID, legacyHarmonicLabel } from './s100Types.js';
+import { LEGACY_HARMONIC_ID, isUnselectableSourceId, legacyHarmonicLabel } from './s100Types.js';
 
 export type S100SourceLayout = 'grid' | 'stations';
 
@@ -31,7 +31,8 @@ export interface ExplicitSourceError {
 
 /** Resolve `source` (not `merged`) against `ctx` for `layout`. */
 export function selectExplicitSource(ctx: ResolveCtx, source: string, layout: S100SourceLayout): ExplicitSource | ExplicitSourceError {
-  const named = ctx.snapshot.find((l) => l.datasetId === source);
+  // A reserved-id stack entry (an older manifest) is not selectable, as in /coverage: the label branches below handle the id.
+  const named = ctx.snapshot.find((l) => l.datasetId === source && !isUnselectableSourceId(l.datasetId));
   if (layout === 'grid') {
     let layers: CtxLayer[];
     if (named) {

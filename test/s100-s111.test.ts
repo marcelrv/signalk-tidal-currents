@@ -9,6 +9,7 @@ import { strict as assert } from 'node:assert';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
 
 import type { ApiState, DatasetVersion } from '../dist/api.js';
 import { createGribSource } from '../dist/gribcurrents.js';
@@ -389,11 +390,11 @@ test('parseS111Query: calendar validation, depth decimals, a non-finite clock th
   assert.throws(() => parseS111Query({ bbox: W }, Infinity), RangeError);
 });
 
-test('s111Versions: the plugin version and the installed @dirkwa/s-100 version are read, not "none"', () => {
+test('s111Versions: the plugin version and (when installed) the @dirkwa/s-100 version are read', () => {
   const v = s111Versions();
   assert.match(v.plugin, /^\d+\.\d+\.\d+/);
-  assert.notEqual(v.s100, 'none', '@dirkwa/s-100 is a dependency of this repo');
-  assert.match(v.s100, /^\d+\.\d+\.\d+/);
+  // The package is optional: 'none' when it is not installed.
+  if (v.s100 !== 'none') assert.match(v.s100, /^\d+\.\d+\.\d+/);
   assert.equal(s111Versions(), v, 'memoised');
 });
 
@@ -513,7 +514,7 @@ test('s111Etag: a far-away unowned UTCEF file does not move it; a near one does'
 });
 
 test('s111Issued: the legacy harmonic pair (two signatures in one string) gives the newest file mtime', () => {
-  const fixtures = path.join(path.dirname(new URL(import.meta.url).pathname), 'fixtures');
+  const fixtures = path.join(path.dirname(fileURLToPath(import.meta.url)), 'fixtures');
   const data = loadHarmonicsDir(fixtures);
   assert.ok(data.loadedSig?.includes('|'), 'the premise: one signature per file, joined');
   const st = data.stations.find((x) => x.isCurrent && isVectorCapable(x))!;
@@ -546,6 +547,34 @@ test('s111Etag: it follows the LOADED data, not the live disk (a replaced file c
   state.grib!.get();
   assert.notEqual(s111Etag(state, req), base, 'after the reload');
   assert.ok(s111Issued(contrib(state, req).contributors, 0) > issued);
+});
+
+test('s111Etag: a file that fails to parse is no contributor: touching it moves neither the ETag nor issued', () => {
+  const { state, utcefDir } = stateOf({
+    utcef: { 'near.utcef': [['N1', 53.0, 5.0]] },
+    stack: [{ id: 'B', type: 'utcef', files: ['near.utcef', 'broken.utcef'] }],
+  });
+  fs.writeFileSync(path.join(utcefDir!, 'broken.utcef'), '{ not json');
+  const req = parsed({ bbox: W, layout: 'stations', source: 'B' });
+  const files = (): string[] => contrib(state, req).contributors.flatMap((c) => c.files.map((f) => f[0]));
+  const base = s111Etag(state, req);
+  const issued = s111Issued(contrib(state, req).contributors, 0);
+  assert.deepEqual(files(), ['near.utcef'], 'the broken file has no load signature, so it is not listed');
+  touch(path.join(utcefDir!, 'broken.utcef'), 3_600_000);
+  assert.equal(s111Etag(state, req), base);
+  assert.equal(s111Issued(contrib(state, req).contributors, 0), issued);
+});
+
+test('s111Etag: duplicate-drop records are tuples: ids or file names containing "|" cannot collide', () => {
+  const dupSig = (files: Record<string, UtcefStationSpec[]>): string => {
+    const { state } = stateOf({ utcef: files });
+    return state.utcef!.get()!.dupSig!;
+  };
+  // Both read `x|b|c.utcef|a.utcef` as a joined line; as tuples they differ.
+  const one = dupSig({ 'a.utcef': [['x|b', 53, 5]], 'c.utcef': [['x|b', 53.1, 5.1]] });
+  const two = dupSig({ 'a.utcef': [['x', 53, 5]], 'b|c.utcef': [['x', 53.1, 5.1]] });
+  assert.ok(one !== '' && two !== '');
+  assert.notEqual(one, two);
 });
 
 test('s111Etag: a far file that drops a duplicate station id of a near file moves the ETag (and the stations answer)', () => {

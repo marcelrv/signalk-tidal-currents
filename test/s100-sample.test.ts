@@ -1026,7 +1026,7 @@ test('budget: a shorter end whose times are all owned by a higher-priority sourc
   const err = await budgetErrorOf(state, req, 700); // B: 16 nodes x 101 steps; 43 steps fit
   assert.equal(err.bound?.end, T0 + 42 * HOUR);
   assert.equal(err.suggestion.end, undefined);
-  assert.match(err.message, /fits the budget but holds no values/);
+  assert.match(err.message, /fits the budget but was not verified as a usable retry/);
   assert.doesNotMatch(err.message, /or end=/);
   // The bound really is empty, and nothing else was offered that would be.
   await assert.rejects(sampleS111Grid(state, { ...req, end: err.bound!.end! }, { budget: 700 }), S100RequestError);
@@ -1052,7 +1052,7 @@ test('budget: a coarser stride that lands only on nodes without a value is a bou
   assert.equal(err.bound?.stride, 2);
   assert.equal(err.suggestion.stride, undefined);
   assert.equal(err.suggestion.end, T0, 'one step at the requested stride still holds values (odd nodes)');
-  assert.match(err.message, /stride=2 fits the budget but holds no values/);
+  assert.match(err.message, /stride=2 fits the budget but was not verified as a usable retry/);
   assert.doesNotMatch(err.message, /try stride/);
   await assert.rejects(sampleS111Grid(state, { ...req, stride: 2 }, { budget: 30 }), S100RequestError);
   const ok = await sampleS111Grid(state, { ...req, end: err.suggestion.end! }, { budget: 30 });
@@ -1067,7 +1067,10 @@ test('budget: a retry the real run refuses for mixing depths is a bound; with a 
   assert.equal(err.bound?.stride, 2);
   assert.equal(err.bound?.end, T0 + 21 * HOUR);
   await assert.rejects(sampleS111Grid(state, { box: bx, start: T0, end: err.bound!.end! }, { budget: 700 }), /mix current depths/);
-  assert.match(err.message, /stride=2 fits the budget but holds no values; end=.* fits the budget but holds no values/);
+  assert.match(
+    err.message,
+    /stride=2 fits the budget but was not verified as a usable retry \(no values, or mixed depths\); end=.* fits the budget but was not verified as a usable retry/,
+  );
   const withDepth = await budgetErrorOf(state, { box: bx, start: T0, end: T0 + 100 * HOUR, depth: 0 }, 700);
   assert.equal(withDepth.suggestion.end, T0 + 42 * HOUR);
   assert.equal(withDepth.bound, undefined);

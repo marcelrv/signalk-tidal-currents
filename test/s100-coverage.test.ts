@@ -35,6 +35,7 @@ import {
   waterLevelEligibility,
 } from '../dist/s100Coverage.js';
 import { S100RequestError, sampleS111Grid } from '../dist/s100Sample.js';
+import { selectExplicitSource } from '../dist/s100Source.js';
 import { S100SampleCounters } from '../dist/s100Sample.js';
 import { S100StationCounters, sampleS111Stations } from '../dist/s100SampleStations.js';
 import { LEGACY_HARMONIC_ID, legacyHarmonicLabel } from '../dist/s100Types.js';
@@ -2109,6 +2110,21 @@ test('coverage: a reserved-id harmonic stack entry does not label the legacy sta
     'H',
   );
   assert.equal(legacyHarmonicLabel([{ stack: true, type: 'harmonic', datasetId: 'orphan:h' }]), 'orphan:h');
+});
+
+test('selectExplicitSource: a reserved-id stack entry is not selectable by its id (as /coverage), the label branch answers', () => {
+  const state = stateOf({
+    utcef: { 'u.utcef': [['S1', 53.2, 5.2]], 'other.utcef': [['S2', 53.3, 5.3]] },
+    stack: [{ id: 'utcef:u.utcef', type: 'utcef', files: ['other.utcef'] }], // an older manifest's reserved id, owning another file
+  });
+  const ctx = createResolveCtxForBox(state, stationReachKm(state), box('5,53,5.5,53.5'));
+  const sel = selectExplicitSource(ctx, 'utcef:u.utcef', 'stations');
+  assert.ok(!('error' in sel) && sel.kind === 'utcef', JSON.stringify(sel));
+  assert.deepEqual(
+    [...(sel as { files: ReadonlySet<string> }).files],
+    ['u.utcef'],
+    'the unstacked file named in the id, not the entry files',
+  );
 });
 
 test('coverage: stack [merged, H] lists the one legacy source as legacy:harmonic, not H', async () => {

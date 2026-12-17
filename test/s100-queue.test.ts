@@ -237,7 +237,7 @@ test('synchronous throw in job is a rejection and does not wedge the queue', asy
   assert.equal(q.stats().keys, 0);
 });
 
-test('alias: joins the running entry; all keys removed on settle; taken alias ignored', async () => {
+test('alias: re-keys the running entry; its key is removed on settle; taken alias ignored', async () => {
   const { q } = setup();
   const d = deferred();
   let alias!: (k: string) => void;
@@ -245,9 +245,8 @@ test('alias: joins the running entry; all keys removed on settle; taken alias ig
   const dOther = deferred();
   const pOther = q.run('other', () => dOther.promise);
   alias('new');
-  alias('old'); // own key: ignored
   alias('other'); // owned by another entry: ignored
-  assert.equal(q.stats().keys, 3);
+  assert.equal(q.stats().keys, 2, "'old' was dropped, 'new' and 'other' remain");
   const p2 = q.run('new', () => assert.fail('join'));
   const p3 = q.run('other', () => assert.fail('join other'));
   d.resolve('V');
@@ -461,4 +460,24 @@ test('maxWaiters: a joiner beyond the cap is refused like a full queue; a leavin
   const again = q.run('k', job); // a place is free again
   d.resolve('X');
   assert.deepEqual(await Promise.all([ps[0], ps[2], again]), ['X', 'X', 'X']);
+});
+
+test('alias ABA: after A -> B the old key A no longer joins the run that makes B', async () => {
+  const { q } = setup();
+  const dRun = deferred();
+  let alias!: (k: string) => void;
+  const waiter = q.run('A', (ctx) => ((alias = ctx.alias), dRun.promise));
+  alias('B'); // the data changed while it waited: the job makes what B names
+  const dNew = deferred();
+  let started = 0;
+  const fresh = q.run('A', () => (started++, dNew.promise)); // data flipped back: A is a different answer than the running one
+  assert.equal(q.stats().waiting, 1, 'a separate queued entry');
+  const joinB = q.run('B', () => assert.fail('B joins the running entry'));
+  dRun.resolve('made-B');
+  assert.match(await waiter, /^made-B#/);
+  assert.match(await joinB, /^made-B#/);
+  await tick();
+  assert.equal(started, 1);
+  dNew.resolve('made-A');
+  assert.match(await fresh, /^made-A#/);
 });

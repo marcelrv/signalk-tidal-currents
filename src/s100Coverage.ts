@@ -48,13 +48,12 @@ import * as path from 'node:path';
 import type { ApiState, DatasetVersion, Req, Res } from './api.js';
 import { BboxWrap, createResolveCtxForBox, normalizeLon, parseBboxWrap } from './bbox.js';
 import type { CoverageBboxDto, CoverageDepthDto, CoverageDto, CoverageFileDto, CoverageSourceDto } from './currentsS100Api.js';
-import { RESERVED_SOURCE_ID } from './catalogTypes.js';
 import { GridSeries, gribSubsetSeries } from './gribcurrents.js';
 import { isVectorCapable } from './predict.js';
 import { CtxLayer, ResolveCtx, stationReachKm } from './resolve.js';
 import { S100_DEFAULT_BUDGET, S100_MAX_STEPS, gridHasValueInBox, gridNodesInBox } from './s100Sample.js';
 import { S100_DEFAULT_STEP_MS, ranksIn } from './s100SampleStations.js';
-import { legacyHarmonicLabel } from './s100Types.js';
+import { isUnselectableSourceId, legacyHarmonicLabel } from './s100Types.js';
 import { waterLevelEligibility } from './waterLevelDatum.js';
 
 /** Version of the `/coverage` body shape; part of the top-level ETag so an upgrade that changes the body changes it. */
@@ -315,7 +314,7 @@ interface GridPiece {
  * the catalog now drops such ids) cannot be selected: the samplers read it as their own vocabulary. Not listed.
  * `orphan:` ids are the plugin's own (index.ts) and stay.
  */
-const unselectable = (id: string | undefined): boolean => id !== undefined && RESERVED_SOURCE_ID.test(id) && !id.startsWith('orphan:');
+const unselectable = isUnselectableSourceId;
 
 function currentSources(state: ApiState, ctx: ResolveCtx, box: BboxWrap): SourceOut[] {
   const statMemo: StatMemo = new Map();

@@ -97,9 +97,9 @@ export interface UtcefDataSource {
 export interface UtcefData {
   dir: string;
   files: string[];
-  /** Size:mtime of each listed file as observed by THIS load (what the loaded data is built from, not the live disk). Absent on hand-built data. */
+  /** Size:mtime of each listed file as observed by THIS load (what the loaded data is built from, not the live disk), for the files that parsed and contributed stations (a broken file has none). Absent on hand-built data. */
   fileSigs?: ReadonlyMap<string, string>;
-  /** Digest of the duplicate-station-id drops of this load (`id|loser file|winner file`, sorted); '' when none. A file can lose a station to a file that never reaches a given box, so the `/s111` ETag hashes it. */
+  /** Digest of the duplicate-station-id drops of this load (JSON tuples `[id, loser file, winner file]`, sorted); '' when none. A file can lose a station to a file that never reaches a given box, so the `/s111` ETag hashes it. */
   dupSig?: string;
   title?: string;
   /** Legal copyright/attribution statement (`metadata.copyright`). */
@@ -496,8 +496,6 @@ export function loadUtcefDir(dir: string, cache?: UtcefFileCache): UtcefData | n
     } catch {
       continue; // vanished between listing and stat
     }
-    fileSigs.set(name, sig);
-
     let entry = cache?.get(name);
     if (!entry || entry.sig !== sig) {
       const fileWarnings: string[] = [];
@@ -526,7 +524,7 @@ export function loadUtcefDir(dir: string, cache?: UtcefFileCache): UtcefData | n
     for (const st of parsed.currentStations) {
       if (seenIds.has(st.id)) {
         warnings.push(`${name}: duplicate station id "${st.id}" — later occurrence ignored`);
-        dupLines.push(`${st.id}|${name}|${seenIds.get(st.id)}`);
+        dupLines.push(JSON.stringify([st.id, name, seenIds.get(st.id)])); // a tuple: ids and file names may contain any separator
         continue;
       }
       seenIds.set(st.id, name);
@@ -536,6 +534,8 @@ export function loadUtcefDir(dir: string, cache?: UtcefFileCache): UtcefData | n
     }
     if (added > 0 || parsed.heightStationCount > 0) {
       files.push(name);
+      // Only a file that parsed and contributed has a load signature: one that fails to parse never moves a /s111 ETag.
+      fileSigs.set(name, sig);
       if (parsed.grid) {
         if (!grids) grids = {};
         grids[name] = parsed.grid;

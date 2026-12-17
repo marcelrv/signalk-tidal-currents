@@ -31,7 +31,14 @@ const fields = Array.from({ length: slots }, (_, h) =>
 ).flat();
 const state = { data: null, error: null, preferGrib: true, grib: createGribSource(gribDirOf({ 'big.grb2': fields }), 0) };
 const api = createS100Api(state, () => true);
-const bbox = { west: 3.8, south: 51.8, east: 7.0, north: 55.0 };
+// The box follows the generated grid (51.9 / 3.9 + (n - 1) x 0.01 degrees); n = 300 gives the original 3.8..7.0 x 51.8..55.0.
+const extent = (n - 1) * 0.01;
+const bbox = {
+  west: 3.8,
+  south: 51.8,
+  east: Math.max(7.0, Math.ceil((3.9 + extent + 0.05) * 10) / 10),
+  north: Math.max(55.0, Math.ceil((51.9 + extent + 0.05) * 10) / 10),
+};
 const q = { start: new Date(T0).toISOString(), end: new Date(T0 + (slots - 1) * HOUR).toISOString() };
 
 console.log(`grid ${n} x ${n} x ${slots} slots = ${((n * n * slots) / 1e6).toFixed(2)} M values (budget 4 M); RSS at start ${rss()} MB`);

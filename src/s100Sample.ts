@@ -142,7 +142,9 @@ const boundNote = (b: S100Suggestion | undefined): string => {
   if (b?.stepMs) parts.push(`stepMs=${b.stepMs}`);
   if (b?.stride) parts.push(`stride=${b.stride}`);
   if (b?.end !== undefined) parts.push(`end=${new Date(b.end).toISOString()}`);
-  return parts.length ? ` (${parts.map((p) => `${p} fits the budget but holds no values`).join('; ')})` : '';
+  return parts.length
+    ? ` (${parts.map((p) => `${p} fits the budget but was not verified as a usable retry (no values, or mixed depths)`).join('; ')})`
+    : '';
 };
 
 /**

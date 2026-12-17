@@ -23,6 +23,13 @@ import { RESERVED_SOURCE_ID } from './catalogTypes.js';
  * Dataset id of the legacy (OpenCPN/XTide) harmonic stations when the stack has no harmonic entry or its first harmonic entry has a reserved id: the one id
  * `/coverage` lists and the station sampler labels (and accepts as `source=`) them with.
  */
+/**
+ * A stack dataset id the selector vocabulary owns (`merged`, `grib:` / `utcef:` / `legacy:` labels; a manifest from an older
+ * plugin may still carry one): it cannot be selected and `/coverage` does not list it. `orphan:` ids are the plugin's own and stay.
+ */
+export const isUnselectableSourceId = (id: string | undefined): boolean =>
+  id !== undefined && RESERVED_SOURCE_ID.test(id) && !id.startsWith('orphan:');
+
 export const LEGACY_HARMONIC_ID = 'legacy:harmonic';
 
 /**

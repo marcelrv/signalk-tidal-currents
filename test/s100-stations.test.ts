@@ -486,7 +486,7 @@ test('budget: a step or end whose times leave every station shadowed is a bound;
   assert.equal(wide.suggestion.stepMs, 2_400_000);
   assert.equal(wide.bound?.end, T0 + 90 * 60_000);
   assert.equal(wide.suggestion.end, undefined);
-  assert.match(wide.message, /fits the budget but holds no values/);
+  assert.match(wide.message, /fits the budget but was not verified as a usable retry/);
   const ok = await sampleS111Stations(state, { box: bx, start: T0, end: T0 + 6 * HOUR, stepMs: wide.suggestion.stepMs }, { budget: 30 });
   assert.ok(ok.values[0].speeds.some((s) => Array.from(s).some((x) => !Number.isNaN(x))));
   await assert.rejects(

@@ -918,7 +918,7 @@ const s100OpenApi = {
           'the options are the query parameters above plus `ifNoneMatch` (an If-None-Match value) and `signal` (an AbortSignal); it resolves with ' +
           '`{ notModified: true, etag, fileName }` on a match, otherwise `{ notModified: false, etag, fileName, size, source, layout, dataCodingFormat, depth, pipeTo(writable), chunks(), bytes(), destroy() }`. ' +
           'The body is consumed once, by `pipeTo`, `chunks` (views on one reused 64 KB buffer, valid until the next chunk is requested) or `bytes`; `destroy()` releases an unread file (an unread one is dropped after 60 s). ' +
-          'An aborted `signal` rejects with an `AbortError` and ends an unfinished body with one (a half file never looks whole). Every other failure rejects with a `CurrentsApiError` carrying the HTTP status and body of the table below.',
+          'An aborted `signal` rejects with an `AbortError` and ends an unfinished body with one (a half file never looks whole). Every request failure rejects with a `CurrentsApiError` carrying the HTTP status and body of the table below; consuming the body after it resolved can reject with a plain `Error` (for example the unread file was dropped after the 60 s stall time).',
         parameters: [
           S100_BBOX_PARAM,
           {
@@ -1014,7 +1014,7 @@ const s100OpenApi = {
           ),
           '413': {
             description:
-              'More values (nodes x steps) than the budget, or more than the step cap in one instance. Nothing was sampled. `suggestion` says what would fit and is only offered when a probe found a value in it; `bound` is the same keys where the request fits the budget but the retry would hold no values.',
+              'More values (nodes x steps) than the budget, or more than the step cap in one instance. Nothing was sampled. `suggestion` says what would fit and is only offered when a probe found a value in it; `bound` is the same keys where the request fits the budget but the retry was not verified as usable (it would hold no values, or mix depths).',
             content: { 'application/json': { schema: { $ref: '#/components/schemas/BudgetError' } } },
           },
           '500': S100_ERROR_RESPONSE(
@@ -1029,7 +1029,7 @@ const s100OpenApi = {
             headers: { 'Retry-After': { description: 'Seconds (queue full only).', schema: { type: 'integer' } } },
             content: {
               'application/json': {
-                schema: { oneOf: [{ $ref: '#/components/schemas/Error' }, { $ref: '#/components/schemas/QueueFullError' }] },
+                schema: { anyOf: [{ $ref: '#/components/schemas/Error' }, { $ref: '#/components/schemas/QueueFullError' }] },
               },
             },
           },
