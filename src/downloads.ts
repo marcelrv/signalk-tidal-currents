@@ -366,9 +366,40 @@ export function selectorsOverlap(a: FileSelector | undefined, b: FileSelector | 
   return true;
 }
 
-async function writeChunk(stream: fs.WriteStream, chunk: Uint8Array): Promise<void> {
+async function writeChunk(stream: fs.WriteStream, chunk: Uint8Array, getErr: () => Error | null): Promise<void> {
+  const err = getErr();
+  if (err) throw err;
   if (stream.write(chunk)) return;
-  await new Promise<void>((resolve) => stream.once('drain', () => resolve()));
+  await new Promise<void>((resolve, reject) => {
+    const onDrain = () => {
+      stream.off('error', onError);
+      resolve();
+    };
+    const onError = (e: Error) => {
+      stream.off('drain', onDrain);
+      reject(e);
+    };
+    stream.once('drain', onDrain);
+    stream.once('error', onError);
+  });
+}
+
+async function finishWriteStream(stream: fs.WriteStream, getErr: () => Error | null): Promise<void> {
+  const err = getErr();
+  if (err) throw err;
+  await new Promise<void>((resolve, reject) => {
+    const onFinish = () => {
+      stream.off('error', onError);
+      resolve();
+    };
+    const onError = (e: Error) => {
+      stream.off('finish', onFinish);
+      reject(e);
+    };
+    stream.once('finish', onFinish);
+    stream.once('error', onError);
+    stream.end();
+  });
 }
 
 /** A staged `.part` that fails its catalog hash is removed BEFORE it can replace an existing good file. */
@@ -423,6 +454,19 @@ function discardStaged(staged: StagedFile[]): void {
 
 function publishStaged(staged: StagedFile[]): void {
   for (const f of staged) fs.renameSync(f.part, f.target);
+}
+
+/** Best-effort unlink of a superseded file from a previous install: only if its real parent stays inside the real data dir. */
+function unlinkSuperseded(dataDir: string, relName: string): void {
+  try {
+    const target = path.resolve(dataDir, relName);
+    const root = fs.realpathSync(dataDir);
+    const parent = fs.realpathSync(path.dirname(target));
+    if (parent !== root && !parent.startsWith(root + path.sep)) return;
+    fs.unlinkSync(target);
+  } catch {
+    /* best effort — already gone, or a permissions issue; not fatal */
+  }
 }
 
 /** Streams one FTP URL into `<target>.part` and hashes it (the caller publishes it, see downloadOne). */
@@ -488,8 +532,22 @@ async function downloadOneFtp(
   }
 
   const hash = crypto.createHash('sha256');
-  for await (const chunk of fs.createReadStream(partPath)) {
-    hash.update(chunk);
+  const readStream = fs.createReadStream(partPath);
+  try {
+    if (signal.aborted) throw new Error('cancelled');
+    for await (const chunk of readStream) {
+      if (signal.aborted) throw new Error('cancelled');
+      hash.update(chunk);
+    }
+    if (signal.aborted) throw new Error('cancelled');
+  } catch (e) {
+    readStream.destroy();
+    try {
+      fs.unlinkSync(partPath);
+    } catch {
+      /* best effort */
+    }
+    throw e;
   }
   const sha256 = hash.digest('hex');
   const size = fs.statSync(partPath).size;
@@ -519,6 +577,11 @@ async function downloadOne(
   const partPath = `${target}.part`;
   fs.mkdirSync(path.dirname(target), { recursive: true });
   const out = fs.createWriteStream(partPath);
+  let writeError: Error | null = null;
+  out.on('error', (err) => {
+    writeError = err;
+  });
+  const getWriteError = () => writeError;
   const hash = crypto.createHash('sha256');
   let size = 0;
 
@@ -531,12 +594,17 @@ async function downloadOne(
         hash.update(value);
         size += value.length;
         onProgress(value.length, totalBytes);
-        await writeChunk(out, value);
+        await writeChunk(out, value, getWriteError);
       }
     }
-    await new Promise<void>((resolve) => out.end(resolve));
+    await finishWriteStream(out, getWriteError);
   } catch (e) {
-    await new Promise<void>((resolve) => out.end(resolve));
+    out.destroy();
+    try {
+      await reader.cancel();
+    } catch {
+      /* best effort */
+    }
     try {
       fs.unlinkSync(partPath);
     } catch {
@@ -603,6 +671,10 @@ export function createDownloadEngine(opts: DownloadEngineOptions): DownloadEngin
         discardStaged(staged);
         return false;
       }
+    }
+    if (abortControllers.get(job.id)?.signal.aborted) {
+      discardStaged(staged);
+      throw new Error('cancelled');
     }
     try {
       publishStaged(staged);
@@ -702,11 +774,7 @@ export function createDownloadEngine(opts: DownloadEngineOptions): DownloadEngin
         // A grid installed under an older layout: drop the superseded copy once the new one is in place.
         for (const relName of previousStatic.files) {
           if (names.includes(relName)) continue;
-          try {
-            fs.unlinkSync(path.join(opts.dataDir, relName));
-          } catch {
-            /* best effort */
-          }
+          unlinkSuperseded(opts.dataDir, relName);
         }
       }
       return;
@@ -871,11 +939,7 @@ export function createDownloadEngine(opts: DownloadEngineOptions): DownloadEngin
     if (previousInstall) {
       for (const relName of previousInstall.files) {
         if (names.includes(relName)) continue; // same cycle re-requested — this path is the file we just (re)wrote, not a stale one
-        try {
-          fs.unlinkSync(path.join(opts.dataDir, relName));
-        } catch {
-          /* best effort — already gone, or a permissions issue; not fatal */
-        }
+        unlinkSuperseded(opts.dataDir, relName);
       }
     }
   }
@@ -891,12 +955,18 @@ export function createDownloadEngine(opts: DownloadEngineOptions): DownloadEngin
         job.state = 'active';
         job.startedAt = new Date().toISOString();
         notify(job);
+        const controller = abortControllers.get(id);
         try {
           await runJob(job);
-          job.state = 'done';
+          if (controller?.signal.aborted) {
+            job.state = 'error';
+            job.error = 'cancelled';
+          } else {
+            job.state = 'done';
+          }
         } catch (e) {
           job.state = 'error';
-          job.error = e instanceof Error ? e.message : String(e);
+          job.error = controller?.signal.aborted ? 'cancelled' : e instanceof Error ? e.message : String(e);
         } finally {
           job.finishedAt = new Date().toISOString();
           abortControllers.delete(id);
@@ -961,18 +1031,19 @@ export function createDownloadEngine(opts: DownloadEngineOptions): DownloadEngin
       const idx = queue.indexOf(id);
       if (idx >= 0) {
         queue.splice(idx, 1);
-        // Never reached processQueue's cleanup: drop its per-job state here.
+        // Never reached processQueue's cleanup: drop its per-job state and emit terminal event here.
         abortControllers.delete(id);
         selectors.delete(id);
         origins.delete(id);
+        const job = jobs.get(id);
+        if (job && job.state === 'queued') {
+          job.state = 'error';
+          job.error = 'cancelled';
+          job.finishedAt = new Date().toISOString();
+          notify(job);
+        }
       }
-      const job = jobs.get(id);
-      if (job && (job.state === 'queued' || job.state === 'active')) {
-        job.state = 'error';
-        job.error = 'cancelled';
-        job.finishedAt = new Date().toISOString();
-        notify(job);
-      }
+      // For an active job, aborting the controller causes runJob/processQueue to clean up and emit the single terminal event.
     },
   };
 }

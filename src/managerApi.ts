@@ -283,8 +283,10 @@ function waterLevelOrphanRefusal(mgr: ManagerState, filename: string, target: st
     return { status: 409, error: 'refused: this file is an installed dataset now, delete it from the installed list' };
   }
   if (waterLevelJobInFlight(mgr)) return { status: 409, error: 'refused: a water-level download is running, try again when it is done' };
+  const topDir = filename.split('/')[0] ?? WATERLEVEL_DIR;
+  const wlDir = path.join(mgr.dataDir, topDir);
   try {
-    const wl = fs.realpathSync(path.join(mgr.dataDir, WATERLEVEL_DIR));
+    const wl = fs.realpathSync(wlDir);
     const root = fs.realpathSync(mgr.dataDir);
     const parent = fs.realpathSync(path.dirname(target));
     if (!isWithinManagedDir(parent, wl) || !isWithinManagedDir(wl, root)) {
@@ -292,8 +294,33 @@ function waterLevelOrphanRefusal(mgr: ManagerState, filename: string, target: st
     }
   } catch (e) {
     // A missing folder or parent: nothing to delete, the idempotent path answers ok. Anything else cannot be verified.
-    if ((e as NodeJS.ErrnoException).code !== 'ENOENT')
+    // On Windows, realpathSync under a regular file (e.g. waterlevel/notes.grb2/sub) throws ENOENT rather than ENOTDIR,
+    // so walk up to the deepest existing ancestor to distinguish a missing directory from a non-directory/symlink ancestor.
+    if ((e as NodeJS.ErrnoException).code !== 'ENOENT') {
       return { status: 409, error: 'refused: could not verify the location of this file' };
+    }
+    let cur = path.dirname(target);
+    const resolvedRoot = path.resolve(mgr.dataDir);
+    while (cur !== resolvedRoot && cur !== path.dirname(cur)) {
+      try {
+        const st = fs.lstatSync(cur);
+        if (!st.isDirectory()) {
+          return { status: 409, error: 'refused: could not verify the location of this file' };
+        }
+        const wl = fs.realpathSync(wlDir);
+        const root = fs.realpathSync(mgr.dataDir);
+        const realCur = fs.realpathSync(cur);
+        if (!isWithinManagedDir(realCur, wl) || !isWithinManagedDir(wl, root)) {
+          return { status: 400, error: 'refused: path outside the water-level directory' };
+        }
+        break;
+      } catch (ancErr) {
+        if ((ancErr as NodeJS.ErrnoException).code !== 'ENOENT') {
+          return { status: 409, error: 'refused: could not verify the location of this file' };
+        }
+        cur = path.dirname(cur);
+      }
+    }
     return null;
   }
   // The same file under another spelling (a case-folding file system, a link) is the tracked one: compare identity.
@@ -390,31 +417,44 @@ function orphanDatasets(mgr: ManagerState): DatasetEntry[] {
   scan('utcef', /\.utcef(\.gz)?$/i, 'utcef');
 
   // Water-level files nothing tracks (a failed delete, a copy by hand). Not
-  // part of the currents scan above, and one existsSync when there is no such
-  // folder. While a water-level or grid job runs, its finished files are on
-  // disk before the manifest names them, so nothing is listed then.
-  const wlDir = path.join(mgr.dataDir, WATERLEVEL_DIR);
-  if (fs.existsSync(wlDir) && !waterLevelJobInFlight(mgr)) {
-    for (const rel of listDataFilesRecursive(wlDir, /\.(grb2|grib2|grb|grib)$/i)) {
-      const f = `${WATERLEVEL_DIR}/${rel}`;
-      if (referenced.has(f)) continue;
-      let sizeBytes: number;
-      try {
-        sizeBytes = fs.statSync(path.join(mgr.dataDir, f)).size;
-      } catch {
-        continue;
+  // part of the currents scan above, and matches the same case-insensitive
+  // top-level folder rule as listDataFilesRecursive so a hand-created
+  // `WaterLevel/` folder on a case-sensitive FS does not vanish. While a
+  // water-level or grid job runs, its finished files are on disk before the
+  // manifest names them, so nothing is listed then.
+  let wlDirs: string[] = [];
+  try {
+    wlDirs = fs
+      .readdirSync(mgr.dataDir, { withFileTypes: true })
+      .filter((e) => e.isDirectory() && e.name.toLowerCase() === WATERLEVEL_DIR)
+      .map((e) => e.name);
+  } catch {
+    wlDirs = [];
+  }
+  if (wlDirs.length > 0 && !waterLevelJobInFlight(mgr)) {
+    for (const dirName of wlDirs) {
+      const wlDir = path.join(mgr.dataDir, dirName);
+      for (const rel of listDataFilesRecursive(wlDir, /\.(grb2|grib2|grb|grib)$/i)) {
+        const f = `${dirName}/${rel}`;
+        if (referenced.has(f)) continue;
+        let sizeBytes: number;
+        try {
+          sizeBytes = fs.statSync(path.join(mgr.dataDir, f)).size;
+        } catch {
+          continue;
+        }
+        results.push({
+          id: `orphan:waterlevel:${f}`,
+          catalogSourceId: null,
+          type: rel.toLowerCase().startsWith('datum/') ? 'grib2-datum-separation' : 'grib2-waterlevel',
+          name: f,
+          files: [f],
+          sizeBytes,
+          downloadedAt: null,
+          status: 'active',
+          autoUpdate: false,
+        });
       }
-      results.push({
-        id: `orphan:waterlevel:${f}`,
-        catalogSourceId: null,
-        type: rel.startsWith('datum/') ? 'grib2-datum-separation' : 'grib2-waterlevel',
-        name: f,
-        files: [f],
-        sizeBytes,
-        downloadedAt: null,
-        status: 'active',
-        autoUpdate: false,
-      });
     }
   }
   return results;

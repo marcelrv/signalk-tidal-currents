@@ -1720,3 +1720,14 @@ test('a per-file separation refresh reserves only its own grid', async () => {
   await h.call('POST', '/downloads', { body: { sourceId: 'sep-grids', filename: 'B_native_to_lat.grb2', refresh: true } });
   assert.deepEqual(reserved, [['j1', 2048]]);
 });
+
+test('mixed-case WaterLevel/ orphan directory is visible in /datasets and deletable via DELETE', async () => {
+  const h = wlHarness([]);
+  fs.mkdirSync(path.join(h.dataDir, 'WaterLevel'), { recursive: true });
+  fs.writeFileSync(path.join(h.dataDir, 'WaterLevel/stray.grb2'), 'x');
+  const ds = ((await h.call('GET', '/datasets', {})).body as any[]).filter((d) => d.id.startsWith('orphan:waterlevel:'));
+  assert.equal(ds.length, 1);
+  assert.equal(ds[0].id, 'orphan:waterlevel:WaterLevel/stray.grb2');
+  assert.equal((await h.call('DELETE', '/datasets/:id', { params: { id: ds[0].id } })).statusCode, 200);
+  assert.ok(!fs.existsSync(path.join(h.dataDir, 'WaterLevel/stray.grb2')));
+});

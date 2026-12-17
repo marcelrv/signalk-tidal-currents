@@ -606,3 +606,38 @@ test('a water-level install records the currents link the catalog gave it', asyn
     assert.deepEqual(readManifest(s.manifestPath).installs[0].currentsLink, { sourceId: 'cur-grib', regionId: 'A' });
   });
 });
+
+test('refresh cleanup refuses to unlink a superseded file whose parent symlink points outside dataDir', async () => {
+  await withServer(async (baseUrl) => {
+    const s = setup(baseUrl);
+    const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'signalk-tidal-outside-'));
+    fs.writeFileSync(path.join(outside, 'victim.grb2'), 'keep');
+    const linkDir = path.join(s.root, 'waterlevel', 'old-link');
+    fs.mkdirSync(path.join(s.root, 'waterlevel'), { recursive: true });
+    try {
+      fs.symlinkSync(outside, linkDir, 'dir');
+    } catch {
+      return; // no symlinks here
+    }
+    writeManifestAtomic(s.manifestPath, {
+      manifest_version: 1,
+      installs: [
+        {
+          id: 'cur-wl:A:forecast',
+          catalogSourceId: 'cur-wl',
+          type: 'grib2-waterlevel',
+          regionId: 'A',
+          fileType: 'forecast',
+          files: ['waterlevel/old-link/victim.grb2'],
+          size_bytes: 4,
+          downloaded_at: '2026-01-01T00:00:00Z',
+          cycle: '2026-01-01T00:00:00Z',
+          origin: 'user',
+        },
+      ],
+    });
+    const j = s.engine.start('cur-wl', { region_id: 'A' }, { refresh: true });
+    assert.equal((await finish(s.engine, j.id)).state, 'done');
+    assert.ok(fs.existsSync(path.join(outside, 'victim.grb2')), 'file outside dataDir must not be unlinked');
+  });
+});
