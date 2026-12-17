@@ -726,14 +726,15 @@ test('plugin: /coverage follows a priority change, a new file (data-changed path
     const pre = await get();
     const typeOrder = await call('PUT /priority', { body: { order: ['utcef', 'harmonic', 'grib2'] } });
     assert.equal(typeOrder.code, 200);
-    assert.notEqual((await get()).etag, pre.etag, 'the source-type order');
+    const afterTypeOrder = await get();
+    assert.notEqual(afterTypeOrder.etag, pre.etag, 'the source-type order');
     // A new file lands (a download finishing): nothing re-stats for 60 s on its own, the data-changed hook (here via the
     // manager's idempotent delete of a file that is not there) reloads and re-ranks at once.
     fs.copyFileSync(path.join(g, 'a.grb2'), path.join(dataDir, 'c.grb2'));
     assert.equal((await call('DELETE /datasets/:id', { params: { id: 'orphan:grib:missing.grb2' } })).code, 200);
     const grown = await get();
     assert.deepEqual(ids(grown).sort(), ['orphan:grib:a.grb2', 'orphan:grib:b.grb2', 'orphan:grib:c.grb2']);
-    assert.notEqual(grown.etag, pre.etag);
+    assert.notEqual(grown.etag, afterTypeOrder.etag, 'a file added');
     assert.equal((await call('DELETE /datasets/:id', { params: { id: 'orphan:grib:c.grb2' } })).code, 200);
     assert.deepEqual(ids(await get()).sort(), ['orphan:grib:a.grb2', 'orphan:grib:b.grb2']);
     // A delete through the manager.
