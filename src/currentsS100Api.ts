@@ -51,7 +51,7 @@ export interface CoverageBboxDto {
 
 /** One data source (dataset) that reaches the box. See the OpenAPI `CoverageSource` schema. */
 export interface CoverageSourceDto {
-  /** Stack entry id: a manifest install id, `orphan:grib:<file>`, `orphan:utcef:<file>`, or `legacy:harmonic`. */
+  /** Stack entry id: a manifest install id, `orphan:grib:<file>`, `orphan:utcef:<file>`, `grib:<file>`, `utcef:<file>` (a file by its dataset-relative path) or `legacy:harmonic`. */
   id: string;
   /** 0-based position in `sources[]` (the user's priority order). */
   rank: number;
@@ -143,12 +143,18 @@ export interface TidalCurrentsS100ApiV1 {
    * `source`, `dataCodingFormat` and a distinct `fileName`) land with subproject 6 (`/s111`) and 8c (`/s104`),
    * `onChange` (listener for data, priority and stack changes, returns an unsubscribe function) with subproject 7.
    * Consumers must feature-detect them.
+   *
+   * The options are the same contract as the query parameters of the HTTP routes (docs/s100-openapi.json):
+   * `start` / `end` ISO 8601 date-time strings (UTC), `step` an ISO 8601 duration (e.g. 'PT30M', layout 'stations'
+   * only; copy one from `coverage()` `time.steps`), `depth` metres below the surface (0 = surface, no null),
+   * `res` an integer node stride (every res-th node from the grid index 0), `source` and `layout` as in HTTP.
    */
   s111?(
     bbox: S100Bbox,
-    opts: { start: string; end: string; step?: number; source?: string; layout?: 'grid' | 'stations'; depth?: number | null; res?: number },
+    opts: { start?: string; end?: string; step?: string; source?: string; layout?: 'grid' | 'stations'; depth?: number; res?: number },
   ): Promise<unknown>;
-  s104?(bbox: S100Bbox, opts: Record<string, unknown>): Promise<unknown>;
+  /** Same contract as `GET /s104` (no `step`, grid only): `start`, `end`, `source`, `layout: 'grid'`, `res`. */
+  s104?(bbox: S100Bbox, opts: { start?: string; end?: string; source?: string; layout?: 'grid'; res?: number }): Promise<unknown>;
   onChange?(listener: (event: unknown) => void): () => void;
 }
 

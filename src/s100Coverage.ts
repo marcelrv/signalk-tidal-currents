@@ -459,6 +459,8 @@ function currentSources(state: ApiState, ctx: ResolveCtx, box: BboxWrap): Source
         for (const file of series.files) {
           const id = datasetOfFile('grib2', file);
           if (stackIndex.has(id)) continue;
+          // Cost note: gribSubsetSeries rebuilds the cell mask of this file, once per unowned file per request. This branch is
+          // only reached without a dataset stack, or in the (at most 5 s) rank-refresh window, so it is not cached.
           let subset = subsetOf.get(file);
           if (!subset) subsetOf.set(file, (subset = gribSubsetSeries(ctx.grib!, new Set([file]))));
           const own = subset.find((s) => s.grid === series.grid);

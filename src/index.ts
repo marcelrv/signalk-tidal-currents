@@ -33,7 +33,7 @@ import { DownloadEngine, cancelAllJobs, createDownloadEngine } from './downloads
 import { GRIB_EXT_RE, createGribSource, gribSlotCount } from './gribcurrents.js';
 import { HarmonicsData, findHarmonicFiles, loadHarmonicsDir } from './harmonics.js';
 import { ManagerReadRouterLike, ManagerRouterLike, ManagerState, registerManagerRoutes } from './managerApi.js';
-import { currentsInstalls, readManifest } from './manifest.js';
+import { ManifestInstall, currentsInstalls, readManifest } from './manifest.js';
 import { createDiskBudget } from './storage.js';
 import { installStillNeeded, onDownloadDone, startPlannedCompanions } from './waterLevelCompanions.js';
 import {
@@ -85,6 +85,11 @@ const DEFAULTS: Config = {
 // manager's own bookkeeping (catalog cache, install manifest, priority
 // override) at the root alongside them.
 /* eslint-disable @typescript-eslint/no-explicit-any */
+/** Manifest installs that have the fields the readers rely on (the file is hand-editable: a null or half-written entry is skipped, not a 500). */
+function wellFormedInstalls(manifestPath: string): ManifestInstall[] {
+  return readManifest(manifestPath).installs.filter((i) => !!i && typeof i.id === 'string' && Array.isArray(i.files));
+}
+
 function defaultDataDir(app: any): string {
   return app.getDataDirPath ? app.getDataDirPath() : '.';
 }
@@ -338,7 +343,7 @@ function pluginConstructor(app: any) {
       // Version info for the /coverage ETags: read from the manifest at request time (no cache, nothing read at start).
       state.datasetVersions = () =>
         new Map(
-          readManifest(manifestPath).installs.map((i) => [
+          wellFormedInstalls(manifestPath).map((i) => [
             i.id,
             {
               ...(i.cycle !== undefined ? { cycle: i.cycle } : {}),
@@ -381,7 +386,7 @@ function pluginConstructor(app: any) {
           stamp += `|${gribFiles.join(',')}|${utcefFiles.join(',')}|${currentDatasets.join(',')}|${currentPriority.join(',')}`;
           if (stamp !== rankStamp) {
             rankStamp = stamp;
-            const allInstalls = readManifest(manifestPath).installs;
+            const allInstalls = wellFormedInstalls(manifestPath);
             const referenced = new Set(allInstalls.flatMap((i) => i.files));
             const installs = currentsInstalls(allInstalls);
             const orphans = [
@@ -684,7 +689,7 @@ function pluginConstructor(app: any) {
       const reads: RouterLike & ManagerReadRouterLike = typeof router.access === 'function' ? router.access('readonly') : router;
       registerRoutes(reads, state);
       // S-100 (/coverage): this router only, never the /signalk/v2/api/currents mount (it has no access gate).
-      registerS100Routes(reads, state);
+      registerS100Routes(reads, state, () => running);
       registerManagerRoutes(router, mgr, reads, {
         /** True unless the server runs the dummy (security disabled) strategy, so a request lacking a principal fails closed — never admin — with security on. */
         securityEnabled: () => {
@@ -944,10 +949,14 @@ const s100OpenApi = {
             type: 'object',
             description:
               'What would fit, in the units of the query parameters (the HTTP body of a 413: `{ error, values, budget, suggestion }`). ' +
-              'The endpoint converts from the ms fields of the in-process `S100Suggestion` (`end` epoch ms, `stepMs`). ' +
+              'The keys are the names of the query parameters, so a value can be copied straight into the retry. The endpoint maps the in-process ' +
+              '`S100Suggestion` fields: `stride` -> `res`, `end` (epoch ms) -> `end` (date-time), `stepMs` -> `step` (ISO 8601 duration). ' +
               'Absent keys: nothing smaller of that kind fits.',
             properties: {
-              stride: { type: 'integer', description: 'res: the smallest power-of-two stride that fits.' },
+              res: {
+                type: 'integer',
+                description: 'Integer node stride to copy into the `res` parameter: the smallest power-of-two stride that fits.',
+              },
               end: { type: 'string', format: 'date-time', description: 'Latest end that fits (start unchanged).' },
               step: {
                 type: 'string',
@@ -1137,6 +1146,28 @@ const s100OpenApi = {
   },
 };
 
+/** The component schemas `/coverage` references (transitively), as an independent copy. */
+function coverageComponents(): { schemas: Record<string, unknown> } {
+  const all = s100OpenApi.components.schemas as Record<string, unknown>;
+  const out: Record<string, unknown> = {};
+  const visit = (node: unknown): void => {
+    if (Array.isArray(node)) node.forEach(visit);
+    else if (node && typeof node === 'object') {
+      for (const [k, v] of Object.entries(node)) {
+        const m = k === '$ref' && typeof v === 'string' ? /^#\/components\/schemas\/(.+)$/.exec(v) : null;
+        if (m) {
+          if (!(m[1] in out)) {
+            out[m[1]] = structuredClone(all[m[1]]);
+            visit(all[m[1]]);
+          }
+        } else visit(v);
+      }
+    }
+  };
+  visit(s100OpenApi.paths['/coverage']);
+  return { schemas: out };
+}
+
 const openApiSpec = {
   openapi: '3.0.0',
   info: {
@@ -1146,10 +1177,11 @@ const openApiSpec = {
       'Tidal current predictions from OpenCPN/XTide harmonic files (station-based), GRIB2 ' +
       'current fields (gridded, positional), and UTCEF datasets (station-based 2D harmonic ' +
       'currents). Legacy station samples: signed speed along the flood/ebb axis (+ = flood). ' +
-      'UTCEF and GRIB samples: speed is a magnitude. /coverage, /s111 and /s104 are the S-100 part ' +
-      '(plugin router only; /s111 and /s104 are drafts, not mounted yet).',
+      'UTCEF and GRIB samples: speed is a magnitude. /coverage is the S-100 part (plugin router only); ' +
+      '/s111 and /s104 are not mounted yet and are drafted in docs/s100-openapi.json.',
   },
-  components: s100OpenApi.components,
+  // Only what is mounted: /coverage and the schemas it references (copies, not shared with the standalone S-100 document).
+  components: coverageComponents(),
   paths: {
     '/': { get: { summary: 'Dataset summary (harmonics + GRIB + UTCEF sources)', responses: { '200': { description: 'OK' } } } },
     '/stations': {
@@ -1336,7 +1368,19 @@ const openApiSpec = {
       },
     },
     '/cleanup-candidates': {
-      get: { summary: 'Files that could be removed to free disk space (admin)', responses: { '200': { description: 'OK' } } },
+      get: {
+        summary:
+          'Installed datasets far from the vessel that could be removed to free disk space (admin); { vesselPosition, maxDistanceNm, candidates }',
+        parameters: [
+          {
+            name: 'maxDistanceNm',
+            in: 'query',
+            schema: { type: 'number', minimum: 0, default: 50 },
+            description: 'Distance from the vessel beyond which a dataset is a candidate.',
+          },
+        ],
+        responses: { '200': { description: 'OK' } },
+      },
     },
     '/downloads/events': {
       get: {
@@ -1351,7 +1395,7 @@ const openApiSpec = {
         responses: { '200': { description: 'text/event-stream' }, '404': { description: 'Unknown job id' } },
       },
     },
-    ...s100OpenApi.paths,
+    '/coverage': structuredClone(s100OpenApi.paths['/coverage']),
   },
 };
 

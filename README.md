@@ -386,14 +386,13 @@ interface CurrentsApiV1 {
   (there is no load order): keep the `onPropertyValues` callback reactive.
 - A future incompatible change gets a new `version`; check it before use.
 
-
 ### S-100 handle (`tidalCurrentsS100`)
 
 The S-100 output (S-111 currents, S-104 water level) has its own handle,
 emitted next to `currentsApi` under the name **`tidalCurrentsS100`**, so a
 consumer that wants only one of them does not depend on the other. Same
-lifecycle: one stable frozen object per plugin instance, emitted once, valid
-across a config save, rejecting with status 503 while the plugin is stopped.
+lifecycle: one stable frozen object per plugin instance, created in the plugin
+constructor and emitted once from `start()`, valid across a config save, rejecting with status 503 while the plugin is stopped.
 Feature-detect by `apiVersion`:
 
 ```js
@@ -411,7 +410,8 @@ interface TidalCurrentsS100ApiV1 {
     bbox: { west: number; south: number; east: number; north: number },
     opts?: { quantity?: 'current' | 'waterLevel' },
   ): Promise<CoverageDto>;
-  // s111(bbox, { start, end, step?, source?, layout?, depth?, res? }), s104(...) and
+  // s111(bbox, { start, end, step?, source?, layout?, depth?, res? }) with the same units as the
+  // HTTP query (ISO date-time strings, ISO step like 'PT30M', depth in metres, integer res), s104(...) and
   // onChange(listener) are reserved for later versions and not on the handle yet.
 }
 ```

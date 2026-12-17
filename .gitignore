@@ -30,3 +30,6 @@ AGENTS.local.md
 .vscode/
 .idea/
 __pycache__/
+
+# Temporary dirs of the coverage tests (removed in finally; ignored if a run is killed)
+.tmp-cov-*/

@@ -459,11 +459,11 @@
           },
           "suggestion": {
             "type": "object",
-            "description": "What would fit, in the units of the query parameters (the HTTP body of a 413: `{ error, values, budget, suggestion }`). The endpoint converts from the ms fields of the in-process `S100Suggestion` (`end` epoch ms, `stepMs`). Absent keys: nothing smaller of that kind fits.",
+            "description": "What would fit, in the units of the query parameters (the HTTP body of a 413: `{ error, values, budget, suggestion }`). The keys are the names of the query parameters, so a value can be copied straight into the retry. The endpoint maps the in-process `S100Suggestion` fields: `stride` -> `res`, `end` (epoch ms) -> `end` (date-time), `stepMs` -> `step` (ISO 8601 duration). Absent keys: nothing smaller of that kind fits.",
             "properties": {
-              "stride": {
+              "res": {
                 "type": "integer",
-                "description": "res: the smallest power-of-two stride that fits."
+                "description": "Integer node stride to copy into the `res` parameter: the smallest power-of-two stride that fits."
               },
               "end": {
                 "type": "string",

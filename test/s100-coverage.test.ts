@@ -89,9 +89,9 @@ interface Captured {
 }
 
 /** The HTTP route, called the way the router calls it (query values are strings; the handler may answer later). */
-function httpCoverage(state: ApiState) {
+function httpCoverage(state: ApiState, isRunning?: () => boolean) {
   const routes = new Map<string, (req: any, res: any) => void>();
-  registerS100Routes({ get: (p, h) => routes.set(p, h) }, state);
+  registerS100Routes({ get: (p, h) => routes.set(p, h) }, state, isRunning);
   assert.deepEqual([...routes.keys()], ['/coverage']);
   return (query: Record<string, unknown>): Promise<Captured> =>
     new Promise((resolve) => {
@@ -763,7 +763,7 @@ test('tidalCurrentsS100.coverage and GET /coverage answer with the same JSON; th
   // currentsApi is back to the pre-S-100 surface.
   const legacy = createCurrentsApi(state, () => running) as unknown as Record<string, unknown>;
   for (const k of ['getCoverage', 'getS111', 'getS104', 'onChange']) assert.equal(legacy[k], undefined, k);
-  const http = httpCoverage(state);
+  const http = httpCoverage(state, () => running);
   for (const [b, q] of [
     ['4.5,52.5,6,54', undefined],
     ['177,10,-177,14', undefined],
@@ -801,7 +801,11 @@ test('tidalCurrentsS100.coverage and GET /coverage answer with the same JSON; th
   assert.equal(nd.status, 503);
   assert.deepEqual(nd.body, { error: 'no current data loaded' }, 'a fixed public message, not the startup error');
   running = false;
-  assert.equal((await rejection(api.coverage({ west: 4, south: 52, east: 6, north: 54 }))).status, 503);
+  const stopped = await rejection(api.coverage({ west: 4, south: 52, east: 6, north: 54 }));
+  const stoppedHttp = await http({ bbox: '4,52,6,54' });
+  assert.equal(stopped.status, 503);
+  assert.deepEqual([stopped.status, stopped.body], [stoppedHttp.code, stoppedHttp.body], 'stopped: same 503 body on both');
+  assert.deepEqual(stoppedHttp.body, { error: 'signalk-tidal-currents is not running' });
 });
 
 // ── 8. Errors ──
@@ -858,6 +862,9 @@ test('isoDuration', () => {
 
 const SRC = path.join(HERE, '..', 'src');
 
+/** Specifiers that are S-100 code or its dependencies: s100*.js / bbox modules, `s100/...` paths, @dirkwa/s-100 and h5wasm. */
+const S100_SPECIFIER = /(^|\/)(s100[A-Za-z]*|bbox)(\.js)?$|(^|\/)s100\/|^@dirkwa\/s-100(\/|$)|^h5wasm(\/|$)/;
+
 test('zero cost (static): index.ts, api.ts, currentsApi.ts and currentsS100Api.ts have no non-type import of S-100 code', () => {
   const offenders: string[] = [];
   for (const file of ['index.ts', 'api.ts', 'currentsApi.ts', 'currentsS100Api.ts']) {
@@ -865,14 +872,24 @@ test('zero cost (static): index.ts, api.ts, currentsApi.ts and currentsS100Api.t
     // Strip comments so prose cannot hide or fake an import.
     const code = text.replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/.*$/gm, '');
     const stmts = code.match(/^\s*(?:import|export)\b[^;]*?from\s*['"][^'"]+['"]|^\s*import\s*['"][^'"]+['"]/gm) ?? [];
+    const valueSpecs: string[] = [];
     for (const s of stmts) {
       const spec = /['"]([^'"]+)['"]/.exec(s)![1];
-      if (!/(^|\/)(s100[A-Za-z]*|bbox)(\.js)?$/.test(spec)) continue;
       if (/^\s*(?:import|export)\s+type\b/.test(s)) continue;
-      offenders.push(`${file}: ${s.trim().replace(/\s+/g, ' ')}`);
+      valueSpecs.push(spec);
+      if (S100_SPECIFIER.test(spec)) offenders.push(`${file}: ${s.trim().replace(/\s+/g, ' ')}`);
     }
-    // A dynamic import of S-100 code is allowed in api.ts only (the /coverage stub).
-    if (file !== 'api.ts' && /\bimport\(\s*['"][^'"]*s100/.test(code)) offenders.push(`${file}: dynamic s100 import`);
+    // The handle file is deliberately not named s100*, so the name pattern cannot protect it: allow-list its value imports.
+    if (file === 'currentsS100Api.ts')
+      assert.deepEqual([...valueSpecs].sort(), ['./api.js', './currentsApi.js'], 'currentsS100Api.ts value imports');
+    // A dynamic import of S-100 code or its dependencies is allowed in api.ts only, and only the /coverage stub.
+    const dyn = [...code.matchAll(/\bimport\(\s*['"]([^'"]+)['"]/g)].map((m) => m[1]);
+    for (const spec of dyn) {
+      if (!S100_SPECIFIER.test(spec)) continue;
+      if (file === 'api.ts' && spec === './s100Coverage.js') continue;
+      offenders.push(`${file}: dynamic import of ${spec}`);
+    }
+    if (file === 'currentsS100Api.ts') assert.deepEqual(dyn, [], 'currentsS100Api.ts has no dynamic import');
   }
   assert.deepEqual(offenders, []);
   assert.match(fs.readFileSync(path.join(SRC, 'api.ts'), 'utf8'), /await import\('\.\/s100Coverage\.js'\)/);
@@ -938,20 +955,41 @@ process.exit(0);
     const at = (m: string) => lines.findIndex((l) => l.startsWith(`MARK ${m}`));
     const served = at('served');
     assert.ok(at('imported') > 0 && served > at('imported'), lines.join('\n'));
-    const s100 = (l: string) => l.startsWith('LOAD ') && /\/(s100[A-Za-z]*|bbox)\.js$/.test(l);
-    assert.deepEqual(lines.slice(0, served).filter(s100), [], 'S-100 code was loaded before /coverage was called');
+    const loads = (from: number, to: number) =>
+      lines
+        .slice(from, to)
+        .filter((l) => l.startsWith('LOAD '))
+        .map((l) => l.slice(5));
+    // The plugin's own modules (dist/*.js, whatever the checkout path is).
+    const own = (u: string) => /\/dist\/[^/]+\.js$/.test(u);
+    const s100 = (u: string) => /\/(s100[A-Za-z]*|bbox)\.js$/.test(u);
+    // Robust option: a pattern, not a fixed list of core modules (a new core module must not need a test edit), but the
+    // pattern covers every S-100 module and the handle file is checked by name below.
+    assert.deepEqual(loads(0, served).filter(own).filter(s100), [], 'S-100 code was loaded before /coverage was called');
     assert.ok(
       lines.slice(0, served).some((l) => /\/dist\/index\.js$/.test(l)),
       'the hook sees the plugin modules',
     );
     const covered = at('covered');
     assert.equal(lines[covered], 'MARK covered 200 1');
-    const after = lines.slice(served, covered).filter(s100);
+    const after = loads(served, covered).filter(own).filter(s100);
     assert.ok(
-      after.some((l) => /\/s100Coverage\.js$/.test(l)),
+      after.some((u) => /\/s100Coverage\.js$/.test(u)),
       'the first /coverage loads s100Coverage.js',
     );
-    assert.ok(!lines.some((l) => /s100Writer/.test(l)), 'the writer is never loaded for /coverage');
+    // The writer (and its child-process entry) and the optional S-100 package never load for /coverage, at any point.
+    const everything = loads(0, lines.length);
+    assert.ok(fs.existsSync(path.join(HERE, '..', 'dist', 's100Writer.js')), 'dist/s100Writer.js is the writer module name');
+    assert.deepEqual(
+      everything.filter((u) => /\/dist\/s100Writer(Child)?\.js$/.test(u)),
+      [],
+      'the writer is never loaded for /coverage',
+    );
+    assert.deepEqual(
+      everything.filter((u) => /node_modules\/@dirkwa\/|h5wasm/.test(u)),
+      [],
+      '@dirkwa/s-100 and h5wasm never load (start, /grid, /vector, /coverage, in-process coverage)',
+    );
     // The handle module is part of the always-loaded core (named so the s100 pattern does not match it) and imports no S-100 code.
     assert.ok(
       lines.slice(0, served).some((l) => /\/currentsS100Api\.js$/.test(l)),
@@ -1049,10 +1087,16 @@ test('openapi: the plugin spec is well formed, every $ref resolves, every operat
   const refs = [...refsOf(spec)];
   assert.ok(refs.length > 5);
   for (const r of refs) resolveRef(spec, r);
-  // The standalone document is the S-100 part of the same objects.
+  // The standalone document holds the drafts too; the plugin spec advertises only the mounted /coverage, as an independent copy.
   for (const r of refsOf(s100OpenApi)) resolveRef(s100OpenApi, r);
   assert.deepEqual(Object.keys(s100OpenApi.paths), ['/coverage', '/s111', '/s104']);
-  for (const p of ['/coverage', '/s111', '/s104']) assert.equal(spec.paths[p], (s100OpenApi.paths as any)[p]);
+  assert.ok(spec.paths['/coverage']);
+  assert.equal(spec.paths['/s111'], undefined, '/s111 is not mounted');
+  assert.equal(spec.paths['/s104'], undefined, '/s104 is not mounted');
+  assert.deepEqual(spec.paths['/coverage'], (s100OpenApi.paths as any)['/coverage']);
+  assert.notEqual(spec.paths['/coverage'], (s100OpenApi.paths as any)['/coverage'], 'not shared by reference');
+  assert.notEqual(spec.components.schemas.CoverageResponse, (s100OpenApi.components.schemas as any).CoverageResponse);
+  assert.equal(spec.components.schemas.BudgetError, undefined, 'the 413 schema belongs to /s111 only');
 });
 
 test('openapi: every route the plugin registers has a path and method in the spec; /coverage is on the plugin router only', () => {
@@ -1088,8 +1132,9 @@ test('openapi: every route the plugin registers has a path and method in the spe
 
 test('openapi: /s111 and /s104 are drafts with the agreed parameters and responses; open questions are listed', () => {
   const spec = pluginSpec();
+  const draft = s100OpenApi as any; // the drafts live in the standalone document only
   for (const p of ['/s111', '/s104']) {
-    const op = spec.paths[p].get;
+    const op = draft.paths[p].get;
     assert.equal(op['x-status'], 'draft');
     assert.match(op.description, /not mounted/);
     const names = op.parameters.map((x: any) => x.name);
@@ -1102,15 +1147,15 @@ test('openapi: /s111 and /s104 are drafts with the agreed parameters and respons
     assert.equal(op['x-decisions'].length, 4);
     assert.match(op.responses['200'].headers['Content-Disposition'].description, /DISTINCT/);
   }
-  assert.ok(spec.paths['/s111'].get.parameters.some((x: any) => x.name === 'step'));
-  assert.deepEqual(spec.paths['/s104'].get.parameters.find((x: any) => x.name === 'layout').schema.enum, ['grid']);
+  assert.ok(draft.paths['/s111'].get.parameters.some((x: any) => x.name === 'step'));
+  assert.deepEqual(draft.paths['/s104'].get.parameters.find((x: any) => x.name === 'layout').schema.enum, ['grid']);
   // Each route describes its own source ids; the 400 of /s104 does not mention the step it has no parameter for.
-  const srcDesc = (p: string): string => spec.paths[p].get.parameters.find((x: any) => x.name === 'source').description;
+  const srcDesc = (p: string): string => draft.paths[p].get.parameters.find((x: any) => x.name === 'source').description;
   assert.match(srcDesc('/s111'), /legacy:harmonic/);
   assert.doesNotMatch(srcDesc('/s104'), /legacy:harmonic|orphan:grib/);
   assert.match(srcDesc('/s104'), /s104Eligible/);
-  assert.doesNotMatch(spec.paths['/s104'].get.responses['400'].description, /step/);
-  assert.match(spec.paths['/s111'].get.responses['400'].description, /step/);
+  assert.doesNotMatch(draft.paths['/s104'].get.responses['400'].description, /step/);
+  assert.match(draft.paths['/s111'].get.responses['400'].description, /step/);
   const cov = spec.paths['/coverage'].get;
   assert.deepEqual(Object.keys(cov.responses).sort(), ['200', '400', '500', '503'], 'no 304 on /coverage');
   assert.equal(cov['x-status'], 'implemented');
@@ -1118,7 +1163,7 @@ test('openapi: /s111 and /s104 are drafts with the agreed parameters and respons
   for (const d of ['msl', 'lat', 'mllw', 'model_native', 'chs_cd', 'igld85', 'lwd', 'raw', 'model_mdt', 'tide_model_grid'])
     assert.match(cov.description, new RegExp(d));
   // Budget error body matches S100Suggestion's keys.
-  assert.deepEqual(Object.keys(spec.components.schemas.BudgetError.properties.suggestion.properties).sort(), ['end', 'step', 'stride']);
+  assert.deepEqual(Object.keys(draft.components.schemas.BudgetError.properties.suggestion.properties).sort(), ['end', 'res', 'step']);
 });
 
 test('openapi: the /coverage response schema accepts the real answers (and rejects a broken one)', async () => {
@@ -1506,20 +1551,21 @@ test('coverage: a relative data dir still stats the recorded legacy files (lastU
 
 test('openapi: ids, per-depth entries, ISO step, the 413 body, servers and the manager request bodies are documented', () => {
   const spec = pluginSpec();
+  const draft = s100OpenApi as any;
   const cov = spec.paths['/coverage'].get;
   assert.match(cov.description, /once per depth/);
   const idDesc: string = spec.components.schemas.CoverageSource.properties.id.description;
   for (const form of ['orphan:grib:<file>', 'orphan:utcef:<file>', 'grib:<file>', 'utcef:<file>', 'legacy:harmonic'])
     assert.ok(idDesc.includes(form), form);
-  const source = spec.paths['/s111'].get.parameters.find((x: any) => x.name === 'source');
+  const source = draft.paths['/s111'].get.parameters.find((x: any) => x.name === 'source');
   for (const form of ['grib:<file>', 'utcef:<file>', 'legacy:harmonic']) assert.ok(source.description.includes(form), form);
-  const step = spec.paths['/s111'].get.parameters.find((x: any) => x.name === 'step');
+  const step = draft.paths['/s111'].get.parameters.find((x: any) => x.name === 'step');
   assert.equal(step.schema.type, 'string');
   assert.match(step.description, /ISO 8601/);
-  const sug = spec.components.schemas.BudgetError.properties.suggestion;
+  const sug = draft.components.schemas.BudgetError.properties.suggestion;
   assert.equal(sug.properties.end.format, 'date-time');
   assert.equal(sug.properties.step.type, 'string');
-  assert.equal(sug.properties.stride.type, 'integer');
+  assert.equal(sug.properties.res.type, 'integer');
   assert.match(sug.description, /S100Suggestion/);
   // servers: on the standalone S-100 document only.
   assert.deepEqual(s100OpenApi.servers, [{ url: '/plugins/signalk-tidal-currents' }]);
@@ -1621,6 +1667,41 @@ test('coverage: a node whose own stored values are NaN is not listed even when a
   assert.deepEqual(await listedAndSampled(state, '4.95,52.85,5.15,52.95', 'A'), [true, true]);
 });
 
+/** Like `masked`, but `uOk` / `vOk` may differ per slot (hour index): a node can have u in one slot and v in another. */
+const maskedPerSlot = (
+  hours: number[],
+  uOk: (row: number, col: number, slot: number) => boolean,
+  vOk: (row: number, col: number, slot: number) => boolean,
+): Fields =>
+  hours.flatMap((h, slot) =>
+    uvFields(52.9, 4.9, 0.1, 7, {
+      u: Array.from({ length: 49 }, (_, k) => (uOk(Math.floor(k / 7), k % 7, slot) ? 0.4 : NaN)),
+      v: Array.from({ length: 49 }, (_, k) => (vOk(Math.floor(k / 7), k % 7, slot) ? 0.2 : NaN)),
+      forecastHours: h,
+    }),
+  );
+
+test('coverage: a node needs u and v in ONE slot; a mask that changes over time lists the node when any slot is complete (as the sampler)', async () => {
+  const hours = [0, 1, 2];
+  // Row 0, col 1 (lon 5.0): u only in slot 0, v only in slot 1 -> never both -> not listed.
+  // Row 0, col 3 (lon 5.2): NaN in slots 0 and 1, complete in slot 2 only -> listed.
+  // Row 0, col 5 (lon 5.4): complete in slot 0 only -> listed.
+  const state = stateOf({
+    grib: {
+      'a.grb2': maskedPerSlot(
+        hours,
+        (r, c, s) => !(r === 0 && ((c === 1 && s !== 0) || (c === 3 && s < 2) || (c === 5 && s > 0))),
+        (r, c, s) => !(r === 0 && ((c === 1 && s !== 1) || (c === 3 && s < 2) || (c === 5 && s > 0))),
+      ),
+    },
+    stack: stackOf('a'),
+  });
+  const cell = (c: number) => `${(4.9 + c * 0.1 - 0.05).toFixed(2)},52.85,${(4.9 + c * 0.1 + 0.05).toFixed(2)},52.95`;
+  assert.deepEqual(await listedAndSampled(state, cell(1), 'A'), [false, false], 'u and v in different slots only');
+  assert.deepEqual(await listedAndSampled(state, cell(3), 'A'), [true, true], 'valid only in a later slot');
+  assert.deepEqual(await listedAndSampled(state, cell(5), 'A'), [true, true], 'valid only in the first slot');
+});
+
 test('coverage: with several depths a box is listed for the depths that have values there only', async () => {
   // 20 m (hours 0-1): defined in the north-east corner only; 5 m (hours 2-3): everywhere.
   const state = stateOf({
@@ -1712,4 +1793,48 @@ test('coverage: a UTCEF file two stack datasets share is listed for both, and ea
   // No stack: the files are first-owner `utcef:<file>` labels, each file once (not duplicated into datasets).
   const bare = stateOf({ utcef: { 'shared.utcef': [['SH', 53.2, 5.2]], 'a-only.utcef': [['AO', 51, 3]] } });
   assert.deepEqual(ids(await cover(bare, '-10,40,10,60')).sort(), ['utcef:a-only.utcef', 'utcef:shared.utcef']);
+});
+
+test('plugin: a null or malformed manifest entry does not break /coverage (200, the well-formed installs still count)', async () => {
+  const dataDir = fs.mkdtempSync(path.join(ROOT, 'plugin-badmanifest-'));
+  const g = gribDirOf({ 'a.grb2': A() });
+  fs.copyFileSync(path.join(g, 'a.grb2'), path.join(dataDir, 'a.grb2'));
+  fs.writeFileSync(
+    path.join(dataDir, 'install-manifest.json'),
+    JSON.stringify({
+      manifest_version: 1,
+      installs: [
+        null,
+        { nonsense: true },
+        { id: 'noFiles' },
+        { id: 7, files: ['a.grb2'] },
+        { id: 'good', type: 'grib2', files: ['a.grb2'], cycle: '2026010100' },
+      ],
+    }),
+  );
+  const plugin = pluginConstructor({ setPluginStatus: () => {}, setPluginError: () => {}, handleMessage: () => {} });
+  const handlers = new Map<string, (req: any, res: any) => void>();
+  const reg = (m: string) => (p: string, h: (req: any, res: any) => void) => void handlers.set(`${m} ${p}`, h);
+  const group = { get: reg('GET'), post: reg('POST'), put: reg('PUT'), delete: reg('DELETE') };
+  plugin.registerWithRouter({ ...group, access: () => group } as any);
+  plugin.start({ dataDir, publishDelta: false, catalogUrl: 'http://127.0.0.1:9/catalog.json' });
+  try {
+    const r = await new Promise<Captured>((resolve) => {
+      let code = 200;
+      const res = {
+        status(c: number) {
+          code = c;
+          return res;
+        },
+        json(body: unknown) {
+          resolve({ code, body: JSON.parse(JSON.stringify(body)) });
+        },
+      };
+      handlers.get('GET /coverage')!({ params: {}, query: { bbox: W }, body: undefined }, res);
+    });
+    assert.equal(r.code, 200, JSON.stringify(r.body));
+    assert.equal(r.body.sources.length, 1);
+  } finally {
+    plugin.stop();
+  }
 });
