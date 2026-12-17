@@ -476,7 +476,8 @@ function currentSources(state: ApiState, ctx: ResolveCtx, box: BboxWrap): Source
       }
     } else if (ctx.harmonics && ctx.legacyIndex) {
       // Legacy harmonic stations (one source: the legacy data has no per-file provenance).
-      const id = layer.datasetId !== undefined && !unselectable(layer.datasetId) ? layer.datasetId : legacyHarmonicLabel(ctx.snapshot);
+      // One legacy source, under the label of the first stack harmonic entry (a later harmonic entry is not a second source).
+      const id = legacyHarmonicLabel(ctx.snapshot);
       const owner = layer.datasetId === id ? layer : ctx.snapshot.find((l) => l.datasetId === id && l.stack && l.type === 'harmonic');
       if (seen.has(id)) continue;
       seen.add(id);

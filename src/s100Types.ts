@@ -26,19 +26,15 @@ import { RESERVED_SOURCE_ID } from './catalogTypes.js';
 export const LEGACY_HARMONIC_ID = 'legacy:harmonic';
 
 /**
- * The id the legacy harmonic stations are labelled with: the first stack harmonic entry's dataset id, unless it is
- * a reserved one (an old manifest's `merged`, `grib:...`; `orphan:` ids are the plugin's own and stay), else
- * `legacy:harmonic`. Shared by /coverage and the sampler so both agree.
+ * The id the legacy harmonic stations are labelled with. The legacy stations are answered by the FIRST stack harmonic
+ * entry (the resolver keeps only the first harmonic layer), so that entry names them: its dataset id, unless it is a
+ * reserved one (an old manifest's `merged`, `grib:...`; `orphan:` ids are the plugin's own and stay), else
+ * `legacy:harmonic`. A later harmonic entry never names them. Shared by /coverage and the sampler so both agree.
  */
 export function legacyHarmonicLabel(snapshot: ReadonlyArray<{ stack?: unknown; type?: string; datasetId?: string }>): string {
-  const id = snapshot.find(
-    (l) =>
-      l.stack &&
-      l.type === 'harmonic' &&
-      l.datasetId !== undefined &&
-      !(RESERVED_SOURCE_ID.test(l.datasetId) && !l.datasetId.startsWith('orphan:')),
-  )?.datasetId;
-  return id ?? LEGACY_HARMONIC_ID;
+  const id = snapshot.find((l) => l.stack && l.type === 'harmonic' && l.datasetId !== undefined)?.datasetId;
+  if (id === undefined || (RESERVED_SOURCE_ID.test(id) && !id.startsWith('orphan:'))) return LEGACY_HARMONIC_ID;
+  return id;
 }
 
 /** S-100 Part 10c `dataDynamicity` values used here. */

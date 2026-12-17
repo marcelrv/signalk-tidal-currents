@@ -2004,9 +2004,36 @@ test('coverage: a reserved-id harmonic stack entry does not label the legacy sta
       { stack: true, type: 'harmonic', datasetId: 'grib:x' },
       { stack: true, type: 'harmonic', datasetId: 'H' },
     ]),
+    LEGACY_HARMONIC_ID,
+  );
+  assert.equal(
+    legacyHarmonicLabel([
+      { stack: true, type: 'harmonic', datasetId: 'merged' },
+      { stack: true, type: 'harmonic', datasetId: 'H' },
+    ]),
+    LEGACY_HARMONIC_ID,
+  );
+  assert.equal(
+    legacyHarmonicLabel([
+      { stack: true, type: 'harmonic', datasetId: 'H' },
+      { stack: true, type: 'harmonic', datasetId: 'I' },
+    ]),
     'H',
   );
   assert.equal(legacyHarmonicLabel([{ stack: true, type: 'harmonic', datasetId: 'orphan:h' }]), 'orphan:h');
+});
+
+test('coverage: stack [merged, H] lists the one legacy source as legacy:harmonic, not H', async () => {
+  const state = stateOf({
+    grib: { 'a.grb2': A() },
+    legacy: true,
+    stack: [
+      { id: 'merged', type: 'harmonic', files: [] },
+      { id: 'H', type: 'harmonic', files: [] },
+    ],
+  });
+  const c = await cover(state, '5,53,5.5,53.5');
+  assert.ok(ids(c).includes(LEGACY_HARMONIC_ID) && !ids(c).includes('H') && !ids(c).includes('merged'), ids(c).join());
 });
 
 test('coverage: the top-level ETag follows the dataset priority even when only one dataset has data in the box', async () => {
