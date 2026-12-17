@@ -862,6 +862,10 @@ const s100OpenApi = {
             description: 'Coverage of the box.',
             content: { 'application/json': { schema: { $ref: '#/components/schemas/CoverageResponse' } } },
           },
+          '304': {
+            description:
+              'No body. Not produced by the plugin: it can only come from the host HTTP layer (the Express weak ETag) answering If-None-Match. Clients must not rely on it; the body `etag` is the contract.',
+          },
           '400': S100_ERROR_RESPONSE('Bad or repeated bbox, or a quantity other than current / waterLevel.'),
           '500': S100_ERROR_RESPONSE('The coverage could not be computed. Fixed message `coverage unavailable`: no internal detail.'),
           '503': S100_ERROR_RESPONSE(

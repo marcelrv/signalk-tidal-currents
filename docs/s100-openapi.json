@@ -62,6 +62,9 @@
               }
             }
           },
+          "304": {
+            "description": "No body. Not produced by the plugin: it can only come from the host HTTP layer (the Express weak ETag) answering If-None-Match. Clients must not rely on it; the body `etag` is the contract."
+          },
           "400": {
             "description": "Bad or repeated bbox, or a quantity other than current / waterLevel.",
             "content": {
