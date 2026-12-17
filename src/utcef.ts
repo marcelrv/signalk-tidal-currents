@@ -199,6 +199,8 @@ export function parseUtcef(
   // whole-file property (e.g. every NOAA station carries S4/S6) would
   // otherwise emit thousands of per-station repeats.
   const unknownConstituents = new Map<string, number>();
+  // Invalid/missing chart_datum values are also aggregated per file (bounded warnings).
+  const invalidChartDatums = new Map<string, number>();
 
   for (const f of features) {
     const props = f?.properties ?? {};
@@ -212,9 +214,8 @@ export function parseUtcef(
       if (requireChartDatum) {
         const datum = props.chart_datum;
         if (typeof datum !== 'string' || !Object.prototype.hasOwnProperty.call(UTCEF_CHART_DATUMS, datum)) {
-          warnings.push(
-            `${sourceLabel}: height station "${id || name}" has missing or unknown chart_datum "${String(datum ?? '')}" in UTCEF ${version}`,
-          );
+          const label = datum == null ? '(missing)' : typeof datum === 'string' ? datum : `(${typeof datum})`;
+          invalidChartDatums.set(label, (invalidChartDatums.get(label) ?? 0) + 1);
         }
       }
       heightStationCount++;
@@ -312,6 +313,9 @@ export function parseUtcef(
 
   for (const [cname, count] of unknownConstituents) {
     warnings.push(`${sourceLabel}: ${count} station(s) reference unknown constituent "${cname}" — skipped`);
+  }
+  for (const [datumLabel, count] of invalidChartDatums) {
+    warnings.push(`${sourceLabel}: ${count} height station(s) have missing or unknown chart_datum "${datumLabel}" in UTCEF ${version}`);
   }
 
   const dataSources: UtcefDataSource[] | undefined = Array.isArray(meta.data_sources)

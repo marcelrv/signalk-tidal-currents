@@ -513,6 +513,18 @@ test('UTCEF 1.1.0: parses metadata.grid and validates height station chart_datum
         },
         {
           type: 'Feature',
+          id: 'H_OBJ',
+          geometry: { type: 'Point', coordinates: [3.7, 51.6] },
+          properties: {
+            prediction_method: 'harmonic_constituents_heights',
+            data_unit_height: 'meters',
+            chart_datum: { toString: 'LAT' },
+            mean_sea_level: 1.5,
+            harmonic_constituents: { M2: { amplitude: 1.5, phase_g: 100 } },
+          },
+        },
+        {
+          type: 'Feature',
           id: 'C_1',
           geometry: { type: 'Point', coordinates: [3.0, 51.0] },
           properties: {
@@ -527,13 +539,17 @@ test('UTCEF 1.1.0: parses metadata.grid and validates height station chart_datum
   fs.writeFileSync(path.join(dir, 'v11.utcef'), JSON.stringify(doc));
   const data = loadUtcefDir(dir)!;
   assert.equal(data.currentStations.length, 1);
-  assert.equal(data.heightStationCount, 2);
+  assert.equal(data.heightStationCount, 3);
   assert.deepEqual(data.grids?.['v11.utcef'], { lon0: 3.0, lat0: 51.0, dlon: 0.25, dlat: 0.25, nx: 4, ny: 3 });
   assert.ok(
-    data.warnings.some((w) => w.includes('H_BAD') && w.includes('chart_datum')),
+    data.warnings.some((w) => w.includes('1 height station(s)') && w.includes('"(missing)"')),
     data.warnings.join('; '),
   );
-  assert.ok(!data.warnings.some((w) => w.includes('H_OK')));
+  assert.ok(
+    data.warnings.some((w) => w.includes('1 height station(s)') && w.includes('"(object)"')),
+    data.warnings.join('; '),
+  );
+  assert.equal(data.warnings.length, 2);
 });
 
 test('UTCEF 1.1.0: malformed metadata.grid warns and is ignored; 1.0.0 omits chart_datum without warning', () => {
