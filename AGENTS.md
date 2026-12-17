@@ -421,17 +421,57 @@ lon, limit?), getTimeline(id, startIso, endIso, stepMinutes?) }`; both
   a consumer; adding a method or a JSON field is not one.
 - `src/currentsS100Api.ts` — the SEPARATE in-process handle for S-100, property
   **`tidalCurrentsS100`** (`S100_API_PROPERTY`, `apiVersion` 1): `{ apiVersion,
-providerId, coverage(bbox, {quantity?}) }` (types only, not on the object:
-  `s111`, `s104`, `onChange` for subprojects 6/7; `/s111` answers must carry a
-  DISTINCT `fileName`, the charts provider keys datasets by file name). It
-  calls `handleCoverage` (the api.ts stub: lazy import of `s100Coverage.js`,
-  `running` re-check after it) through `invoke`, so the JSON is the HTTP JSON.
+providerId, coverage(bbox, {quantity?}), s111(bbox, opts?) }` (types only, not on the object:
+  `s104`, `onChange` for subprojects 7/8c). `coverage` calls `handleCoverage` (the api.ts stub: lazy import of `s100Coverage.js`,
+  `running` re-check after it) through `invoke`, so the JSON is the HTTP JSON. `s111` calls the `s111InProcess` stub
+  (lazy import of `s100S111Route.js`) and is additive (apiVersion stays 1); see `src/s100S111Route.ts`.
   Same lifecycle as `currentsApi`: ONE frozen object per plugin instance,
   gated on `running`, emitted once in `start()` after `currentsApi` (each emit
   in its own try/catch; a failed emit is retried on the next start). It must
   import NO S-100 runtime code and is deliberately not named `s100*` (the
   zero-cost test's S-100 module pattern; the test asserts it loads at start).
-  The `Coverage*Dto` types live here. `currentsApi` has no S-100 methods.
+  The `Coverage*Dto` and `S111InProcess*` types live here. `currentsApi` has no S-100 methods.
+- `src/s100S111Route.ts` — `GET /s111` and the in-process `s111()`: ONE core `runS111(state, query, {ifNoneMatch?,
+signal?, isRunning?})` → `{kind:'error', status, body, retryAfterSec?}` | `{kind:'notModified', etag, fileName}` |
+  `{kind:'file', etag, fileName, size, reader, source, layout, dataCodingFormat, depth}` (throws `AbortError` when the
+  request is gone); the two adapters are thin, so answers are identical by construction. Loaded only by the `api.ts` stubs
+  `handleS111` / `s111InProcess` (dynamic import, on the first call; the module name matches the zero-cost test's
+  `s100[A-Za-z0-9]*`). **Order of checks**: stopped (503 `{error: '<provider> is not running'}`) -> `parseS111Query` (400; a
+  RangeError from the clock is a 500) -> `s100WriterAvailable()` (501 with the reason) -> `noCurrentData` (503, same rule and
+  message as /coverage, shared from s100Coverage.ts) -> `s111Contributing` (400 / 404) -> `s111Etag` + `s111FileName` ->
+  `ifNoneMatch` (304: ETag + Cache-Control, no body, nothing generated) -> the queue. **Queue / pool wiring**: ONE
+  module-level `createGenerationQueue` (maxQueued 4, `onError` = `console.warn` with the `[signalk-tidal-currents]`
+  prefix) keyed by the ETag, `fanOut` = `shared.open()` wrapped with the metadata, `dispose` = `shared.close()`;
+  ONE module-level `createAnswerPool()`; both are created on the first request, neither holds a timer while idle. A 413
+  also goes through the queue (its probes cost CPU). **The job** (one at a time): recompute the resolve ctx,
+  `s111Contributing(state, req, ctx)` and the ETag in ONE synchronous block (`alias(newEtag)` when it changed; the answer
+  carries the recomputed ETag), sample from THAT ctx (`ctx` option of both samplers, so ETag and bytes come from one
+  snapshot), `data.issued = s111Issued(...)`, `writeS111Shared(data, {signal})`, lease released in a `finally`. Its signal
+  aborts sampling and kills the writer child, so an abandoned generation stops promptly. A waiter keeps its OWN
+  `fileName` (waiters of one run may have defaulted the window differently). **Error mapping** (`mapS111Failure`):
+  `S100BudgetError` -> 413 `{error, values, budget, steps?, suggestion: {res?, end?, step?}, bound?}` (stride -> `res`,
+  end ms -> ISO date-time, stepMs -> ISO duration via `isoDuration`; `suggestion` always present, `bound` only when
+  non-empty); `S100NoDataError` (a `S100RequestError` subclass both samplers throw for no data / no nodes / no values,
+  same messages) -> 404; other `S100RequestError` -> 400; `S100UnavailableError` -> 501; `QueueFullError` -> 503
+  `{error, retryAfterSec}` + `Retry-After`; `AbortError` -> rethrown (HTTP: nothing is sent; in-process: rejects);
+  anything else -> 500 `{error: 's111 unavailable'}`, the cause logged (never in the body). **HTTP**: `registerS100Routes`
+  (plugin router only, behind `router.access('readonly')`, never the `/signalk/v2/api/currents` mount) gives 503 while
+  stopped before the stub; 200 headers `Content-Type: application/x-hdf5`, `Content-Length`, weak `ETag`,
+  `Content-Disposition: attachment; filename=...`, `Cache-Control: no-cache`, body by `pipeS100Stream`;
+  `res.setTimeout(5 min)` destroys the response; `res.on('close')` BEFORE the answer aborts that waiter (the queue
+  detaches it, the last one aborts the generation), DURING streaming destroys only that reader (`req.on('close')` is not
+  used: since Node 16 it fires when the request is read, not when the connection drops). `Req` / `Res` gained optional
+  `headers`, `setHeader`, `setTimeout`, `on('close')`, `end`, `destroy`, `writableFinished`. **In-process**
+  `s111(bbox, {start?, end?, step?, source?, layout?, depth?, res?, ifNoneMatch?, signal?})` maps to the same query strings
+  (bbox `w,s,e,n`; numbers via `String`, so `depth` / `res` must be plain decimals) and resolves `{notModified: true,
+etag, fileName}` or `{notModified: false, etag, fileName, size, source, layout, dataCodingFormat, depth, pipeTo(w),
+chunks(), bytes(), destroy()}`; the body is consumed ONCE (a second consume rejects / throws), `chunks()` are views on
+  one reused buffer, `bytes()` is one exact-size copy; an unread body is dropped by the writer's stall guard after 60 s,
+  so call `destroy()`. Errors reject `CurrentsApiError(status, body)`; an aborted `signal` rejects `AbortError` and
+  destroys the reader. **Plugin stop**: new calls answer 503 (both adapters; the core re-checks after the writer
+  availability await and again in the job); an in-flight generation is not cancelled by stop (no static import in
+  index.ts to do it): it finishes, or is aborted when its clients leave. `s111Stats()` exposes queue / pool / counters
+  to tests.
 - `src/api.ts` — REST routes, express-free (`RouterLike` shim). Mounted at
   `/plugins/signalk-tidal-currents` (via `registerWithRouter`) **and**
   `/signalk/v2/api/currents` (via an app.get prefix shim in `start()`).

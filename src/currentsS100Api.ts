@@ -14,8 +14,12 @@
  * (400/500/503) becomes a rejection with a `CurrentsApiError` carrying the
  * same status and body.
  *
- * Zero cost: this module imports NO S-100 runtime code (only the api.ts stub,
- * whose dynamic import runs on the first `coverage()` call). Creating the
+ * `s111(bbox, opts?)` runs the same core as `GET .../s111` (`s111InProcess` in
+ * src/api.ts: the lazy import of src/s100S111Route.ts) and resolves with the
+ * file as a once-consumable body; errors reject with the same status and body.
+ *
+ * Zero cost: this module imports NO S-100 runtime code (only the api.ts stubs,
+ * whose dynamic imports run on the first `coverage()` / `s111()` call). Creating the
  * handle is one tiny frozen object. It is deliberately not named `s100*` so
  * the zero-cost test's "S-100 module" pattern does not match it: this file is
  * part of the always-loaded core, the S-100 code behind it is not.
@@ -25,7 +29,9 @@
  * rejects with 503 while the plugin is stopped.
  */
 
-import { ApiState, handleCoverage } from './api.js';
+import type { Writable } from 'node:stream';
+
+import { ApiState, handleCoverage, s111InProcess } from './api.js';
 import { CURRENTS_API_PROVIDER_ID, CurrentsApiError, definedOnly, invoke } from './currentsApi.js';
 
 /** PropertyValues name the handle is emitted under. */
@@ -128,6 +134,47 @@ export interface S100Bbox {
   north: number;
 }
 
+/** Options of `tidalCurrentsS100.s111`: the query parameters of `GET /s111`, plus the request's `If-None-Match` and an abort signal. */
+export interface S111InProcessOptions {
+  start?: string;
+  end?: string;
+  step?: string;
+  source?: string;
+  layout?: 'grid' | 'stations';
+  depth?: number;
+  res?: number;
+  /** An `If-None-Match` header value: a match resolves `{ notModified: true }` without generating a file. */
+  ifNoneMatch?: string;
+  signal?: AbortSignal;
+}
+
+/** The answer of `tidalCurrentsS100.s111`. */
+export type S111InProcessResult =
+  | { notModified: true; etag: string; fileName: string }
+  | {
+      notModified: false;
+      /** Weak: `W/"s111-..."`. Equal data is not byte-identical (HDF5 stamps one-second times). */
+      etag: string;
+      fileName: string;
+      /** Bytes of the file. */
+      size: number;
+      /** The requested selector ('merged' or a dataset id). */
+      source: string;
+      layout: 'grid' | 'stations';
+      /** S-100 dataCodingFormat: 2 = regular grid, 1 = fixed stations. */
+      dataCodingFormat: 2 | 1;
+      /** null = surface values. */
+      depth: CoverageDepthDto | null;
+      /** Writes the body to `w` (and ends it). Consumes the body. */
+      pipeTo(w: Writable): Promise<void>;
+      /** The body in <= 64 KB chunks: every chunk is a view on ONE reused buffer, valid only until the next one is requested. Consumes the body. */
+      chunks(): AsyncIterable<Uint8Array>;
+      /** The whole file in one exact-size array. Consumes the body. */
+      bytes(): Promise<Uint8Array>;
+      /** Releases the file unread (idempotent; a consumed body needs no call). */
+      destroy(): void;
+    };
+
 export interface TidalCurrentsS100ApiV1 {
   readonly apiVersion: 1;
   readonly providerId: string;
@@ -139,21 +186,29 @@ export interface TidalCurrentsS100ApiV1 {
    */
   coverage(bbox: S100Bbox, opts?: { quantity?: 'current' | 'waterLevel' }): Promise<CoverageDto>;
   /**
-   * Declared for the contract, NOT on the object yet (types only): `s111` / `s104` (the file bytes plus `etag`,
-   * `source`, `dataCodingFormat` and a distinct `fileName`) land with subproject 6 (`/s111`) and 8c (`/s104`),
-   * `onChange` (listener for data, priority and stack changes, returns an unsubscribe function) with subproject 7.
-   * Consumers must feature-detect them.
+   * The S-111 file for a box: the same answer as `GET /plugins/signalk-tidal-currents/s111` (one core behind both, so
+   * the checks, ETags, errors and bytes are the HTTP ones). The options are the query parameters of the route
+   * (docs/s100-openapi.json): `start` / `end` ISO 8601 date-time strings, `step` an ISO 8601 duration (e.g. 'PT30M',
+   * layout 'stations' only; copy one from `coverage()` `time.steps`), `depth` metres below the surface (a plain
+   * decimal such as 2.5; 0 = surface), `res` an integer node stride (every res-th node from the grid index 0), `source`
+   * and `layout` as in HTTP. `ifNoneMatch` is an `If-None-Match` header value (the ETag is weak, `W/"s111-..."`).
+   * `signal` abandons the request: it rejects with an `AbortError`, and when no other request shares the generation it
+   * is aborted.
    *
-   * The options are the same contract as the query parameters of the HTTP routes (docs/s100-openapi.json):
-   * `start` / `end` ISO 8601 date-time strings (UTC), `step` an ISO 8601 duration (e.g. 'PT30M', layout 'stations'
-   * only; copy one from `coverage()` `time.steps`), `depth` metres below the surface (0 = surface, no null),
-   * `res` an integer node stride (every res-th node from the grid index 0), `source` and `layout` as in HTTP.
+   * Resolves with `{ notModified: true, etag, fileName }` when `ifNoneMatch` matches (nothing is generated), else with
+   * the file: `etag`, a `fileName` that is distinct per request (the charts provider keys datasets by it), `size`,
+   * `source` (the requested selector), `layout`, `dataCodingFormat` (2 grid, 1 stations) and `depth` (null = surface),
+   * plus the body, which can be consumed ONCE: `bytes()` (one exact-size copy), `pipeTo(writable)` (waits for each write)
+   * or `chunks()` (<= 64 KB views on ONE reused buffer, valid only until the next chunk is requested: copy or write it
+   * first). Call `destroy()` when you will not read it; an unread body is dropped by the plugin after 60 s.
+   *
+   * Rejects with `CurrentsApiError`: 400 (bad request), 404 (nothing in the box / window / source), 413 (over the
+   * budget: the body has `suggestion` and possibly `bound`, as the HTTP body), 501 (S-100 output not available), 503
+   * (plugin stopped, no data loaded, or the generation queue is full: `retryAfterSec`), 500.
    */
-  s111?(
-    bbox: S100Bbox,
-    opts: { start?: string; end?: string; step?: string; source?: string; layout?: 'grid' | 'stations'; depth?: number; res?: number },
-  ): Promise<unknown>;
-  /** Same contract as `GET /s104` (no `step`, grid only): `start`, `end`, `source`, `layout: 'grid'`, `res`. */
+  s111(bbox: S100Bbox, opts?: S111InProcessOptions): Promise<S111InProcessResult>;
+  /** Declared for the contract, NOT on the object yet (types only), as are `s104` (8c) and `onChange` (subproject 7). Consumers must feature-detect them.
+   * Same contract as `GET /s104` (no `step`, grid only): `start`, `end`, `source`, `layout: 'grid'`, `res`. */
   s104?(bbox: S100Bbox, opts: { start?: string; end?: string; source?: string; layout?: 'grid'; res?: number }): Promise<unknown>;
   onChange?(listener: (event: unknown) => void): () => void;
 }
@@ -175,6 +230,15 @@ export function createS100Api(state: ApiState, isRunning: () => boolean): TidalC
         {},
         definedOnly({ bbox: `${b.west},${b.south},${b.east},${b.north}`, quantity: opts?.quantity }),
       ) as Promise<CoverageDto>;
+    },
+    s111(bbox: S100Bbox, opts?: S111InProcessOptions) {
+      if (!isRunning()) return Promise.reject(new CurrentsApiError(503, { error: `${CURRENTS_API_PROVIDER_ID} is not running` }));
+      return s111InProcess(state, bbox, opts ?? {}, isRunning).catch((e: unknown) => {
+        // The lazy import failing (not a CurrentsApiError or an abort) is a server fault, like the route's 500.
+        if (e instanceof CurrentsApiError || (e instanceof Error && e.name === 'AbortError')) throw e;
+        console.warn(`[signalk-tidal-currents] s111() failed: ${e instanceof Error ? (e.stack ?? e.message) : String(e)}`);
+        throw new CurrentsApiError(500, { error: 's111 unavailable' });
+      });
     },
   });
 }
