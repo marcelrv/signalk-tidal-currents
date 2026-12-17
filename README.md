@@ -421,7 +421,9 @@ interface TidalCurrentsS100ApiV1 {
   the data sources that reach the box in the user's priority order (extent,
   native resolution, time range and steps, depth, nodes in the box, version,
   ETag) and how they split into S-111 / S-104 files. `west > east` is a box
-  crossing ±180°. It reads metadata only and samples nothing. Errors reject
+  crossing ±180° (`170,-10,-170,10`), except that ±180 are one meridian: a west
+  edge of 180 or an east edge of -180 gives a plain box (`crosses: false`), and
+  `180,-10,-180,10` is a 400. It reads metadata only and samples nothing. Errors reject
   with the same `Error` shape as `currentsApi` (`status`, `body`): 400 (bad
   box or quantity), 500 (could not be computed), 503 (stopped, or no data).
   The route exists on the plugin path only, not on `/signalk/v2/api/currents`.

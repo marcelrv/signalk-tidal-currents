@@ -721,8 +721,8 @@ const S100_BBOX_PARAM = {
   required: true,
   schema: { type: 'string' },
   description:
-    '"west,south,east,north" in degrees, longitudes -180..180. west > east is a box crossing +-180 (e.g. "170,-10,-170,10"). ' +
-    'west == east is refused; the whole world is "-180,-90,180,90". Give it once: a repeated bbox is a 400.',
+    '"west,south,east,north" in degrees, longitudes -180..180. west > east is a box crossing +-180 (e.g. "170,-10,-170,10"), except that +-180 are one meridian: "180,-10,-170,10" is the plain box from -180 and "170,-10,-180,10" the plain box to 180 (neither crosses). ' +
+    'west == east is refused, and so is "180,-10,-180,10"; the whole world is "-180,-90,180,90". Give it once: a repeated bbox is a 400.',
 };
 
 const S100_ERROR_RESPONSE = (description: string) => ({
@@ -833,7 +833,7 @@ const s100OpenApi = {
           'is loaded, so a deeper entry lacks the times at which a shallower level exists (known limitation). ' +
           '`files[]` says how the sources split into files: S-111 by layout (grid, stations) and depth, S-104 by vertical datum; ' +
           'a source that cannot be served (`s104Eligible: false`) is in no file. Data coding format: 2 = regular grid, 1 = fixed stations. ' +
-          'Reflects changes at once (download, delete, priority). The ETag is in the body (`etag`); there is no HTTP ETag or 304 on this route. ' +
+          'Manager actions (download, delete, priority change) show at once. A file replaced outside the manager is picked up when the loader re-reads it (the GRIB/UTCEF sources re-stat their directory about every 60 s), and in that window a source ETag may change before the body does. The ETag is in the body (`etag`); there is no HTTP ETag or 304 on this route. ' +
           'Also available in process: `coverage(bbox, { quantity })` on the separate `tidalCurrentsS100` PropertyValue (`apiVersion` 1), with the same JSON. ' +
           'Registered on `/plugins/signalk-tidal-currents` only, not on `/signalk/v2/api/currents`. ' +
           'With data loaded, a box without sources answers 200 with empty `files` and `sources`.\n\n' +
@@ -982,7 +982,11 @@ const s100OpenApi = {
           south: { type: 'number' },
           east: { type: 'number' },
           north: { type: 'number' },
-          crosses: { type: 'boolean', description: 'west > east: the box runs east across +-180.' },
+          crosses: {
+            type: 'boolean',
+            description:
+              'The box runs east across +-180 (west > east); false for a plain box, including a west edge of 180 (read as -180) or an east edge of -180 (read as 180).',
+          },
         },
       },
       CoverageExtent: {
