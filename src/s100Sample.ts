@@ -336,7 +336,12 @@ function plansFor(layers: readonly CtxLayer[], box: BboxWrap, stride: number, st
 }
 
 const stepsOf = (plans: readonly Plan[]): number => plans.reduce((a, p) => Math.max(a, p.slotIdx.length), 0);
-/** Within the budget and the step cap (and not empty). */
+/**
+ * Within the budget and the step cap (and not empty). The cap is per plan, on purpose: `stepsOf(plans)` counts a merged
+ * fallback series across all its files, which is >= every per-file instance emitted from it, so the writer's per-instance
+ * limit (S100_MAX_STEPS) always holds; it is only conservative and may refuse a shape whose per-file instances would each
+ * fit (revisit with subproject 6 if needed).
+ */
 const fits = (plans: readonly Plan[], budget: number): boolean => {
   const v = valuesOf(plans);
   return v > 0 && v <= budget && stepsOf(plans) <= S100_MAX_STEPS;
@@ -454,6 +459,7 @@ export async function sampleS111Grid(state: ApiState, req: S100SampleRequest, op
         : `no GRIB nodes and times at depth ${wantDepth} m inside the requested box and window`,
     );
   const total = valuesOf(plans);
+  // Plan-wide step cap on purpose (see `fits`): >= every per-file instance emitted, so the writer limit holds; conservative.
   if (total > budget || stepsOf(plans) > S100_MAX_STEPS)
     throw new S100BudgetError(total, budget, suggest(layers, box, stride, start, end, budget, plans, wantDepth), stepsOf(plans));
 
