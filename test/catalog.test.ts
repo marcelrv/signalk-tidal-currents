@@ -222,6 +222,7 @@ test('age-based staleness still applies with a matching version', () => {
 for (const [label, impl] of [
   ['network error', () => Promise.reject(new Error('network down'))],
   ['HTTP 500', () => Promise.resolve({ ok: false, status: 500, json: async () => ({}) })],
+  ['empty JSON body', () => Promise.resolve({ ok: true, json: async () => ({}) })],
   [
     'invalid document',
     () => Promise.resolve({ ok: true, json: async () => ({ ...validCatalogJson('bad'), catalog_schema_version: '99.0.0' }) }),

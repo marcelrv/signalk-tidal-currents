@@ -333,6 +333,27 @@ test('rejects the whole document on a catalog_schema_version major mismatch', ()
   assert.throws(() => validateCatalogDocument(doc), /major 2/);
 });
 
+test('rejects a document without a usable catalog_schema_version', () => {
+  assert.throws(() => validateCatalogDocument({}), /missing or unparsable/);
+  for (const v of [undefined, null, '', 'garbage', {}]) {
+    const doc = { ...validDoc([]), catalog_schema_version: v };
+    assert.throws(() => validateCatalogDocument(doc), /missing or unparsable/);
+  }
+});
+
+test('rejects a document whose sources is not an array', () => {
+  for (const v of [undefined, null, 'x', {}]) {
+    const doc = { ...validDoc([]), sources: v };
+    assert.throws(() => validateCatalogDocument(doc), /no sources array/);
+  }
+});
+
+test('accepts a valid version with an empty sources array', () => {
+  const { document, warnings } = validateCatalogDocument(validDoc([]));
+  assert.deepEqual(document.sources, []);
+  assert.deepEqual(warnings, []);
+});
+
 test('tolerates a source missing url on a static file (real-world catalog gap)', () => {
   const doc = validDoc([
     {
