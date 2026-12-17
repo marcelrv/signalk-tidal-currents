@@ -225,6 +225,10 @@ test('coverage: extent rounding is outward, so a positive-width arc never collap
     { west: 10, east: 10.000002 },
   );
   assert.deepEqual(unionArcs([{ start: 4.35, width: 0.7 }]), { west: 4.35, east: 5.05 });
+  // A near-global arc: rounding outward in the unwrapped frame reaches 360, so it is the full extent (not a collapsed 10..10.000001).
+  assert.deepEqual(unionArcs([{ start: 10.0000006, width: 359.9999996 }]), { west: -180, east: 180 });
+  // A normal crossing arc is unchanged.
+  assert.deepEqual(unionArcs([{ start: 170, width: 20 }]), { west: 170, east: -170 });
   // One longitude (one station, or several on the same meridian) keeps its single value, 180 on the antimeridian.
   assert.deepEqual(unionArcs([{ start: -180, width: 0 }]), { west: 180, east: 180 });
 });

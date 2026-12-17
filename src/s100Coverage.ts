@@ -165,8 +165,12 @@ export function unionArcs(arcs: ReadonlyArray<{ start: number; width: number }>)
     // Outward per side (not nearest): the point itself stays inside its own extent.
     return { west: floor6(x), east: ceil6(x) };
   }
-  const west = floor6(normalizeLon(startAt));
-  let east = ceil6(normalizeLon(startAt + width));
+  // Round outward in the unwrapped frame first: normalising before rounding could push the ends past each other.
+  const uw = floor6(startAt);
+  const ue = ceil6(startAt + width);
+  if (ue - uw >= 360 - 1e-9) return { west: -180, east: 180 };
+  const west = normalizeLon(uw);
+  let east = normalizeLon(ue);
   if (east <= -180) east = 180;
   return { west, east };
 }
