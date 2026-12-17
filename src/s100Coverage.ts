@@ -317,7 +317,11 @@ interface GridPiece {
  */
 const unselectable = (id: string | undefined): boolean => id !== undefined && RESERVED_SOURCE_ID.test(id) && !id.startsWith('orphan:');
 
-function currentSources(state: ApiState, ctx: ResolveCtx, box: BboxWrap): SourceOut[] {
+/**
+ * `stationsOutsideBox`: also list station datasets that reach the box (the resolver's layers) but have no station in it.
+ * Only the `/s111` ETag asks for it: such a dataset claims nodes of a grid file and so changes its bytes. Off for `/coverage`.
+ */
+function currentSources(state: ApiState, ctx: ResolveCtx, box: BboxWrap, stationsOutsideBox = false): SourceOut[] {
   const statMemo: StatMemo = new Map();
   const versions = state.datasetVersions?.();
   const out: SourceOut[] = [];
@@ -412,7 +416,7 @@ function currentSources(state: ApiState, ctx: ResolveCtx, box: BboxWrap): Source
     ident: Ident,
   ): SourceOut['dto'] | null => {
     const span = unionArcs(stats.arcs);
-    if (!span || stats.inBox === 0) return null; // no stations, or none in the box: not listed
+    if (!span || (stats.inBox === 0 && !stationsOutsideBox)) return null; // no stations, or none in the box: not listed
     const dto: Omit<CoverageSourceDto, 'rank' | 'etag'> = {
       id,
       kind: 'harmonicPrediction',
@@ -492,7 +496,10 @@ function currentSources(state: ApiState, ctx: ResolveCtx, box: BboxWrap): Source
       // A stack layer is its dataset, from its own files. A fallback layer: the files no stack entry owns, grouped
       // as `utcef:<file>`, those with stations in the box.
       const stats = layer.datasetId === undefined ? utcefUnownedStats() : undefined;
-      const ids = layer.datasetId !== undefined ? [layer.datasetId] : [...stats!.keys()].filter((id) => (stats!.get(id)?.inBox ?? 0) > 0);
+      const ids =
+        layer.datasetId !== undefined
+          ? [layer.datasetId]
+          : [...stats!.keys()].filter((id) => stationsOutsideBox || (stats!.get(id)?.inBox ?? 0) > 0);
       for (const id of ids) {
         if (seen.has(id)) continue;
         const s = stats
@@ -616,6 +623,41 @@ function currentSources(state: ApiState, ctx: ResolveCtx, box: BboxWrap): Source
   return out;
 }
 
+// ── The datasets behind an /s111 file ──
+
+/** One dataset (one depth entry of a grid dataset) that can contribute to an S-111 file for a box, in priority order. */
+export interface S111Contributor {
+  id: string;
+  layout: 'grid' | 'stations';
+  /** Metres below the surface; null = surface. */
+  depth: number | null;
+  /** The `/coverage` source ETag of this entry (id, manifest version, file stats, loaded extent / resolution / depth / time). */
+  etag: string;
+  lastUpdated: string | null;
+}
+
+/**
+ * The entries of every dataset of the box's resolve context, any type: a higher-priority source of the other layout, or a
+ * station outside the box but within reach, claims nodes and so changes an S-111 file. Sync, one stat per file.
+ * The `/coverage` answer does not use this (it lists only datasets with data inside the box).
+ */
+export function s111Contributors(state: ApiState, box: BboxWrap): { ctx: ResolveCtx; reach: number; contributors: S111Contributor[] } {
+  const reach = stationReachKm(state);
+  const ctx = createResolveCtxForBox(state, reach, box);
+  const contributors = currentSources(state, ctx, box, true).map(({ dto }) => ({
+    id: dto.id,
+    layout: dto.layout,
+    depth: dto.depth ? dto.depth.depth : null,
+    etag: dto.etag,
+    lastUpdated: dto.lastUpdated,
+  }));
+  return { ctx, reach, contributors };
+}
+
+/** The source-type order of the resolver (the stack of datasets orders within a type). */
+export const sourceTypeOrder = (state: ApiState): string[] =>
+  state.sourcePriority ?? (state.preferGrib === false ? ['utcef', 'harmonic', 'grib2'] : ['grib2', 'utcef', 'harmonic']);
+
 // ── Files ──
 
 function filesOf(sources: readonly CoverageSourceDto[]): CoverageFileDto[] {
@@ -694,7 +736,7 @@ export function buildCoverage(state: ApiState, box: BboxWrap, opts: CoverageOpti
     }
   }
   const ranked: CoverageSourceDto[] = sources.map((s, rank) => ({ ...s, rank }));
-  const typeOrder = state.sourcePriority ?? (state.preferGrib === false ? ['utcef', 'harmonic', 'grib2'] : ['grib2', 'utcef', 'harmonic']);
+  const typeOrder = sourceTypeOrder(state);
   const bbox = bboxDto(box);
   // Hashes the whole source list (each entry carries its own ETag, rank and nodesInBox), so the body cannot change
   // with the same ETag; the schema version, budget and step cap cover a plugin upgrade.
