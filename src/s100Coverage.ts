@@ -160,7 +160,9 @@ export function unionArcs(arcs: ReadonlyArray<{ start: number; width: number }>)
   if (width === 0) {
     // A single longitude: one value, 180 rather than -180 on the antimeridian.
     const x = normalizeLon(startAt);
-    return { west: round6(x === -180 ? 180 : x), east: round6(x === -180 ? 180 : x) };
+    if (x === -180) return { west: 180, east: 180 };
+    // Outward per side (not nearest): the point itself stays inside its own extent.
+    return { west: floor6(x), east: ceil6(x) };
   }
   const west = floor6(normalizeLon(startAt));
   let east = ceil6(normalizeLon(startAt + width));
@@ -386,7 +388,7 @@ function currentSources(state: ApiState, ctx: ResolveCtx, box: BboxWrap): Source
       dataDynamicity: 2,
       layout: 'stations',
       dataCodingFormat: 1,
-      extent: { west: span.west, south: round6(stats.south), east: span.east, north: round6(stats.north) },
+      extent: { west: span.west, south: floor6(stats.south), east: span.east, north: ceil6(stats.north) },
       resolution: null, // TODO(router-data#29): UTCEF metadata.grid gives a resolution
       depth: null,
       time: { start: null, end: null, steps: [isoDuration(S100_DEFAULT_STEP_MS)], defaultStep: isoDuration(S100_DEFAULT_STEP_MS) },
@@ -538,7 +540,7 @@ function currentSources(state: ApiState, ctx: ResolveCtx, box: BboxWrap): Source
         dataDynamicity: 5,
         layout: 'grid',
         dataCodingFormat: 2,
-        extent: { west: span.west, south: round6(south), east: span.east, north: round6(north) },
+        extent: { west: span.west, south: floor6(south), east: span.east, north: ceil6(north) },
         resolution: finest ? { dLon: round6(finest.di), dLat: round6(finest.dj) } : null,
         depth: currentDepth(dep),
         time: {

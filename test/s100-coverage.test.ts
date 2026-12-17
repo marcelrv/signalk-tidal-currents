@@ -229,6 +229,17 @@ test('coverage: extent rounding is outward, so a positive-width arc never collap
   assert.deepEqual(unionArcs([{ start: -180, width: 0 }]), { west: 180, east: 180 });
 });
 
+test('coverage: extents never shrink: a point and a grid edge stay inside their reported extent', async () => {
+  const u = sourceOf(await cover(stateOf({ utcef: { 'u.utcef': [['P', 53.0000004, 5.0000004]] } }), '4,52,6,54'), 'utcef:u.utcef');
+  assert.ok(u.extent.west <= 5.0000004 && u.extent.east >= 5.0000004, JSON.stringify(u.extent));
+  assert.ok(u.extent.south <= 53.0000004 && u.extent.north >= 53.0000004, JSON.stringify(u.extent));
+  const g = sourceOf(await cover(stateOf({ grib: { 'a.grb2': series(52.999999, 4.9, 0.1, 7, [0]) }, stack: stackOf('a') }), W), 'A');
+  // (GRIB stores la1 in whole microdegrees, so the encoder cannot carry 52.9999996 itself.)
+  assert.ok(g.extent.south <= 52.999999, JSON.stringify(g.extent));
+  assert.deepEqual(unionArcs([{ start: 5.0000004, width: 0 }]), { west: 5, east: 5.000001 });
+  assert.deepEqual(unionArcs([{ start: -180, width: 0 }]), { west: 180, east: 180 });
+});
+
 test('coverage: unionArcs picks the smallest arc, whatever the frame', () => {
   assert.equal(unionArcs([]), null, 'no arcs: nothing to span, not the whole world');
   assert.deepEqual(unionArcs([{ start: 170, width: 20 }]), { west: 170, east: -170 });
