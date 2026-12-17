@@ -476,13 +476,17 @@ test('drops sources whose id collides with the plugin selector vocabulary, with 
       src('legacy:harmonic'),
       src('utcef:a'),
       src('orphan:grib:a'),
+      src('grib'),
+      src('legacy'),
+      src('gribx'),
+      src('grib-model'),
       src('merged-model'),
       src('good'),
     ]),
   );
   assert.deepEqual(
     document.sources.map((s) => s.id),
-    ['merged-model', 'good'],
+    ['gribx', 'grib-model', 'merged-model', 'good'],
   );
-  assert.equal(warnings.filter((w) => /reserved/.test(w)).length, 5, warnings.join('; '));
+  assert.equal(warnings.filter((w) => /reserved/.test(w)).length, 7, warnings.join('; '));
 });

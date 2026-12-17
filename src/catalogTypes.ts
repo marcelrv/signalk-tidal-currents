@@ -331,8 +331,11 @@ function validateSeparationFile(raw: any, sourceId: string, warnings: string[]):
 /**
  * The plugin's own `source=` vocabulary: `merged` (priority-merged mode) and the `grib:` / `utcef:` / `orphan:` /
  * `legacy:` label prefixes. A catalog dataset id must not collide with it. A plain constant: no S-100 import here.
+ * The bare words `grib`/`utcef`/`orphan`/`legacy` are reserved too: a template install id is derived as
+ * `${sourceId}:${region_id}:${fileType}`, so a source with id `grib` would yield `grib:north:forecast`, which looks
+ * like a reserved prefix form and would be skipped by /coverage.
  */
-export const RESERVED_SOURCE_ID = /^(merged$|(grib|utcef|orphan|legacy):)/;
+export const RESERVED_SOURCE_ID = /^(merged|grib|utcef|orphan|legacy)$|^(grib|utcef|orphan|legacy):/;
 
 function validateSource(raw: any, warnings: string[]): CatalogSource | null {
   const id = raw?.id;
@@ -341,7 +344,9 @@ function validateSource(raw: any, warnings: string[]): CatalogSource | null {
     return null;
   }
   if (RESERVED_SOURCE_ID.test(id)) {
-    warnings.push(`source "${id}": id is reserved ("merged" or a grib:/utcef:/orphan:/legacy: prefix) — dropped`);
+    warnings.push(
+      `source "${id}": id is reserved ("merged", "grib", "utcef", "orphan", "legacy" or a grib:/utcef:/orphan:/legacy: prefix) — dropped`,
+    );
     return null;
   }
   if (!SOURCE_TYPES.has(raw.type)) {

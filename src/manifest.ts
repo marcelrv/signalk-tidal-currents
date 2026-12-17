@@ -20,7 +20,7 @@ export const MANIFEST_VERSION = 1;
 export type InstallOrigin = 'user' | 'companion' | 'dependency';
 
 export interface ManifestInstall {
-  /** Stable id for this install: usually catalogSourceId, or `${catalogSourceId}:${region_id}` for a template multi-file install. */
+  /** Stable id for this install: usually catalogSourceId, or `${catalogSourceId}:${region_id}:${fileType}[:${variant}]` for a template multi-file install (see templateInstallId in downloads.ts). */
   id: string;
   catalogSourceId: string;
   type: CatalogSourceType;
