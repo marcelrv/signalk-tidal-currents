@@ -1460,7 +1460,13 @@ test('coverage: an internal failure is a fixed 500, the cause is logged, and a f
   const state = stateOf({ grib: { 'a.grb2': A() }, stack: stackOf('a') });
   const warnings: string[] = [];
   const warn = console.warn;
-  console.warn = (...a: unknown[]) => void warnings.push(a.join(' '));
+  let sawFailure!: () => void;
+  const failureLogged = new Promise<void>((r) => (sawFailure = r));
+  console.warn = (...a: unknown[]) => {
+    const line = a.join(' ');
+    warnings.push(line);
+    if (/could not answer/.test(line)) sawFailure();
+  };
   const unhandled: unknown[] = [];
   const onUnhandled = (e: unknown) => void unhandled.push(e);
   process.on('unhandledRejection', onUnhandled);
@@ -1497,7 +1503,14 @@ test('coverage: an internal failure is a fixed 500, the cause is logged, and a f
       },
     };
     routes.get('/coverage')!(boom, dead);
-    for (let i = 0; i < 5; i++) await new Promise((r) => setImmediate(r));
+    let deadline: NodeJS.Timeout | undefined;
+    await Promise.race([
+      failureLogged,
+      new Promise<never>(
+        (_, rej) => (deadline = setTimeout(() => rej(new Error(`no "could not answer" warning:\n${warnings.join('\n')}`)), 2000)),
+      ),
+    ]).finally(() => clearTimeout(deadline));
+    await new Promise((r) => setImmediate(r)); // let a stray rejection surface before checking
     assert.deepEqual(unhandled, []);
     assert.ok(
       warnings.some((w) => /could not answer/.test(w) && /ERR_HTTP_HEADERS_SENT/.test(w)),
