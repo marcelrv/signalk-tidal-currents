@@ -997,8 +997,8 @@ const s100OpenApi = {
       CoverageTime: {
         type: 'object',
         description:
-          'GRIB: start, end and count from the valid times; steps = the distinct intervals between consecutive times ' +
-          '(e.g. ["PT1H","PT3H"]). Harmonic: start = end = null (any time), steps and defaultStep PT30M.',
+          'GRIB: start, end and count from the distinct valid times of the entry; steps = the distinct intervals between ' +
+          'consecutive valid times of the entry (e.g. ["PT1H","PT3H"]), so all of them describe one time axis. Harmonic: start = end = null (any time), steps and defaultStep PT30M.',
         required: ['start', 'end', 'steps'],
         properties: {
           start: { type: 'string', format: 'date-time', nullable: true },

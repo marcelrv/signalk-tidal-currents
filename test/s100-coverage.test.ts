@@ -1645,9 +1645,19 @@ const masked = (la1: number, lo1: number, d: number, n: number, hours: number[],
 async function listedAndSampled(state: ApiState, bbox: string, id: string, depth?: number): Promise<[boolean, boolean]> {
   const c = await cover(state, bbox);
   const listed = c.sources.some((s) => s.id === id && (depth === undefined || (s.depth?.depth ?? 0) === depth));
-  let sampled = true;
+  let sampled = false;
   try {
-    await sampleS111Grid(state, { box: box(bbox), start: T0, end: T0 + 3 * HOUR, source: id, ...(depth === undefined ? {} : { depth }) });
+    const out = await sampleS111Grid(state, {
+      box: box(bbox),
+      start: T0,
+      end: T0 + 3 * HOUR,
+      source: id,
+      ...(depth === undefined ? {} : { depth }),
+    });
+    // A real vector: finite speed AND direction at the same node and time index.
+    sampled = out.values.some((v) =>
+      v.speeds.some((row, t) => Array.from(row).some((sp, n) => Number.isFinite(sp) && Number.isFinite(v.directions[t][n]))),
+    );
   } catch (e) {
     if (!(e instanceof S100RequestError)) throw e;
     sampled = false;
@@ -1833,8 +1843,64 @@ test('plugin: a null or malformed manifest entry does not break /coverage (200, 
       handlers.get('GET /coverage')!({ params: {}, query: { bbox: W }, body: undefined }, res);
     });
     assert.equal(r.code, 200, JSON.stringify(r.body));
-    assert.equal(r.body.sources.length, 1);
+    assert.deepEqual(
+      r.body.sources.map((x: any) => x.id),
+      ['good'],
+    );
   } finally {
     plugin.stop();
   }
+});
+
+// ── Review follow-ups ──
+
+test('coverage: GRIB time fields describe one axis (steps from the dataset-wide distinct valid times)', async () => {
+  // Geometry A at hours 0, 2 and geometry B at 1, 3 in one dataset: four distinct times, one hour apart.
+  const state = stateOf({
+    grib: { 'a.grb2': series(52.9, 4.9, 0.1, 7, [0, 2]), 'b.grb2': series(52.9, 5.0, 0.1, 5, [1, 3]) },
+    stack: [{ id: 'AB', type: 'grib2', files: ['a.grb2', 'b.grb2'] }],
+  });
+  const s = sourceOf(await cover(state, W), 'AB');
+  assert.equal(s.time.count, 4);
+  assert.deepEqual(s.time.steps, ['PT1H']);
+  assert.equal(s.time.start, new Date(T0).toISOString());
+  assert.equal(s.time.end, new Date(T0 + 3 * HOUR).toISOString());
+  // One geometry: unchanged.
+  const one = sourceOf(await cover(stateOf({ grib: { 'a.grb2': series(52.9, 4.9, 0.1, 7, [0, 1, 3]) }, stack: stackOf('a') }), W), 'A');
+  assert.deepEqual(one.time.steps, ['PT1H', 'PT2H']);
+});
+
+test('coverage: manifest version fields go with the harmonic install only when its files are the loaded pair', async () => {
+  const versions = new Map<string, DatasetVersion>([['H', { cycle: '2026-01-10T00:00:00Z', sha256: SHA_A }]]);
+  const at = (files: string[]) =>
+    stateOf({ legacy: true, stack: [{ id: 'H', type: 'harmonic', files }], extra: { datasetVersions: () => versions } });
+  const owned = sourceOf(await cover(at(['HARMONIC', 'HARMONIC.IDX']), '5,53,5.5,53.5'), 'H');
+  assert.deepEqual(owned.version, { cycle: '2026-01-10T00:00:00Z', sha256: SHA_A });
+  // Other separators for the same relative paths still match.
+  const dotted = sourceOf(await cover(at(['./HARMONIC', './/HARMONIC.IDX']), '5,53,5.5,53.5'), 'H');
+  assert.deepEqual(dotted.version, owned.version);
+  // The loaded pair is a hand-dropped one the install does not own: no version, only the file stats.
+  const other = sourceOf(await cover(at(['sub/HARMONIC', 'sub/HARMONIC.IDX']), '5,53,5.5,53.5'), 'H');
+  assert.equal(other.version, undefined);
+  assert.notEqual(other.etag, owned.etag);
+});
+
+test('coverage: legacy subordinates whose reference does not resolve are not counted', async () => {
+  const sub = legacyData.stations.find((s) => s.isCurrent && s.isSubordinate && isVectorCapable(s))!;
+  assert.ok(sub);
+  const around = `${sub.longitude - 0.01},${sub.latitude - 0.01},${sub.longitude + 0.01},${sub.latitude + 0.01}`;
+  const broken = (name: string) => ({
+    ...legacyData,
+    stations: legacyData.stations.map((s) => (s === sub ? { ...s, offsets: { ...s.offsets!, referenceName: name } } : s)),
+  });
+  const orphan = { data: broken('No Such Reference'), error: null, preferGrib: true } as ApiState;
+  const r = await httpCoverage(orphan)({ bbox: around });
+  assert.equal(r.code, 200);
+  assert.deepEqual([r.body.sources, r.body.files], [[], []]);
+  await assert.rejects(sampleS111Stations(orphan, { box: box(around), start: T0, end: T0 + HOUR }), S100RequestError);
+  // With a reference that resolves it is listed and the sampler writes it.
+  const fine = { data: broken(sub.offsets!.referenceName!), error: null, preferGrib: true } as ApiState;
+  const c = await cover(fine, around);
+  assert.equal(sourceOf(c, LEGACY_HARMONIC_ID).nodesInBox, 1);
+  await sampleS111Stations(fine, { box: box(around), start: T0, end: T0 + HOUR });
 });

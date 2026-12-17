@@ -172,6 +172,15 @@ function stepsOf(timeLists: ReadonlyArray<readonly number[]>): number[] {
   return [...out].filter((d) => d > 0).sort((a, b) => a - b);
 }
 
+/** True when the install's files (relative to the data dir of its type) include both files of the loaded harmonic pair. */
+function ownsPair(dir: string, files: ReadonlySet<string> | undefined, loaded: { harmonic: string; idx: string }): boolean {
+  if (!files) return false;
+  const norm = (p: string): string => path.normalize(p).split(path.sep).join('/');
+  const owned = new Set([...files].map(norm));
+  const rel = (f: string): string => norm(path.isAbsolute(f) ? path.relative(path.resolve(dir), f) : f);
+  return owned.has(rel(loaded.harmonic)) && owned.has(rel(loaded.idx));
+}
+
 function statSig(dir: string, rel: string): string {
   try {
     const st = fs.statSync(path.isAbsolute(rel) ? rel : path.join(dir, rel));
@@ -444,7 +453,8 @@ function currentSources(state: ApiState, ctx: ResolveCtx, box: BboxWrap): Source
       }
     } else if (ctx.harmonics && ctx.legacyIndex) {
       // Legacy harmonic stations (one source: the legacy data has no per-file provenance).
-      const id = layer.datasetId ?? ctx.snapshot.find((l) => l.stack && l.type === 'harmonic')?.datasetId ?? LEGACY_HARMONIC_ID;
+      const owner = layer.datasetId !== undefined ? layer : ctx.snapshot.find((l) => l.stack && l.type === 'harmonic');
+      const id = layer.datasetId ?? owner?.datasetId ?? LEGACY_HARMONIC_ID;
       if (seen.has(id)) continue;
       seen.add(id);
       order.push(() => {
@@ -460,7 +470,9 @@ function currentSources(state: ApiState, ctx: ResolveCtx, box: BboxWrap): Source
           id,
           dir: ctx.harmonics!.sourceDir,
           files: loaded ? [loaded.harmonic, loaded.idx] : [],
-          version: versions?.get(id),
+          // The manifest's version describes the install's files: only when they are the loaded pair (a hand-dropped
+          // pair that outranked the install is not that version).
+          version: loaded && ownsPair(ctx.harmonics!.sourceDir, owner?.files, loaded) ? versions?.get(id) : undefined,
         };
         const dto = stationsDto(id, { arcs, south, north, inBox }, ident);
         if (dto) out.push({ dto, ident });
@@ -529,7 +541,7 @@ function currentSources(state: ApiState, ctx: ResolveCtx, box: BboxWrap): Source
         time: {
           start: new Date(sorted[0]).toISOString(),
           end: new Date(sorted[sorted.length - 1]).toISOString(),
-          steps: stepsOf(parts.map((p) => p.slots.map((s) => s.time))).map(isoDuration),
+          steps: stepsOf([sorted]).map(isoDuration), // one axis: the same sorted distinct times as start / end / count
           count: sorted.length,
         },
         nodesInBox: nodes,

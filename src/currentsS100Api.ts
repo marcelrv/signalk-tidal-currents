@@ -71,7 +71,7 @@ export interface CoverageSourceDto {
   time: {
     start: string | null;
     end: string | null;
-    /** ISO 8601 durations of the distinct intervals between consecutive valid times, e.g. ["PT1H","PT3H"]. */
+    /** ISO 8601 durations of the distinct intervals between consecutive valid times of the entry (one axis with start / end / count), e.g. ["PT1H","PT3H"]. */
     steps: string[];
     count?: number;
     defaultStep?: string;
