@@ -24,6 +24,7 @@
  * a raw-JSON `.utcef` and the deprecated gzip `.utcef.gz` are also accepted.
  */
 
+import * as crypto from 'crypto';
 import * as fs from 'fs';
 import * as path from 'path';
 import * as zlib from 'zlib';
@@ -98,6 +99,8 @@ export interface UtcefData {
   files: string[];
   /** Size:mtime of each listed file as observed by THIS load (what the loaded data is built from, not the live disk). Absent on hand-built data. */
   fileSigs?: ReadonlyMap<string, string>;
+  /** Digest of the duplicate-station-id drops of this load (`id|loser file|winner file`, sorted); '' when none. A file can lose a station to a file that never reaches a given box, so the `/s111` ETag hashes it. */
+  dupSig?: string;
   title?: string;
   /** Legal copyright/attribution statement (`metadata.copyright`). */
   copyright?: string;
@@ -470,7 +473,8 @@ export function loadUtcefDir(dir: string, cache?: UtcefFileCache): UtcefData | n
   const currentStations: UtcefCurrentStation[] = [];
   const files: string[] = [];
   const fileSigs = new Map<string, string>();
-  const seenIds = new Set<string>();
+  const seenIds = new Map<string, string>(); // station id -> the file that kept it
+  const dupLines: string[] = [];
   const present = new Set<string>();
   let title: string | undefined;
   let copyright: string | undefined;
@@ -522,9 +526,10 @@ export function loadUtcefDir(dir: string, cache?: UtcefFileCache): UtcefData | n
     for (const st of parsed.currentStations) {
       if (seenIds.has(st.id)) {
         warnings.push(`${name}: duplicate station id "${st.id}" — later occurrence ignored`);
+        dupLines.push(`${st.id}|${name}|${seenIds.get(st.id)}`);
         continue;
       }
-      seenIds.add(st.id);
+      seenIds.set(st.id, name);
       st.file = name;
       currentStations.push(st);
       added++;
@@ -546,6 +551,7 @@ export function loadUtcefDir(dir: string, cache?: UtcefFileCache): UtcefData | n
     dir,
     files,
     fileSigs,
+    dupSig: dupLines.length === 0 ? '' : crypto.createHash('sha1').update(dupLines.sort().join('\n')).digest('hex'),
     title,
     copyright,
     license,

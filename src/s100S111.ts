@@ -9,8 +9,9 @@
  * a restart).
  *
  * The ETag is WEAK (`W/"s111-..."`): the HDF5 writer embeds one-second object-header timestamps, so two writes of the same
- * data are not byte-identical, but they are semantically the same file. It is computed from metadata only (the
- * `/coverage` source ETags of every dataset that can claim nodes, plus the normalised request): nothing is sampled.
+ * data are not byte-identical, but they are semantically the same file. It is computed from metadata only (the load
+ * signatures of the files the samplers consult, the manifest versions, the duplicate-station digest and the normalised
+ * request): nothing is sampled.
  */
 
 import * as crypto from 'node:crypto';
@@ -229,6 +230,8 @@ export interface S111Contributing {
   depths: number[];
   datasetOrder: Array<string | null>;
   reach: number;
+  /** The loaded UTCEF data's duplicate-id digest when a UTCEF contributor is present, else null (a far file can drop a station of a near one). */
+  dupSig: string | null;
 }
 
 /** The request cannot be answered: 400 for an unknown id or the other layout's id, 404 for known data with nothing in the box. */
@@ -335,6 +338,7 @@ export function s111Contributing(state: ApiState, req: S111Request): S111Contrib
     depths: [...depths].sort((a, b) => a - b),
     datasetOrder: ctx.snapshot.map((l) => l.datasetId ?? null),
     reach,
+    dupSig: out.some((x) => x.kind === 'utcef') ? (ctx.utcef?.dupSig ?? '') : null,
   };
 }
 
@@ -371,6 +375,7 @@ export function s111Etag(state: ApiState, req: S111Request, pre?: S111Contributi
       c.datasetOrder,
       sourceTypeOrder(state),
       c.reach,
+      c.dupSig,
       requestKey(req),
     ]),
   );
@@ -396,6 +401,8 @@ function sourceSlug(source: string): string {
 }
 
 /**
+ * (`depths` includes claim-only grids, so a merged request may give `dauto` where the written file has one depth:
+ * deliberate, stable and conservative.)
  * `S111_tidal-currents_<grid|stations>_<depth>_<source>_<hash8>.h5`. Built from the request and the candidate depth entries
  * only (nothing sampled), so a 304 and a 200 carry the same name. A window the caller did not give stays out of the hash:
  * the name is stable from hour to hour, and a client's next download replaces the file.
@@ -473,7 +480,8 @@ export function ifNoneMatch(header: unknown, etag: string): boolean {
 // ── Issue time ──
 
 /**
- * The data's issue time (epoch ms): the newest loaded file mtime / manifest `downloadedAt` among the contributors (the
+ * The data's issue time (epoch ms; claim-only contributors, such as a coarse grid that only claims positions, feed it too:
+ * deliberate, it keeps `issued` stable and conservative): the newest loaded file mtime / manifest `downloadedAt` among the contributors (the
  * same inputs as the ETag), else `fallbackMs` (the request start).
  */
 export function s111Issued(contributors: ReadonlyArray<Pick<S111Contributor, 'updatedMs'>>, fallbackMs: number): number {

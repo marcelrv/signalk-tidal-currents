@@ -531,3 +531,18 @@ test('s111Etag: it follows the LOADED data, not the live disk (a replaced file c
   assert.notEqual(s111Etag(state, req), base, 'after the reload');
   assert.ok(s111Issued(contrib(state, req).contributors, 0) > issued);
 });
+
+test('s111Etag: a far file that drops a duplicate station id of a near file moves the ETag (and the stations answer)', () => {
+  const near: UtcefStationSpec[] = [
+    ['N1', 53.0, 5.0],
+    ['N2', 53.1, 5.1],
+  ];
+  const { state, utcefDir } = stateOf({ utcef: { 'b-near.utcef': near, 'a-far.utcef': [['F1', -40, 150]] } });
+  const req = parsed({ bbox: W, layout: 'stations' });
+  const base = s111Etag(state, req);
+  // The far file (listed first) now also carries id N1, elsewhere: it wins and the near file loses its N1.
+  const doc = JSON.parse(fs.readFileSync(path.join(utcefDir!, 'a-far.utcef'), 'utf8'));
+  doc.dataset.features.push({ ...doc.dataset.features[0], id: 'N1', geometry: { type: 'Point', coordinates: [151, -41] } });
+  fs.writeFileSync(path.join(utcefDir!, 'a-far.utcef'), JSON.stringify(doc));
+  assert.notEqual(s111Etag(state, req), base, 'the duplicate drop is part of the ETag');
+});
