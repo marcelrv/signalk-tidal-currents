@@ -52,9 +52,9 @@
 import type { ApiState } from './api.js';
 import { BboxWrap, createResolveCtxForBox } from './bbox.js';
 import { type Grib2Grid, locateGridCell } from './grib2.js';
-import { GridSeries, TimeDependence, bracketIndex, gribAnsweringSlot, gribSeriesDefinedAt, gribSubsetSeries } from './gribcurrents.js';
+import { GridSeries, TimeDependence, bracketIndex, gribSeriesDefinedAt, gribSubsetSeries } from './gribcurrents.js';
 import { KNOTS_TO_MS } from './predict.js';
-import { CtxLayer, ResolveCtx, claimAt, stationReachKm } from './resolve.js';
+import { CtxLayer, claimAt, stationReachKm } from './resolve.js';
 import { LEGACY_HARMONIC_ID, S100Dynamicity, S100Instance, S100_MAX_STEPS, S111Data, S111InstanceValues } from './s100Types.js';
 
 /** Default value budget: nodes x steps summed over all instances (about 32 MB of raw float32 pairs). Dirk's largest request (#19): about 3.5 x 3.5 degrees, 96 h, at the source's own steps. */
@@ -167,8 +167,6 @@ export interface S100SampleOptions {
 interface Plan {
   layer: CtxLayer;
   series: GridSeries;
-  /** Merged mode, unstacked file: the one file this plan covers (its series is that file's own subset). */
-  file?: string;
   /** Stored column index per output column, west to east. */
   ks: Int32Array;
   /** Longitude of each output column, [-180, 180]. */
@@ -296,49 +294,11 @@ export function gridHasValueInBox(series: GridSeries, box: BboxWrap, stride = 1)
   return false;
 }
 
-/**
- * Per-file subset series of the unstacked GRIB files, built once per request (the merged-mode planner splits a fallback
- * layer by file; `ctx` is the resolve context whose `grib` data they come from).
- */
-interface FileSplit {
-  grib: NonNullable<ResolveCtx['grib']>;
-  subsets: Map<string, GridSeries[]>;
-}
-
-function plansFor(
-  layers: readonly CtxLayer[],
-  box: BboxWrap,
-  stride: number,
-  start: number,
-  end: number,
-  depth?: number,
-  split?: FileSplit,
-): Plan[] {
+function plansFor(layers: readonly CtxLayer[], box: BboxWrap, stride: number, start: number, end: number, depth?: number): Plan[] {
   const plans: Plan[] = [];
   const seen = new Set<GridSeries>();
   /** Files of the stack layers seen so far, per grid geometry (the grid object is shared per geometry). */
   const stackFiles = new Map<Grib2Grid, Set<string>>();
-  const add = (layer: CtxLayer, series: GridSeries, file?: string): void => {
-    const slotIdx = windowSlots(series, start, end, depth);
-    if (slotIdx.length === 0) return;
-    const g = series.grid;
-    const rowIdx = rowIndexes(g, box, stride);
-    if (rowIdx.length === 0) return;
-    for (const run of columnRuns(g, box, stride)) {
-      plans.push({
-        layer,
-        series,
-        file,
-        ks: Int32Array.from(run, (c) => c.k),
-        lons: Float64Array.from(run, (c) => c.lon),
-        j0: rowIdx[0],
-        jStep: stride,
-        rows: rowIdx.length,
-        slotIdx,
-      });
-    }
-  };
-  const seenFile = new Set<GridSeries>();
   for (const layer of layers) {
     if (layer.type !== 'grib2') continue;
     for (const series of layer.series!) {
@@ -353,21 +313,23 @@ function plansFor(
         if (!set) stackFiles.set(series.grid, (set = new Set()));
         for (const f of series.files) set.add(f);
       }
-      if (!layer.stack && split && layer.datasetId === undefined) {
-        // Merged mode, unstacked files: one plan (and so one instance) per unowned file, each its own `grib:<file>`
-        // dataset as /coverage lists it. Ownership per node and time still comes from `claimAt` on the full context.
-        for (const file of series.files) {
-          if (owned?.has(file)) continue;
-          let subset = split.subsets.get(file);
-          if (!subset) split.subsets.set(file, (subset = gribSubsetSeries(split.grib, new Set([file]))));
-          const own = subset.find((x) => x.grid === series.grid);
-          if (!own || seenFile.has(own)) continue;
-          seenFile.add(own);
-          add(layer, own, file);
-        }
-        continue;
+      const slotIdx = windowSlots(series, start, end, depth);
+      if (slotIdx.length === 0) continue;
+      const g = series.grid;
+      const rowIdx = rowIndexes(g, box, stride);
+      if (rowIdx.length === 0) continue;
+      for (const run of columnRuns(g, box, stride)) {
+        plans.push({
+          layer,
+          series,
+          ks: Int32Array.from(run, (c) => c.k),
+          lons: Float64Array.from(run, (c) => c.lon),
+          j0: rowIdx[0],
+          jStep: stride,
+          rows: rowIdx.length,
+          slotIdx,
+        });
       }
-      add(layer, series);
     }
   }
   return plans;
@@ -390,13 +352,12 @@ function suggest(
   budget: number,
   plans: Plan[],
   depth?: number,
-  split?: FileSplit,
 ) {
   // TODO(subproject 6, /s111): CodeRabbit (PR #23) on the suggestion boundaries (stride / end candidates at the budget edge); revisit with the endpoint.
   const suggestion: S100Suggestion = {};
   for (let p = 1; p <= 1 << 20; p *= 2) {
     if (p <= stride) continue;
-    const ps = plansFor(layers, box, p, start, end, depth, split);
+    const ps = plansFor(layers, box, p, start, end, depth);
     if (valuesOf(ps) === 0) break; // a coarser stride only has fewer nodes
     if (fits(ps, budget)) {
       suggestion.stride = p;
@@ -415,7 +376,7 @@ function suggest(
   let best = -1;
   while (lo <= hi) {
     const mid = (lo + hi) >> 1;
-    if (fits(plansFor(layers, box, stride, start, cand[mid], depth, split), budget)) {
+    if (fits(plansFor(layers, box, stride, start, cand[mid], depth), budget)) {
       best = mid;
       lo = mid + 1;
     } else hi = mid - 1;
@@ -485,8 +446,7 @@ export async function sampleS111Grid(state: ApiState, req: S100SampleRequest, op
     throw new S100RequestError('no GRIB data in the requested box');
   }
 
-  const split: FileSplit | undefined = !explicit && ctx.grib ? { grib: ctx.grib, subsets: new Map() } : undefined;
-  const plans = plansFor(layers, box, stride, start, end, wantDepth, split);
+  const plans = plansFor(layers, box, stride, start, end, wantDepth);
   if (plans.length === 0)
     throw new S100RequestError(
       wantDepth === undefined
@@ -495,7 +455,7 @@ export async function sampleS111Grid(state: ApiState, req: S100SampleRequest, op
     );
   const total = valuesOf(plans);
   if (total > budget || stepsOf(plans) > S100_MAX_STEPS)
-    throw new S100BudgetError(total, budget, suggest(layers, box, stride, start, end, budget, plans, wantDepth, split), stepsOf(plans));
+    throw new S100BudgetError(total, budget, suggest(layers, box, stride, start, end, budget, plans, wantDepth), stepsOf(plans));
 
   const counters: S100SampleCounters = opts.counters ?? { claims: 0, layerProbes: 0, samples: 0, nodes: 0, values: 0, claimPasses: 0 };
   Object.assign(counters, { claims: 0, layerProbes: 0, samples: 0, nodes: 0, values: 0, claimPasses: 0 });
@@ -558,12 +518,8 @@ export async function sampleS111Grid(state: ApiState, req: S100SampleRequest, op
     let datasetId = layer.datasetId;
     const ownByKey = new Map<string, Uint8Array>();
     const td: TimeDependence = { timeDependent: false };
-    const matches = (claim: ReturnType<typeof claimAt>, la: number, lon: number, t: number): boolean => {
-      if (!claim || claim.layer !== layer || claim.source !== 'grib') return false;
-      if (plan.file === undefined) return claim.series === series;
-      // A per-file plan: the fallback layer's merged series answers, and this file owns the node only where its slot is the answering one.
-      return claim.series.grid === series.grid && gribAnsweringSlot(claim.series, la, lon, t)?.file === plan.file;
-    };
+    const matches = (claim: ReturnType<typeof claimAt>): boolean =>
+      !!claim && claim.layer === layer && claim.source === 'grib' && claim.series === series;
     /** Label of a fallback-layer instance, decided once from the slot that answered its first written node (as datasetIdOfClaim does). */
     const labelFor = (file: string): string => {
       for (const l of ctx.snapshot)
@@ -571,8 +527,7 @@ export async function sampleS111Grid(state: ApiState, req: S100SampleRequest, op
       return `grib:${file}`;
     };
     const ownFor = async (t: number): Promise<Uint8Array> => {
-      // A per-file plan's ownership turns on which file's slot answers at t, so it is decided per slot time.
-      const key = plan.file !== undefined ? `t${t}` : rangeKeyAt(t);
+      const key = rangeKeyAt(t);
       let own = ownByKey.get(key);
       if (!own) {
         counters.claimPasses++;
@@ -589,7 +544,7 @@ export async function sampleS111Grid(state: ApiState, req: S100SampleRequest, op
             }
             td.timeDependent = false;
             const claim = claimAt(ctx, la, claimLons[c], t, td);
-            own[n] = td.timeDependent ? OWN_TD : matches(claim, la, claimLons[c], t) ? OWN_YES : OWN_NO;
+            own[n] = td.timeDependent ? OWN_TD : matches(claim) ? OWN_YES : OWN_NO;
             if (++claimed >= CHUNK_NODES) {
               claimed = 0;
               await turn(false);
@@ -627,7 +582,7 @@ export async function sampleS111Grid(state: ApiState, req: S100SampleRequest, op
           if (o === OWN_NO) continue;
           if (o === OWN_TD) {
             td.timeDependent = false;
-            o = matches(claimAt(ctx, la, claimLons[c], t, td), la, claimLons[c], t) ? OWN_YES : OWN_NO;
+            o = matches(claimAt(ctx, la, claimLons[c], t, td)) ? OWN_YES : OWN_NO;
             if (o === OWN_NO) continue;
           }
           const idx = rowBase + plan.ks[c];
