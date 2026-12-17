@@ -49,6 +49,7 @@ import {
   S100BudgetError,
   S100RequestError,
   S100Suggestion,
+  verifySuggestion,
   S100_DEFAULT_BUDGET,
   S100_DEFAULT_YIELD_MS,
   S100_MAX_STEPS,
@@ -131,6 +132,16 @@ export function ranksIn(
  * `stepMs` and/or `end`) or `AbortError`.
  */
 export async function sampleS111Stations(state: ApiState, req: S100StationRequest, opts: S100StationOptions = {}): Promise<S111Data> {
+  return (await sampleStations(state, req, opts, false)) as S111Data;
+}
+
+/** The sampler; `probe` as in the grid sampler (`true` at the first station value, `false` when there is none). */
+async function sampleStations(
+  state: ApiState,
+  req: S100StationRequest,
+  opts: S100StationOptions,
+  probe: boolean,
+): Promise<S111Data | boolean> {
   const budget = opts.budget ?? S100_DEFAULT_BUDGET;
   const yieldMs = opts.yieldMs ?? S100_DEFAULT_YIELD_MS;
   const now = opts.now ?? (() => performance.now());
@@ -219,6 +230,7 @@ export async function sampleS111Stations(state: ApiState, req: S100StationReques
   const steps = Math.floor((end - start) / stepMs) + 1;
   const total = stations * steps;
   if (total > budget || steps > S100_MAX_STEPS) {
+    if (probe) throw new S100BudgetError(total, budget, {}, steps);
     const sg: S100Suggestion = {};
     for (let m = 2; m <= 1 << 30; m *= 2) {
       const n = Math.floor((end - start) / (stepMs * m)) + 1;
@@ -230,7 +242,15 @@ export async function sampleS111Stations(state: ApiState, req: S100StationReques
     }
     const fit = Math.min(Math.floor(budget / stations), S100_MAX_STEPS);
     if (fit >= 1) sg.end = start + (fit - 1) * stepMs;
-    throw new S100BudgetError(total, budget, sg, steps);
+    const probeWith = (c: S100Suggestion): Promise<boolean> =>
+      sampleStations(
+        state,
+        { ...req, stepMs: c.stepMs ?? stepMs, end: c.end ?? end },
+        { budget, yieldMs: opts.yieldMs, signal: opts.signal, now: opts.now },
+        true,
+      ) as Promise<boolean>;
+    const { suggestion, bound } = await verifySuggestion(sg, probeWith);
+    throw new S100BudgetError(total, budget, suggestion, steps, bound);
   }
 
   const counters: S100StationCounters = opts.counters ?? { predictions: 0, claims: 0, stations: 0, steps: 0, values: 0 };
@@ -245,10 +265,11 @@ export async function sampleS111Stations(state: ApiState, req: S100StationReques
     if (opts.signal?.aborted) throw abortError();
   };
 
+  // A probe only needs the times; it writes no answer arrays.
   const times = Array.from({ length: steps }, (_, i) => start + i * stepMs);
   // ONE buffer per quantity and instance (views per step): big buffers are returned to the OS when freed, many small ones are not.
-  const allSp = groups.map((g) => new Float32Array(g.ranks.length * steps).fill(NaN));
-  const allDi = groups.map((g) => new Float32Array(g.ranks.length * steps).fill(NaN));
+  const allSp = groups.map((g) => new Float32Array(probe ? 0 : g.ranks.length * steps).fill(NaN));
+  const allDi = groups.map((g) => new Float32Array(probe ? 0 : g.ranks.length * steps).fill(NaN));
   const speeds = groups.map(() => [] as Float32Array[]);
   const directions = groups.map(() => [] as Float32Array[]);
   const any = groups.map(() => false);
@@ -291,6 +312,7 @@ export async function sampleS111Stations(state: ApiState, req: S100StationReques
           di[k] = s.direction;
           if (di[k] >= 360) di[k] = 0; // a flood/ebb direction of exactly 360
         }
+        if (probe) return true;
         any[gi] = true;
       }
       speeds[gi].push(sp);
@@ -298,6 +320,7 @@ export async function sampleS111Stations(state: ApiState, req: S100StationReques
     }
   }
 
+  if (probe) return false;
   const instances: S100Instance[] = [];
   const values: S111InstanceValues[] = [];
   groups.forEach((g, gi) => {

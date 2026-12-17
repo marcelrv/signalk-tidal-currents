@@ -992,3 +992,78 @@ test('fine grid east edge: a coincident node of a coarser lower-priority grid is
   const r = resolveVector(state, 52.3, east, T0);
   assert.ok(r && r.source === 'grib' && r.series?.grid.ni === 6);
 });
+
+// ── 413 suggestions are verified with a probe: a retry that would hold no value is a `bound`, not a suggestion ──
+
+/** The 413 of a request. */
+async function budgetErrorOf(state: ApiState, req: Parameters<typeof sampleS111Grid>[1], budget: number): Promise<S100BudgetError> {
+  try {
+    await sampleS111Grid(state, req, { budget });
+  } catch (e) {
+    assert.ok(e instanceof S100BudgetError, String(e));
+    return e;
+  }
+  assert.fail('expected a budget error');
+}
+
+/** Higher-priority A (10 m deep, so not planned at depth 0) owns the nodes of surface grid B up to `aHours` + slack. */
+const shadowedState = (aHours: number) =>
+  stateOf(
+    {
+      'a.grb2': atDepth(series(52.9, 4.9, 0.1, 4, hoursTo(aHours + 1), ramp(4, 0.4, 0.1), ramp(4, 0.1, 0.1)), 10),
+      'b.grb2': series(52.9, 4.9, 0.1, 4, hoursTo(101), ramp(4, 0.9, 0.1), ramp(4, 0.3, 0.1)),
+    },
+    [
+      { id: 'A', files: ['a.grb2'] },
+      { id: 'B', files: ['b.grb2'] },
+    ],
+  );
+
+test('budget: a shorter end whose times are all owned by a higher-priority source is a bound, not a suggestion', async () => {
+  const state = shadowedState(60);
+  const req = { box: box('4.9,52.9,5.2,53.2'), start: T0, end: T0 + 100 * HOUR, depth: 0 };
+  const err = await budgetErrorOf(state, req, 700); // B: 16 nodes x 101 steps; 43 steps fit
+  assert.equal(err.bound?.end, T0 + 42 * HOUR);
+  assert.equal(err.suggestion.end, undefined);
+  assert.match(err.message, /fits the budget but holds no values/);
+  assert.doesNotMatch(err.message, /or end=/);
+  // The bound really is empty, and nothing else was offered that would be.
+  await assert.rejects(sampleS111Grid(state, { ...req, end: err.bound!.end! }, { budget: 700 }), S100RequestError);
+});
+
+test('budget: a shorter end that reaches values of the lower source stays a suggestion and succeeds when applied', async () => {
+  const state = shadowedState(20);
+  const req = { box: box('4.9,52.9,5.2,53.2'), start: T0, end: T0 + 100 * HOUR, depth: 0 };
+  const err = await budgetErrorOf(state, req, 700);
+  assert.equal(err.suggestion.end, T0 + 42 * HOUR);
+  assert.equal(err.bound, undefined);
+  assert.match(err.message, /or end=/);
+  const ok = await sampleS111Grid(state, { ...req, end: err.suggestion.end! }, { budget: 700 });
+  assert.ok(ok.instances.length >= 1 && ok.values[0].speeds.some((s) => Array.from(s).some((x) => !Number.isNaN(x))));
+});
+
+test('budget: a coarser stride that lands only on nodes without a value is a bound, not a suggestion', async () => {
+  // 5 x 5 nodes, no value (land) on the nodes of even row and even column, i.e. on every node a stride of 2 or 4 keeps.
+  const land = (a: number) => Array.from({ length: 25 }, (_, k) => ((k % 5) % 2 === 0 && Math.floor(k / 5) % 2 === 0 ? NaN : a + k * 0.01));
+  const state = stateOf({ 'a.grb2': series(52.0, 4.0, 0.1, 5, [0, 1, 2], land(0.3), land(0.1)) }, [{ id: 'dsA', files: ['a.grb2'] }]);
+  const req = { box: box('4,52,4.4,52.4'), start: T0, end: T0 + 2 * HOUR };
+  const err = await budgetErrorOf(state, req, 30); // 25 x 3 = 75; stride 2: 9 x 3 = 27
+  assert.equal(err.bound?.stride, 2);
+  assert.equal(err.suggestion.stride, undefined);
+  assert.equal(err.suggestion.end, T0, 'one step at the requested stride still holds values (odd nodes)');
+  assert.match(err.message, /stride=2 fits the budget but holds no values/);
+  assert.doesNotMatch(err.message, /try stride/);
+  await assert.rejects(sampleS111Grid(state, { ...req, stride: 2 }, { budget: 30 }), S100RequestError);
+  const ok = await sampleS111Grid(state, { ...req, end: err.suggestion.end! }, { budget: 30 });
+  assert.equal(ok.instances[0].times.length, 1);
+});
+
+test('budget: verifying a suggestion honours the abort signal', async () => {
+  const state = shadowedState(60);
+  const ac = new AbortController();
+  ac.abort();
+  await assert.rejects(
+    sampleS111Grid(state, { box: box('4.9,52.9,5.2,53.2'), start: T0, end: T0 + 100 * HOUR, depth: 0 }, { budget: 700, signal: ac.signal }),
+    (e: Error) => e.name === 'AbortError',
+  );
+});

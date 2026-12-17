@@ -42,6 +42,9 @@
  *   land nodes `/vector` can answer from a neighbouring corner through float
  *   drift (weights ~1e-15) while the sampler writes FILL: deliberate (no arrows
  *   on land), and parity tests must not include such nodes.
+ * - 413 suggestions (`S100BudgetError.suggestion`) are verified with a probe: the same planning, ownership and value
+ *   code run on the candidate request, stopping at its first written value. A candidate that fits the budget but
+ *   would hold no value is reported in `S100BudgetError.bound` instead.
  * - Budget: nodes x steps is computed BEFORE ownership, so it can over-count
  *   fully shadowed stack datasets (one the higher-priority sources cover
  *   completely still counts). A type-rank fallback layer whose series' files
@@ -78,7 +81,11 @@ export class S100RequestError extends Error {
   }
 }
 
-/** What would fit: a stride (smallest power of two) and/or a shorter window ending at `end` (epoch ms, start unchanged). */
+/**
+ * What would fit the budget: a stride (smallest power of two) and/or a shorter window ending at `end` (epoch ms, start
+ * unchanged). In `S100BudgetError.suggestion` every value is verified: a retry with it holds at least one value. In
+ * `S100BudgetError.bound` the values only fit the budget and a retry would hold no values.
+ */
 export interface S100Suggestion {
   /** Stations only: smallest power-of-two multiple of the requested step that fits the budget. */
   stepMs?: number;
@@ -88,7 +95,11 @@ export interface S100Suggestion {
   end?: number;
 }
 
-/** The request would sample more values (nodes x steps) than the budget; thrown BEFORE any sampling. */
+/**
+ * The request would sample more values (nodes x steps) than the budget; thrown BEFORE any sampling. `suggestion` holds
+ * candidates that fit the budget AND keep at least one value (checked with a probe of the sampler); a candidate that
+ * fits but would hold no value is in `bound`.
+ */
 export class S100BudgetError extends Error {
   constructor(
     readonly values: number,
@@ -96,6 +107,8 @@ export class S100BudgetError extends Error {
     readonly suggestion: S100Suggestion,
     /** The largest step count of one instance, set when it is over {@link S100_MAX_STEPS}. */
     readonly steps?: number,
+    /** Candidates that fit the budget but whose retry would hold no values (not worth offering). */
+    readonly bound?: S100Suggestion,
   ) {
     super(
       (steps !== undefined && steps > S100_MAX_STEPS
@@ -104,10 +117,44 @@ export class S100BudgetError extends Error {
         `request needs ${values} values, budget is ${budget}` +
         (suggestion.stepMs ? `; try stepMs=${suggestion.stepMs}` : '') +
         (suggestion.stride ? `; try stride=${suggestion.stride}` : '') +
-        (suggestion.end !== undefined ? `; or end=${new Date(suggestion.end).toISOString()}` : ''),
+        (suggestion.end !== undefined ? `; or end=${new Date(suggestion.end).toISOString()}` : '') +
+        boundNote(bound),
     );
     this.name = 'S100BudgetError';
   }
+}
+
+const boundNote = (b: S100Suggestion | undefined): string => {
+  const parts: string[] = [];
+  if (b?.stepMs) parts.push(`stepMs=${b.stepMs}`);
+  if (b?.stride) parts.push(`stride=${b.stride}`);
+  if (b?.end !== undefined) parts.push(`end=${new Date(b.end).toISOString()}`);
+  return parts.length ? ` (${parts.join(', ')} fits the budget but holds no values)` : '';
+};
+
+/**
+ * Split candidates into verified ones and bounds. `probe` runs the real sampler in probe mode on the retry request
+ * built from ONE candidate field and says whether it would write a value; a request error or a budget miss of the
+ * candidate counts as not verified, an abort propagates. No further candidates are searched for a failed one.
+ */
+export async function verifySuggestion(
+  raw: S100Suggestion,
+  probe: (candidate: S100Suggestion) => Promise<boolean>,
+): Promise<{ suggestion: S100Suggestion; bound?: S100Suggestion }> {
+  const suggestion: S100Suggestion = {};
+  const bound: S100Suggestion = {};
+  for (const key of ['stepMs', 'stride', 'end'] as const) {
+    const v = raw[key];
+    if (v === undefined) continue;
+    let ok = false;
+    try {
+      ok = await probe({ [key]: v });
+    } catch (e) {
+      if (!(e instanceof S100RequestError) && !(e instanceof S100BudgetError)) throw e;
+    }
+    (ok ? suggestion : bound)[key] = v;
+  }
+  return Object.keys(bound).length > 0 ? { suggestion, bound } : { suggestion };
 }
 
 export interface S100SampleRequest {
@@ -358,7 +405,7 @@ function suggest(
   plans: Plan[],
   depth?: number,
 ) {
-  // TODO(subproject 6, /s111): CodeRabbit (PR #23) on the suggestion boundaries (stride / end candidates at the budget edge); revisit with the endpoint.
+  // Planned-work bounds only; the caller verifies them with a probe (`verifySuggestion`).
   const suggestion: S100Suggestion = {};
   for (let p = 1; p <= 1 << 20; p *= 2) {
     if (p <= stride) continue;
@@ -371,8 +418,6 @@ function suggest(
   }
   // Latest end that fits at the requested stride: candidates are the slot times after `start`; the value count
   // (bracketing slots included, via plansFor) never decreases with the end, so binary search.
-  // Known limitation: this suggested shorter end is a planned-work bound (slot times of the planned series). In rare
-  // overlapping-grid cases the retry with it can still yield no values; to be handled with the /s111 endpoint (subproject 6).
   const cand = [...new Set(plans.flatMap((pl) => pl.slotIdx.map((i) => pl.series.slots[i].time)))]
     .filter((t) => t >= start && t <= end)
     .sort((a, b) => a - b);
@@ -409,6 +454,15 @@ export function abortError(): Error {
  * sampling) and `AbortError` when `opts.signal` aborts.
  */
 export async function sampleS111Grid(state: ApiState, req: S100SampleRequest, opts: S100SampleOptions = {}): Promise<S111Data> {
+  return (await sampleGrid(state, req, opts, false)) as S111Data;
+}
+
+/**
+ * The sampler. With `probe` it runs the same planning, ownership and value code but returns `true` at the first value
+ * it would write and `false` when it would write none; it allocates no answer arrays and throws a plain
+ * {@link S100BudgetError} without suggestion when the request does not fit (used by {@link verifySuggestion}).
+ */
+async function sampleGrid(state: ApiState, req: S100SampleRequest, opts: S100SampleOptions, probe: boolean): Promise<S111Data | boolean> {
   const budget = opts.budget ?? S100_DEFAULT_BUDGET;
   const yieldMs = opts.yieldMs ?? S100_DEFAULT_YIELD_MS;
   const now = opts.now ?? (() => performance.now());
@@ -460,8 +514,19 @@ export async function sampleS111Grid(state: ApiState, req: S100SampleRequest, op
     );
   const total = valuesOf(plans);
   // Plan-wide step cap on purpose (see `fits`): >= every per-file instance emitted, so the writer limit holds; conservative.
-  if (total > budget || stepsOf(plans) > S100_MAX_STEPS)
-    throw new S100BudgetError(total, budget, suggest(layers, box, stride, start, end, budget, plans, wantDepth), stepsOf(plans));
+  if (total > budget || stepsOf(plans) > S100_MAX_STEPS) {
+    if (probe) throw new S100BudgetError(total, budget, {}, stepsOf(plans));
+    const raw = suggest(layers, box, stride, start, end, budget, plans, wantDepth);
+    const probeWith = (c: S100Suggestion): Promise<boolean> =>
+      sampleGrid(
+        state,
+        { ...req, stride: c.stride ?? stride, end: c.end ?? end },
+        { budget, yieldMs: opts.yieldMs, signal: opts.signal, now: opts.now },
+        true,
+      ) as Promise<boolean>;
+    const { suggestion, bound } = await verifySuggestion(raw, probeWith);
+    throw new S100BudgetError(total, budget, suggestion, stepsOf(plans), bound);
+  }
 
   const counters: S100SampleCounters = opts.counters ?? { claims: 0, layerProbes: 0, samples: 0, nodes: 0, values: 0, claimPasses: 0 };
   Object.assign(counters, { claims: 0, layerProbes: 0, samples: 0, nodes: 0, values: 0, claimPasses: 0 });
@@ -568,8 +633,8 @@ export async function sampleS111Grid(state: ApiState, req: S100SampleRequest, op
     }
     const groups = new Map<string, Group>();
     // ONE buffer per quantity (views per step): big buffers are returned to the OS when freed, many small ones are not.
-    const allSp = new Float32Array(nodes * plan.slotIdx.length).fill(NaN);
-    const allDi = new Float32Array(nodes * plan.slotIdx.length).fill(NaN);
+    const allSp = new Float32Array(probe ? 0 : nodes * plan.slotIdx.length).fill(NaN);
+    const allDi = new Float32Array(probe ? 0 : nodes * plan.slotIdx.length).fill(NaN);
     let stepNo = 0;
     for (const si of plan.slotIdx) {
       let slotAny = false;
@@ -597,6 +662,7 @@ export async function sampleS111Grid(state: ApiState, req: S100SampleRequest, op
           const u = slot.u[idx];
           const v = slot.v[idx];
           if (Number.isNaN(u) || Number.isNaN(v)) continue;
+          if (probe) return true;
           const ms = Math.hypot(u, v);
           sp[n] = ms / KNOTS_TO_MS;
           di[n] = ms > 1e-6 ? (((Math.atan2(u, v) * RAD2DEG) % 360) + 360) % 360 : 0;
@@ -644,6 +710,7 @@ export async function sampleS111Grid(state: ApiState, req: S100SampleRequest, op
     }
   }
 
+  if (probe) return false;
   if (instances.length === 0) throw new S100RequestError('no GRIB values inside the requested box and window');
   counters.claims = ctx.counters.claims;
   counters.layerProbes = ctx.counters.layerProbes;

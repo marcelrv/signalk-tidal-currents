@@ -160,7 +160,9 @@ stride?, depth?}, {budget?, yieldMs?, signal?, now?, counters?})` → `S111Data`
   step. Land (`gribSeriesDefinedAt` false / NaN in the slot) is never filled
   from a station. `source=<id>` ignores higher-priority sources. Budget
   (nodes × steps) fails with `S100BudgetError` before sampling, with a stride /
-  window suggestion; yields via `setImmediate` between steps, aborts with
+  window `suggestion`, each value verified by a probe run of the same sampler
+  (first written value => true; a candidate that fits but would hold no values
+  goes to `bound` instead); yields via `setImmediate` between steps, aborts with
   `AbortError`.
 - `src/s100SampleStations.ts` — `sampleS111Stations(state, {box, start, end,
 stepMs?, source?}, opts)` → `S111Data` with `layout: 'stations'` (4b): one
@@ -174,7 +176,8 @@ stepMs?, source?}, opts)` → `S111Data` with `layout: 'stations'` (4b): one
   (time-outer, `utcefSampleAt` / `currentSampleAt`, never `resolveAt`); legacy
   speed is the magnitude and the flood/ebb direction, as `/grid?stations=1`.
   Budget = stations × steps (`S100BudgetError` suggests a power-of-two `stepMs`
-  multiple and/or an earlier `end`). UTCEF `metadata.grid` datasets (router-data#29)
+  multiple and/or an earlier `end`, probe-verified like the grid ones,
+  else in `bound`). UTCEF `metadata.grid` datasets (router-data#29)
   are not handled yet.
 - `src/s100Writer.ts` + `src/s100WriterChild.ts` (+ `s100WriterProtocol.ts`:
   message types, file names, segment order; importable without running the

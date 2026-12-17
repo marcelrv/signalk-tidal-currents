@@ -458,3 +458,43 @@ test('start and end beyond the Date range are refused (stations and grid)', asyn
   await assert.rejects(sampleS111Stations(state, { box: bx, start: T0, end: 8_640_000_000_001_000 }), S100RequestError);
   await assert.rejects(sampleS111Grid(state, { box: bx, start: T0, end: 8_640_000_000_001_000 }), S100RequestError);
 });
+
+test('budget: a step or end whose times leave every station shadowed is a bound; one that reaches a value stays a suggestion', async () => {
+  // A GRIB (hours 0..3, +30 min slack) owns all three stations up to 3.5 h; the UTCEF stations are valued after that.
+  const hours = [0, 1, 2, 3];
+  const grib = createGribSource(
+    gribDirOf({ 'g.grb2': hours.flatMap((h) => uvFields(52.9, 4.9, 0.1, 7, { u: 0.5, v: 0.2, forecastHours: h })) }),
+    0,
+  );
+  const state = utcefState({ 'u.utcef': SPECS }, { grib });
+  state.datasetRank = () => [
+    { id: 'G', type: 'grib2', files: ['g.grb2'] },
+    { id: 'U', type: 'utcef', files: ['u.utcef'] },
+  ];
+  const bx = box('4.9,52.9,5.5,53.5');
+  const errOf = async (req: Parameters<typeof sampleS111Stations>[1], budget: number): Promise<S100BudgetError> => {
+    const e = await sampleS111Stations(state, req, { budget }).then(
+      () => undefined,
+      (x: unknown) => x,
+    );
+    assert.ok(e instanceof S100BudgetError, String(e));
+    return e;
+  };
+  // 37 steps x 3 = 111 > 30. End at 90 min: all shadowed. Step 40 min reaches 4 h: valued.
+  const wide = await errOf({ box: bx, start: T0, end: T0 + 6 * HOUR, stepMs: 600_000 }, 30);
+  assert.equal(wide.suggestion.stepMs, 2_400_000);
+  assert.equal(wide.bound?.end, T0 + 90 * 60_000);
+  assert.equal(wide.suggestion.end, undefined);
+  assert.match(wide.message, /fits the budget but holds no values/);
+  const ok = await sampleS111Stations(state, { box: bx, start: T0, end: T0 + 6 * HOUR, stepMs: wide.suggestion.stepMs }, { budget: 30 });
+  assert.ok(ok.values[0].speeds.some((s) => Array.from(s).some((x) => !Number.isNaN(x))));
+  await assert.rejects(
+    sampleS111Stations(state, { box: bx, start: T0, end: wide.bound!.end!, stepMs: 600_000 }, { budget: 30 }),
+    S100RequestError,
+  );
+  // A window inside the shadow: both the coarser step and the earlier end hold no values.
+  const inside = await errOf({ box: bx, start: T0, end: T0 + 3 * HOUR, stepMs: 600_000 }, 20);
+  assert.equal(inside.suggestion.stepMs, undefined);
+  assert.equal(inside.bound?.stepMs, 2_400_000);
+  assert.equal(inside.bound?.end, T0 + 50 * 60_000);
+});
