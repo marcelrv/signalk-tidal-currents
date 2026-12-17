@@ -49,7 +49,7 @@ export interface AnswerPool {
 export interface AnswerPoolOptions {
   /** Drop the slab this long after the last release (default 60 000). */
   idleMs?: number;
-  /** Slab size in floats (default {@link S100_ANSWER_SLAB_FLOATS}); tests only. */
+  /** @internal Slab size in floats (default {@link S100_ANSWER_SLAB_FLOATS}); tests only. */
   slabFloats?: number;
   /** Timer factory, for tests (default `setTimeout` + `unref`). */
   schedule?: (fn: () => void, ms: number) => { cancel(): void };
@@ -93,17 +93,21 @@ export function createAnswerPool(opts: AnswerPoolOptions = {}): AnswerPool {
       let mySlab: Float32Array | null = slab;
       let offset = 0;
       let done = false;
+      let slabTried = false;
       return {
         alloc(n: number): Float32Array {
           if (done) throw new Error('answer pool: lease released');
           if (n === 0) return EMPTY;
-          if (!mySlab && !slab) {
+          // Create the slab at most once per lease, and only for a request that fits it (an oversized one goes
+          // standalone without allocating the slab). `slab` is null here only when `mySlab` is, as no other pooled
+          // lease can create it meanwhile.
+          if (!mySlab && !slabTried && n <= slabFloats) {
+            slabTried = true;
             try {
-              slab = new Float32Array(slabFloats);
+              slab = mySlab = new Float32Array(slabFloats);
             } catch {
-              slab = null; // out of memory: plain allocation for this one
+              // out of memory: plain allocation for the rest of this lease
             }
-            mySlab = slab;
           }
           if (mySlab && offset + n <= mySlab.length) {
             const out = mySlab.subarray(offset, offset + n);

@@ -93,8 +93,10 @@ export type S100Instance = InstanceBase & ({ grid: S100Grid; stations?: undefine
  * message or a pipe: that raises glibc's mmap threshold or leaves a high-water
  * mark, and the freed memory then stays in the plugin's heap (see
  * docs/s100-bench.md, "Writer").
+ *
+ * When the sampler got an `alloc` from an answer pool (`s100Pool.ts`), the step arrays are views into pooled memory
+ * and become invalid once the lease is released.
  */
-/** (When the sampler got an `alloc` from an answer pool, these arrays are views into pooled memory and are invalid once the lease is released.) */
 export interface S111InstanceValues {
   /** Knots, >= 0. */
   speeds: Float32Array[];

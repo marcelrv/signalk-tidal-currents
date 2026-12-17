@@ -145,3 +145,33 @@ test('idle: the drop fires after idleMs, a new lease cancels it, no timer before
   assert.equal(pool.stats().capacity, 16, 'allocated afresh, lazily');
   lease.release();
 });
+
+test('an oversized first alloc goes standalone without creating the slab; a later fitting one creates it', () => {
+  const s = fakeScheduler();
+  const pool = createAnswerPool({ slabFloats: 64, schedule: s.schedule });
+  const lease = pool.lease();
+  const big = lease.alloc(65);
+  assert.equal(big.length, 65);
+  assert.ok(allNaN(big));
+  assert.equal(pool.stats().capacity, 0);
+  assert.equal(pool.stats().standaloneAllocs, 1);
+  lease.alloc(10);
+  assert.equal(pool.stats().capacity, 64);
+  lease.release();
+});
+
+test('a failed slab allocation is tried once per lease and again on the next lease', () => {
+  const s = fakeScheduler();
+  const pool = createAnswerPool({ slabFloats: 2 ** 53, schedule: s.schedule }); // not allocatable: RangeError
+  let lease = pool.lease();
+  assert.ok(allNaN(lease.alloc(8)));
+  assert.ok(allNaN(lease.alloc(8)));
+  assert.equal(pool.stats().capacity, 0);
+  assert.equal(pool.stats().standaloneAllocs, 2);
+  lease.release();
+  assert.equal(s.timers.length, 0, 'no slab, no idle timer');
+  lease = pool.lease();
+  assert.ok(allNaN(lease.alloc(8)));
+  assert.equal(pool.stats().standaloneAllocs, 3);
+  lease.release();
+});
