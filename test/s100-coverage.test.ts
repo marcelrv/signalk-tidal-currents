@@ -1894,8 +1894,9 @@ test('coverage: a UTCEF file two stack datasets share is listed for both, and ea
 
 test('plugin: a null or malformed manifest entry does not break /coverage (200, the well-formed installs still count)', async () => {
   const dataDir = fs.mkdtempSync(path.join(ROOT, 'plugin-badmanifest-'));
-  const g = gribDirOf({ 'a.grb2': A() });
+  const g = gribDirOf({ 'a.grb2': A(), 'b.grb2': A() });
   fs.copyFileSync(path.join(g, 'a.grb2'), path.join(dataDir, 'a.grb2'));
+  fs.copyFileSync(path.join(g, 'b.grb2'), path.join(dataDir, 'b.grb2'));
   fs.writeFileSync(
     path.join(dataDir, 'install-manifest.json'),
     JSON.stringify({
@@ -1905,6 +1906,7 @@ test('plugin: a null or malformed manifest entry does not break /coverage (200, 
         { nonsense: true },
         { id: 'noFiles' },
         { id: 7, files: ['a.grb2'] },
+        { id: 'noType', files: ['b.grb2'] }, // no type: must not swallow b.grb2 (the file gets its orphan entry)
         { id: 'good', type: 'grib2', files: ['a.grb2'], cycle: '2026010100' },
       ],
     }),
@@ -1932,7 +1934,7 @@ test('plugin: a null or malformed manifest entry does not break /coverage (200, 
     assert.equal(r.code, 200, JSON.stringify(r.body));
     assert.deepEqual(
       r.body.sources.map((x: any) => x.id),
-      ['good'],
+      ['good', 'orphan:grib:b.grb2'],
     );
   } finally {
     plugin.stop();

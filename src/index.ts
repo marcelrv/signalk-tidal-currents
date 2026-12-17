@@ -88,7 +88,13 @@ const DEFAULTS: Config = {
 /** Manifest installs that have the fields the readers rely on (the file is hand-editable: a null or half-written entry is skipped, not a 500). */
 function wellFormedInstalls(manifestPath: string): ManifestInstall[] {
   return readManifest(manifestPath).installs.filter(
-    (i) => !!i && typeof i.id === 'string' && Array.isArray(i.files) && i.files.every((f) => typeof f === 'string' && f.length > 0),
+    (i) =>
+      !!i &&
+      typeof i.id === 'string' &&
+      typeof i.type === 'string' &&
+      i.type.length > 0 &&
+      Array.isArray(i.files) &&
+      i.files.every((f) => typeof f === 'string' && f.length > 0),
   );
 }
 
@@ -833,7 +839,7 @@ const s100OpenApi = {
           'is loaded, so a deeper entry lacks the times at which a shallower level exists (known limitation). ' +
           '`files[]` says how the sources split into files: S-111 by layout (grid, stations) and depth, S-104 by vertical datum; ' +
           'a source that cannot be served (`s104Eligible: false`) is in no file. Data coding format: 2 = regular grid, 1 = fixed stations. ' +
-          'Manager actions (download, delete, priority change) show at once. A file replaced outside the manager is picked up when the loader re-reads it (the GRIB/UTCEF sources re-stat their directory about every 60 s), and in that window a source ETag may change before the body does. The ETag contract is the body `etag`; the route sets no HTTP ETag or conditional handling itself, but the host\'s HTTP layer (Express) may add its own weak HTTP ETag and answer 304 to If-None-Match, which clients should not rely on. ' +
+          "Manager actions (download, delete, priority change) show at once. A file replaced outside the manager is picked up when the loader re-reads it (the GRIB/UTCEF sources re-stat their directory about every 60 s), and in that window a source ETag may change before the body does. The ETag contract is the body `etag`; the route sets no HTTP ETag or conditional handling itself, but the host's HTTP layer (Express) may add its own weak HTTP ETag and answer 304 to If-None-Match, which clients should not rely on. " +
           'Also available in process: `coverage(bbox, { quantity })` on the separate `tidalCurrentsS100` PropertyValue (`apiVersion` 1), with the same JSON. ' +
           'Registered on `/plugins/signalk-tidal-currents` only, not on `/signalk/v2/api/currents`. ' +
           'With data loaded, a box without sources answers 200 with empty `files` and `sources`.\n\n' +
