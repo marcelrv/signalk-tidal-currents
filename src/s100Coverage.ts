@@ -54,7 +54,7 @@ import { isVectorCapable } from './predict.js';
 import { CtxLayer, ResolveCtx, stationReachKm } from './resolve.js';
 import { S100_DEFAULT_BUDGET, S100_MAX_STEPS, gridHasValueInBox, gridNodesInBox } from './s100Sample.js';
 import { S100_DEFAULT_STEP_MS, ranksIn } from './s100SampleStations.js';
-import { LEGACY_HARMONIC_ID } from './s100Types.js';
+import { legacyHarmonicLabel } from './s100Types.js';
 import { waterLevelEligibility } from './waterLevelDatum.js';
 
 /** Version of the `/coverage` body shape; part of the top-level ETag so an upgrade that changes the body changes it. */
@@ -417,7 +417,9 @@ function currentSources(state: ApiState, ctx: ResolveCtx, box: BboxWrap): Source
   const order: Array<() => void> = [];
   const subsetOf = new Map<string, GridSeries[]>();
   for (const layer of ctx.layers) {
-    if (unselectable(layer.datasetId)) continue;
+    // A reserved-id harmonic layer is still the one legacy source (the resolver keeps only the first harmonic layer): it is
+    // listed under the label the sampler uses (legacyHarmonicLabel), not under the reserved id.
+    if (layer.type !== 'harmonic' && unselectable(layer.datasetId)) continue;
     if (layer.type === 'grib2') {
       const full = fullOf(layer);
       for (const series of full.series ?? []) {
@@ -474,8 +476,8 @@ function currentSources(state: ApiState, ctx: ResolveCtx, box: BboxWrap): Source
       }
     } else if (ctx.harmonics && ctx.legacyIndex) {
       // Legacy harmonic stations (one source: the legacy data has no per-file provenance).
-      const owner = layer.datasetId !== undefined ? layer : ctx.snapshot.find((l) => l.stack && l.type === 'harmonic');
-      const id = layer.datasetId ?? owner?.datasetId ?? LEGACY_HARMONIC_ID;
+      const id = layer.datasetId !== undefined && !unselectable(layer.datasetId) ? layer.datasetId : legacyHarmonicLabel(ctx.snapshot);
+      const owner = layer.datasetId === id ? layer : ctx.snapshot.find((l) => l.datasetId === id && l.stack && l.type === 'harmonic');
       if (seen.has(id)) continue;
       seen.add(id);
       order.push(() => {

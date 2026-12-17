@@ -17,11 +17,29 @@
  * format is a container attribute in S-100 Part 10c).
  */
 
+import { RESERVED_SOURCE_ID } from './catalogTypes.js';
+
 /**
  * Dataset id of the legacy (OpenCPN/XTide) harmonic stations when the stack has no harmonic entry: the one id
  * `/coverage` lists and the station sampler labels (and accepts as `source=`) them with.
  */
 export const LEGACY_HARMONIC_ID = 'legacy:harmonic';
+
+/**
+ * The id the legacy harmonic stations are labelled with: the first stack harmonic entry's dataset id, unless it is
+ * a reserved one (an old manifest's `merged`, `grib:...`; `orphan:` ids are the plugin's own and stay), else
+ * `legacy:harmonic`. Shared by /coverage and the sampler so both agree.
+ */
+export function legacyHarmonicLabel(snapshot: ReadonlyArray<{ stack?: unknown; type?: string; datasetId?: string }>): string {
+  const id = snapshot.find(
+    (l) =>
+      l.stack &&
+      l.type === 'harmonic' &&
+      l.datasetId !== undefined &&
+      !(RESERVED_SOURCE_ID.test(l.datasetId) && !l.datasetId.startsWith('orphan:')),
+  )?.datasetId;
+  return id ?? LEGACY_HARMONIC_ID;
+}
 
 /** S-100 Part 10c `dataDynamicity` values used here. */
 export const S100Dynamicity = {

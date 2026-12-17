@@ -55,7 +55,7 @@ import {
   MAX_EPOCH_MS,
   abortError,
 } from './s100Sample.js';
-import { LEGACY_HARMONIC_ID, S100Dynamicity, S100Instance, S111Data, S111InstanceValues } from './s100Types.js';
+import { LEGACY_HARMONIC_ID, legacyHarmonicLabel, S100Dynamicity, S100Instance, S111Data, S111InstanceValues } from './s100Types.js';
 import { UtcefCurrentStation, utcefSampleAt } from './utcef.js';
 import type { IdxStation } from './harmonics.js';
 
@@ -208,7 +208,7 @@ export async function sampleS111Stations(state: ApiState, req: S100StationReques
     const index = ctx.legacyIndex!.index;
     const ranks = ranksIn(index, box).filter((r) => isVectorCapable(index.items[r]));
     if (ranks.length > 0) {
-      const datasetId = explicit ? source : (ctx.snapshot.find((l) => l.stack && l.type === 'harmonic')?.datasetId ?? LEGACY_HARMONIC_ID);
+      const datasetId = explicit ? source : legacyHarmonicLabel(ctx.snapshot);
       groups.push({ datasetId, kind: 'station', ranks, items: index.items });
     }
   }

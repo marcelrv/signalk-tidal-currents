@@ -37,7 +37,7 @@ import {
 import { S100RequestError, sampleS111Grid } from '../dist/s100Sample.js';
 import { S100SampleCounters } from '../dist/s100Sample.js';
 import { S100StationCounters, sampleS111Stations } from '../dist/s100SampleStations.js';
-import { LEGACY_HARMONIC_ID } from '../dist/s100Types.js';
+import { LEGACY_HARMONIC_ID, legacyHarmonicLabel } from '../dist/s100Types.js';
 import { createUtcefSource } from '../dist/utcef.js';
 import { encodeGrib2File } from './grib2-testutil.js';
 import { HOUR, ROOT, T0, UtcefStationSpec, gribDirOf, uvFields, writeUtcefDir } from './grid-testutil.js';
@@ -1954,6 +1954,26 @@ test('coverage: a stack dataset with a reserved id (merged) is not listed; the o
   const got = ids(await cover(state, W));
   assert.ok(!got.includes('merged'), got.join());
   assert.ok(got.includes('OK'));
+});
+
+test('coverage: a reserved-id harmonic stack entry does not label the legacy stations; both samplers agree', async () => {
+  const state = stateOf({
+    grib: { 'a.grb2': A() },
+    legacy: true,
+    stack: [{ id: 'merged', type: 'harmonic', files: [] }],
+  });
+  const c = await cover(state, '5,53,5.5,53.5');
+  assert.ok(ids(c).includes(LEGACY_HARMONIC_ID) && !ids(c).includes('merged'), ids(c).join());
+  assert.equal(sourceOf(c, LEGACY_HARMONIC_ID).kind, 'harmonicPrediction');
+  assert.equal(legacyHarmonicLabel([{ stack: true, type: 'harmonic', datasetId: 'merged' }]), LEGACY_HARMONIC_ID);
+  assert.equal(
+    legacyHarmonicLabel([
+      { stack: true, type: 'harmonic', datasetId: 'grib:x' },
+      { stack: true, type: 'harmonic', datasetId: 'H' },
+    ]),
+    'H',
+  );
+  assert.equal(legacyHarmonicLabel([{ stack: true, type: 'harmonic', datasetId: 'orphan:h' }]), 'orphan:h');
 });
 
 test('coverage: the top-level ETag follows the dataset priority even when only one dataset has data in the box', async () => {
