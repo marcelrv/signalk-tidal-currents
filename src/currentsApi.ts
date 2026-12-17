@@ -88,11 +88,12 @@ export function invoke(
         return res;
       },
       json(body) {
-        answered = true;
         // Through JSON, like the HTTP response: undefined-valued keys vanish,
         // NaN becomes null, and the caller never holds references into the
         // plugin's own state.
         const wire: unknown = body === undefined ? undefined : JSON.parse(JSON.stringify(body));
+        // Only a successful serialization counts as an answer: a handler that swallows the throw must still hit the 500 guard.
+        answered = true;
         if (status >= 400) reject(new CurrentsApiError(status, wire));
         else resolve(wire);
       },

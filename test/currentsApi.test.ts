@@ -194,6 +194,20 @@ test('currentsApi: a handler that returns without a response rejects instead of 
   assert.equal(err.status, 500);
 });
 
+test('currentsApi: an async handler whose unserializable first res.json is swallowed rejects 500 instead of hanging', async () => {
+  const handler = async (_s: ApiState, _r: unknown, res: { json(b: unknown): unknown }) => {
+    try {
+      res.json({ big: 1n });
+    } catch {
+      /* swallowed: nothing answered */
+    }
+  };
+  const err = await rejection(invoke(handler as never, { data: null, error: null }, {}, {}));
+  assert.equal(err.status, 500);
+  const ok = await invoke(async (_s, _r, res) => res.json({ a: 1 }), { data: null, error: null }, {}, {});
+  assert.deepEqual(ok, { a: 1 });
+});
+
 test('currentsApi: running but without station data, every call rejects 503 like the routes', async () => {
   const empty: ApiState = { data: null, error: 'no harmonics pair' };
   const http = httpApi(empty);
