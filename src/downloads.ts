@@ -456,16 +456,28 @@ function publishStaged(staged: StagedFile[]): void {
   for (const f of staged) fs.renameSync(f.part, f.target);
 }
 
-/** Best-effort unlink of a superseded file from a previous install: only if its real parent stays inside the real data dir. */
+/**
+ * Best-effort unlink of a superseded file from a previous install: only if its real parent stays inside the real
+ * type folder (the first segment of `relName`: grib/, waterlevel/, ...), the same rule `prepareTarget` writes by.
+ * That folder may itself be a symlink to other storage; a link inside it that leads out is still refused.
+ */
 function unlinkSuperseded(dataDir: string, relName: string): void {
   try {
     const target = path.resolve(dataDir, relName);
-    const root = fs.realpathSync(dataDir);
+    const typeDir = relName.split('/')[0];
+    const root = fs.realpathSync(path.resolve(dataDir, typeDir));
     const parent = fs.realpathSync(path.dirname(target));
     if (parent !== root && !parent.startsWith(root + path.sep)) return;
     fs.unlinkSync(target);
   } catch {
     /* best effort — already gone, or a permissions issue; not fatal */
+  }
+}
+
+/** Cancels every queued and active job of `engine` (a stopped plugin's engine must not keep committing installs). */
+export function cancelAllJobs(engine: Pick<DownloadEngine, 'list' | 'cancel'>): void {
+  for (const job of engine.list()) {
+    if (job.state === 'queued' || job.state === 'active') engine.cancel(job.id);
   }
 }
 

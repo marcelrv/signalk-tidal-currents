@@ -28,7 +28,7 @@ import { registerRoutes, resolveVector, resolvedStationName, ApiState, RouterLik
 import { CURRENTS_API_PROPERTY, createCurrentsApi } from './currentsApi.js';
 import { AUTO_DOWNLOAD_CHOICES, AutoDownloadController, createAutoDownloadScheduler } from './autoDownload.js';
 import { createCatalogClient } from './catalog.js';
-import { createDownloadEngine } from './downloads.js';
+import { DownloadEngine, cancelAllJobs, createDownloadEngine } from './downloads.js';
 import { GRIB_EXT_RE, createGribSource, gribSlotCount } from './gribcurrents.js';
 import { HarmonicsData, findHarmonicFiles, loadHarmonicsDir } from './harmonics.js';
 import { ManagerReadRouterLike, ManagerRouterLike, ManagerState, registerManagerRoutes } from './managerApi.js';
@@ -130,6 +130,7 @@ function pluginConstructor(app: any) {
   let catalogRefreshTimer: ReturnType<typeof setInterval> | null = null;
   let autoDownload: AutoDownloadController | null = null;
   let unsubscribeAnyDone: (() => void) | null = null;
+  let activeEngine: DownloadEngine | null = null;
   const state: ApiState = { data: null, error: 'not started' };
   let mountedV2 = false;
   let deltaPublished = false;
@@ -323,6 +324,7 @@ function pluginConstructor(app: any) {
       });
       mgr.catalog = catalogClient;
       mgr.downloads = downloadEngine;
+      activeEngine = downloadEngine;
       mgr.diskBudget = createDiskBudget(dataDir, downloadEngine);
       mgr.manifestPath = manifestPath;
 
@@ -602,6 +604,10 @@ function pluginConstructor(app: any) {
       running = false;
       unsubscribeAnyDone?.();
       unsubscribeAnyDone = null;
+      // The old engine must not keep running: a job finishing after a restart would commit without the
+      // completion handler (datumDeps, grid request, undecline) that was just removed.
+      if (activeEngine) cancelAllJobs(activeEngine);
+      activeEngine = null;
       // A manager delete after stop must not refresh the status over 'Stopped'.
       mgr.onDataChanged = undefined;
       if (timer) {

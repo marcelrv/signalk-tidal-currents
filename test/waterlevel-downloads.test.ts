@@ -11,7 +11,7 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 
 import { computeInstallStatus } from '../dist/datasetStatus.js';
-import { createDownloadEngine, selectorsOverlap, separationDirName, DownloadEngine } from '../dist/downloads.js';
+import { cancelAllJobs, createDownloadEngine, selectorsOverlap, separationDirName, DownloadEngine } from '../dist/downloads.js';
 import { installStillNeeded } from '../dist/waterLevelCompanions.js';
 import { ManifestInstall, readManifest, upsertInstall, writeManifestAtomic } from '../dist/manifest.js';
 import { listDataFilesRecursive } from '../dist/utcef.js';
@@ -640,4 +640,58 @@ test('refresh cleanup refuses to unlink a superseded file whose parent symlink p
     assert.equal((await finish(s.engine, j.id)).state, 'done');
     assert.ok(fs.existsSync(path.join(outside, 'victim.grb2')), 'file outside dataDir must not be unlinked');
   });
+});
+
+test('superseded files are removed from a type folder that is itself a symlink to other storage', async () => {
+  await withServer(async (baseUrl) => {
+    const s = setup(baseUrl);
+    const storage = fs.mkdtempSync(path.join(os.tmpdir(), 'signalk-tidal-storage-'));
+    try {
+      fs.symlinkSync(storage, path.join(s.root, 'waterlevel'), 'dir');
+    } catch {
+      return; // no symlinks here
+    }
+    fs.mkdirSync(path.join(storage, 'A'), { recursive: true });
+    const old = 'waterlevel/A/old-cycle.grb2';
+    fs.writeFileSync(path.join(s.root, old), 'old');
+    writeManifestAtomic(s.manifestPath, {
+      manifest_version: 1,
+      installs: [
+        {
+          id: 'cur-wl:A:forecast',
+          catalogSourceId: 'cur-wl',
+          type: 'grib2-waterlevel',
+          regionId: 'A',
+          fileType: 'forecast',
+          files: [old],
+          size_bytes: 3,
+          downloaded_at: '2026-01-01T00:00:00Z',
+          cycle: '2026-01-01T00:00:00Z',
+          origin: 'user',
+        },
+      ],
+    });
+    const j = s.engine.start('cur-wl', { region_id: 'A' }, { refresh: true });
+    assert.equal((await finish(s.engine, j.id)).state, 'done');
+    assert.ok(!fs.existsSync(path.join(storage, 'A', 'old-cycle.grb2')), 'the old cycle is gone');
+    const [i] = readManifest(s.manifestPath).installs;
+    assert.ok(i.files.length > 0 && i.files.every((f) => fs.existsSync(path.join(s.root, f))));
+  });
+});
+
+test('cancelAllJobs cancels queued and active jobs, which then commit nothing', async () => {
+  const slow = http.createServer((_req, res) => setTimeout(() => (res.writeHead(200), res.end('x')), 300));
+  await new Promise<void>((r) => slow.listen(0, '127.0.0.1', r));
+  try {
+    const s = setup(`http://127.0.0.1:${(slow.address() as { port: number }).port}`);
+    const a = s.engine.start('cur-wl', { region_id: 'A' });
+    const b = s.engine.start('cur-wl', { region_id: 'B' });
+    cancelAllJobs(s.engine);
+    await new Promise((r) => setTimeout(r, 500));
+    assert.equal(s.engine.get(a.id)!.state, 'error');
+    assert.equal(s.engine.get(b.id)!.error, 'cancelled');
+    assert.deepEqual(readManifest(s.manifestPath).installs, []);
+  } finally {
+    slow.close();
+  }
 });

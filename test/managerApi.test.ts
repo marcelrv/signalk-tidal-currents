@@ -1652,12 +1652,15 @@ test('orphan paths: Waterlevel/ gets the water-level rules; the tracked file is 
   assert.equal((await del('orphan:harmonic:WATERLEVEL/x.grb2')).statusCode, 400);
   const tracked = path.join(h.dataDir, 'waterlevel/datum/B_native_to_lat.grb2');
   // An alias (hard link) of the tracked file stays protected.
+  let linked = true;
   try {
     fs.linkSync(tracked, path.join(h.dataDir, 'waterlevel/alias.grb2'));
+  } catch {
+    linked = false; // no hard links here: the alias check is skipped, the rest still runs
+  }
+  if (linked) {
     assert.equal((await del('orphan:waterlevel:waterlevel/alias.grb2')).statusCode, 409);
     assert.ok(fs.existsSync(path.join(h.dataDir, 'waterlevel/alias.grb2')));
-  } catch {
-    /* no hard links here */
   }
   // A distinct file that only differs in case is an ordinary orphan on a case-sensitive file system.
   const lowerPath = path.join(h.dataDir, 'waterlevel/datum/b_native_to_lat.grb2');
