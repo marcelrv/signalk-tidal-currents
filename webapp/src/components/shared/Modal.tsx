@@ -22,7 +22,7 @@ export function Modal({ title, onClose, children }: { title: string; onClose: ()
         className="flex max-h-[85dvh] w-full max-w-lg flex-col rounded-t-2xl border border-border-strong bg-surface shadow-2xl sm:rounded-2xl"
         onClick={(e) => e.stopPropagation()}
       >
-        <div className="mx-auto mt-2 h-1 w-9 shrink-0 rounded-full bg-border sm:hidden" aria-hidden />
+        <div className="mx-auto mt-2 h-1 w-9 shrink-0 rounded-full bg-border-strong sm:hidden" aria-hidden />
         <div className="flex shrink-0 items-center justify-between gap-3 px-4 pt-2 sm:pt-3">
           <h2 className="min-w-0 truncate text-base font-semibold">{title}</h2>
           <button

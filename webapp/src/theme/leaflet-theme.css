@@ -20,7 +20,9 @@
  * controls, attribution bar, and popups — verified directly in
  * node_modules/leaflet/dist/leaflet.css (`.leaflet-bar a { background-color:
  * #fff }`, `.leaflet-control-attribution { background: #fff }`,
- * `.leaflet-popup-content-wrapper, .leaflet-popup-tip { background: white }`).
+ * `.leaflet-popup-content-wrapper, .leaflet-popup-tip { background: white }`,
+ * `.leaflet-tooltip { background-color: #fff; border: 1px solid #fff }` plus
+ * white arrows).
  * None of it reacts to data-theme, so without this override, dark/red modes
  * get bright-white UI chrome floating on top of an otherwise dark/all-red
  * map — a real PRD §4 violation ("Red mode uses shades of red/black/white
@@ -42,4 +44,29 @@
 [data-theme='dark'] .leaflet-control-attribution a,
 [data-theme='red'] .leaflet-control-attribution a {
   color: var(--color-accent);
+}
+
+/* Tooltips (SourceMap bindTooltip): surface fill, strong edge, matching arrow. */
+[data-theme='dark'] .leaflet-tooltip,
+[data-theme='red'] .leaflet-tooltip {
+  background-color: var(--color-surface);
+  color: var(--color-fg);
+  border-color: var(--color-border-strong);
+}
+
+[data-theme='dark'] .leaflet-tooltip-top:before,
+[data-theme='red'] .leaflet-tooltip-top:before {
+  border-top-color: var(--color-border-strong);
+}
+[data-theme='dark'] .leaflet-tooltip-bottom:before,
+[data-theme='red'] .leaflet-tooltip-bottom:before {
+  border-bottom-color: var(--color-border-strong);
+}
+[data-theme='dark'] .leaflet-tooltip-left:before,
+[data-theme='red'] .leaflet-tooltip-left:before {
+  border-left-color: var(--color-border-strong);
+}
+[data-theme='dark'] .leaflet-tooltip-right:before,
+[data-theme='red'] .leaflet-tooltip-right:before {
+  border-right-color: var(--color-border-strong);
 }

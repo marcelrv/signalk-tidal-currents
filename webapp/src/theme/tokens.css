@@ -13,10 +13,14 @@
  * dark page, where a black shadow is invisible.
  *
  * `--color-scrim` is a token so components don't hardcode colors (PRD §4).
+ * Black is an allowed neutral in red mode, so a black scrim is fine there.
  * Dark and red use a stronger scrim because 50% black barely dims an
  * already-dark page.
+ *
+ * `color-scheme` makes native controls (select, scrollbars) follow the theme.
  */
 :root[data-theme='day'] {
+  color-scheme: light;
   --color-bg: #f5f7fa;
   --color-surface: #ffffff;
   --color-surface-2: #edf1f6;
@@ -32,6 +36,7 @@
 }
 
 :root[data-theme='dark'] {
+  color-scheme: dark;
   --color-bg: #0b1220;
   --color-surface: #131c2e;
   --color-surface-2: #1b2740;
@@ -47,6 +52,7 @@
 }
 
 :root[data-theme='red'] {
+  color-scheme: dark;
   --color-bg: #0a0000;
   --color-surface: #1a0000;
   --color-surface-2: #260505;
