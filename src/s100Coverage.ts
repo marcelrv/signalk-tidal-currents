@@ -416,33 +416,11 @@ function currentSources(state: ApiState, ctx: ResolveCtx, box: BboxWrap): Source
 
   const order: Array<() => void> = [];
   const ownOf = new Map<string, GridSeries | undefined>();
-  /**
-   * The series of one file on one grid, as `gribSubsetSeries` would build it (same per-time dedup, same order) but
-   * sharing the grid's canonical cell mask instead of rebuilding a grid-wide one per file. The coverage path reads
-   * the mask only as the `gridHasValueInBox` pre-filter (bit 0, a superset over every slot), so the canonical one is
-   * exact enough; extents and node counts come from `grid`. Memoised per (file, grid) for this request.
-   */
+  /** `gribFileSeries` memoised per (file, grid) for this request. */
   const ownSeries = (data: GribCurrentsData, file: string, grid: GridSeries['grid']): GridSeries | undefined => {
     const key = `${file}\0${data.series.findIndex((c) => c.grid === grid)}`;
-    if (ownOf.has(key)) return ownOf.get(key);
-    let own: GridSeries | undefined;
-    const canon = data.series.find((c) => c.grid === grid);
-    const raw = canon ? canon.raw.filter((slot) => slot.file === file) : [];
-    if (canon && raw.length > 0) {
-      if (raw.length === canon.raw.length) own = canon;
-      else {
-        const ranked = raw
-          .slice()
-          .sort(
-            (a, b) => a.time - b.time || a.depth - b.depth || b.refTime - a.refTime || (a.file < b.file ? 1 : a.file > b.file ? -1 : 0),
-          );
-        const slots: GridSeries['slots'] = [];
-        for (const sl of ranked) if (slots.length === 0 || slots[slots.length - 1].time !== sl.time) slots.push(sl);
-        own = { grid, files: [file], slots, raw, cellMask: canon.cellMask };
-      }
-    }
-    ownOf.set(key, own);
-    return own;
+    if (!ownOf.has(key)) ownOf.set(key, gribFileSeries(data, file, grid));
+    return ownOf.get(key);
   };
   for (const layer of ctx.layers) {
     // A reserved-id harmonic layer is still the one legacy source (the resolver keeps only the first harmonic layer): it is
@@ -650,6 +628,27 @@ const bboxDto = (box: BboxWrap): CoverageBboxDto => ({
  * The coverage answer for a box. Sync: stats a few files, samples nothing.
  * `sources` follow the resolver's layer order (the user's priority); water-level sources come after.
  */
+/**
+ * The series of one file on one grid, as `gribSubsetSeries(data, new Set([file]))` builds it (same per-time dedup,
+ * same order) but sharing the grid's canonical cell mask instead of rebuilding a grid-wide one per file. The coverage
+ * path reads the mask only as the `gridHasValueInBox` pre-filter (bit 0, a superset over every slot), so the canonical
+ * one is exact enough; extents and node counts come from `grid`. Exported for the drift test only.
+ */
+export function gribFileSeries(data: GribCurrentsData, file: string, grid: GridSeries['grid']): GridSeries | undefined {
+  const canon = data.series.find((c) => c.grid === grid);
+  const raw = canon ? canon.raw.filter((slot) => slot.file === file) : [];
+  if (!canon || raw.length === 0) return undefined;
+  if (raw.length === canon.raw.length) return canon;
+  // Keep in sync with makeSeries in gribcurrents.ts (per-time dedup: shallowest depth, newest refTime, later file);
+  // guarded by the test 'coverage: per-file series equal gribSubsetSeries (dedup rule does not drift)'.
+  const ranked = raw
+    .slice()
+    .sort((a, b) => a.time - b.time || a.depth - b.depth || b.refTime - a.refTime || (a.file < b.file ? 1 : a.file > b.file ? -1 : 0));
+  const slots: GridSeries['slots'] = [];
+  for (const sl of ranked) if (slots.length === 0 || slots[slots.length - 1].time !== sl.time) slots.push(sl);
+  return { grid, files: [file], slots, raw, cellMask: canon.cellMask };
+}
+
 export function buildCoverage(state: ApiState, box: BboxWrap, opts: CoverageOptions = {}): CoverageDto {
   const quantity = opts.quantity;
   const reach = stationReachKm(state);
