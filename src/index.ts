@@ -349,17 +349,25 @@ function pluginConstructor(app: any) {
 
       mgr.dataDir = dataDir;
       // Version info for the /coverage ETags: read from the manifest at request time (no cache, nothing read at start).
-      state.datasetVersions = () =>
-        new Map(
+      // An install whose file list no longer equals the one the served rank was built from (a manifest edit the 5 s rank
+      // check has not seen yet) is left without a version: its sha256 would describe files other than the ones served.
+      state.datasetVersions = () => {
+        const ranked = new Map(rankCache.map((e) => [e.id, e.files]));
+        const sameFiles = (a: readonly string[], b: readonly string[] | undefined): boolean =>
+          !!b && new Set(a).size === new Set(b).size && a.every((f) => b.includes(f));
+        return new Map(
           wellFormedInstalls(manifestPath).map((i) => [
             i.id,
-            {
-              ...(i.cycle !== undefined ? { cycle: i.cycle } : {}),
-              ...(i.downloaded_at !== undefined ? { downloadedAt: i.downloaded_at } : {}),
-              ...(i.sha256 !== undefined ? { sha256: i.sha256 } : {}),
-            },
+            sameFiles(i.files, ranked.get(i.id))
+              ? {
+                  ...(i.cycle !== undefined ? { cycle: i.cycle } : {}),
+                  ...(i.downloaded_at !== undefined ? { downloadedAt: i.downloaded_at } : {}),
+                  ...(i.sha256 !== undefined ? { sha256: i.sha256 } : {}),
+                }
+              : {},
           ]),
         );
+      };
 
       // Memoized per-dataset rank for resolveVector (PRD §5.3 Phase 3). It
       // runs per timeline SAMPLE, so the manifest/dirs can't be re-read per

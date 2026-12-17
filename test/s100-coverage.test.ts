@@ -2176,3 +2176,40 @@ test('openapi: the download SSE responses declare a text/event-stream body', () 
   for (const p of ['/downloads/events', '/downloads/{id}/events'])
     assert.deepEqual(spec.paths[p].get.responses['200'].content, { 'text/event-stream': { schema: { type: 'string' } } }, p);
 });
+
+test("plugin: a manifest edit that changes an install's file list drops its version until the rank catches up", async () => {
+  const dataDir = fs.mkdtempSync(path.join(ROOT, 'plugin-versionpair-'));
+  const g = gribDirOf({ 'a.grb2': A(), 'b.grb2': A() });
+  for (const f of ['a.grb2', 'b.grb2']) fs.copyFileSync(path.join(g, f), path.join(dataDir, f));
+  const manifest = path.join(dataDir, 'install-manifest.json');
+  const write = (files: string[], sha: string) =>
+    fs.writeFileSync(
+      manifest,
+      JSON.stringify({
+        manifest_version: 1,
+        installs: [{ id: 'good', type: 'grib2', files, sha256: sha, downloaded_at: '2026-01-01T00:00:00Z' }],
+      }),
+    );
+  write(['a.grb2'], SHA_A);
+  const plugin = pluginConstructor({ setPluginStatus: () => {}, setPluginError: () => {}, handleMessage: () => {} });
+  const handlers = new Map<string, (req: any, res: any) => void>();
+  const reg = (m: string) => (p: string, h: (req: any, res: any) => void) => void handlers.set(`${m} ${p}`, h);
+  const group = { get: reg('GET'), post: reg('POST'), put: reg('PUT'), delete: reg('DELETE') };
+  plugin.registerWithRouter({ ...group, access: () => group } as any);
+  plugin.start({ dataDir, publishDelta: false, catalogUrl: 'http://127.0.0.1:9/catalog.json' });
+  const get = () =>
+    new Promise<Captured>((resolve) => {
+      const res = { status: () => res, json: (body: unknown) => resolve({ code: 200, body: JSON.parse(JSON.stringify(body)) }) };
+      handlers.get('GET /coverage')!({ params: {}, query: { bbox: W }, body: undefined }, res);
+    });
+  try {
+    const before = sourceOf((await get()).body, 'good');
+    assert.equal(before.version?.sha256, SHA_A, 'matching install keeps its version');
+    // An external edit: new sha256 and a bigger file set, inside the rank's 5 s check window.
+    write(['a.grb2', 'b.grb2'], SHA_B);
+    const during = sourceOf((await get()).body, 'good');
+    assert.equal(during.version, undefined, 'file list differs from the ranked one: no version');
+  } finally {
+    plugin.stop();
+  }
+});
