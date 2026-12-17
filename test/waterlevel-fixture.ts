@@ -36,5 +36,5 @@ export function fakeCatalog(document: CatalogDocument): CatalogClient {
     sourceUrl: 'https://example.invalid/tide-current-index.json',
     warnings: [],
   };
-  return { get: () => state, refresh: async () => state };
+  return { get: () => state, refresh: async () => state, isStale: () => false };
 }
