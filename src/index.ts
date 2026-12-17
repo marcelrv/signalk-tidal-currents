@@ -351,6 +351,8 @@ function pluginConstructor(app: any) {
       // Version info for the /coverage ETags: read from the manifest at request time (no cache, nothing read at start).
       // An install whose file list no longer equals the one the served rank was built from (a manifest edit the 5 s rank
       // check has not seen yet) is left without a version: its sha256 would describe files other than the ones served.
+      // Water-level installs are never in rankCache, so they always get no version; /coverage reads versions only for
+      // current sources today: revisit if water-level sources start using datasetVersions.
       state.datasetVersions = () => {
         const ranked = new Map(rankCache.map((e) => [e.id, e.files]));
         const sameFiles = (a: readonly string[], b: readonly string[] | undefined): boolean =>

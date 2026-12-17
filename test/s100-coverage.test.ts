@@ -235,6 +235,21 @@ test('coverage: extent rounding is outward, so a positive-width arc never collap
   // Only float noise is forgiven: a real 5e-11 degree offset rounds strictly outward, 0.1 + 0.2 still snaps to 0.3.
   assert.deepEqual(unionArcs([{ start: 4.00000000005, width: 0 }]), { west: 4, east: 4.000001 });
   assert.deepEqual(unionArcs([{ start: 0.1 + 0.2, width: 0 }]), { west: 0.3, east: 0.3 });
+  // Edges stay exactly on the 1e-6 grid after normalising (no float noise re-added), in every frame.
+  assert.deepEqual(unionArcs([{ start: -10.05, width: 20 }]), { west: -10.05, east: 9.95 });
+  assert.deepEqual(unionArcs([{ start: -0.1, width: 0.3 }]), { west: -0.1, east: 0.2 });
+  assert.deepEqual(unionArcs([{ start: 10.05, width: 349.9 }]), { west: 10.05, east: -0.05 });
+  assert.deepEqual(unionArcs([{ start: -180, width: 359.9 }]), { west: -180, east: 179.9 });
+  const narrowNeg = unionArcs([{ start: -10, width: 5e-11 }])!;
+  assert.equal(narrowNeg.west, -10);
+  assert.equal(narrowNeg.east, -9.999999);
+  // One absolute tolerance: a 5e-11 offset is pushed outward for either sign and in every frame.
+  assert.deepEqual(unionArcs([{ start: -4.00000000005, width: 0 }]), { west: -4.000001, east: -4 });
+  assert.deepEqual(unionArcs([{ start: 150.00000000005, width: 0 }]), { west: 150, east: 150.000001 });
+  assert.deepEqual(unionArcs([{ start: 4.00000000005, width: 0 }]), { west: 4, east: 4.000001 });
+  // Cancellation noise near zero snaps to the grid.
+  assert.deepEqual(unionArcs([{ start: -10.2 + 102 * 0.1, width: 0 }]), { west: 0, east: 0 });
+  assert.deepEqual(unionArcs([{ start: 539.95, width: 0 }]), { west: 179.95, east: 179.95 });
   // An exact point stays a point.
   assert.deepEqual(unionArcs([{ start: 10, width: 0 }]), { west: 10, east: 10 });
   // One longitude (one station, or several on the same meridian) keeps its single value, 180 on the antimeridian.
