@@ -5,7 +5,9 @@ import { Icon } from './Icon';
 /**
  * Bottom sheet on small screens (thumb-reachable, PRD touch-first), centered
  * dialog from `sm:` up. The drag-handle bar is decorative — dismissal is the
- * scrim tap or the close button (both ≥44px targets).
+ * scrim tap or the close button (both ≥44px targets). The panel uses
+ * `border-border-strong` because a dark panel on a dimmed dark page is
+ * otherwise nearly invisible.
  */
 export function Modal({ title, onClose, children }: { title: string; onClose: () => void; children: ReactNode }) {
   return (
@@ -17,7 +19,7 @@ export function Modal({ title, onClose, children }: { title: string; onClose: ()
       onClick={onClose}
     >
       <div
-        className="flex max-h-[85dvh] w-full max-w-lg flex-col rounded-t-2xl border border-border bg-surface shadow-2xl sm:rounded-2xl"
+        className="flex max-h-[85dvh] w-full max-w-lg flex-col rounded-t-2xl border border-border-strong bg-surface shadow-2xl sm:rounded-2xl"
         onClick={(e) => e.stopPropagation()}
       >
         <div className="mx-auto mt-2 h-1 w-9 shrink-0 rounded-full bg-border sm:hidden" aria-hidden />

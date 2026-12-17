@@ -199,7 +199,7 @@ export function App() {
       {notice && (
         <div
           role="status"
-          className="fixed inset-x-3 bottom-16 z-50 mx-auto flex max-w-md items-center gap-2 rounded-xl border border-border bg-surface px-3 py-2 text-xs shadow-lg"
+          className="fixed inset-x-3 bottom-16 z-50 mx-auto flex max-w-md items-center gap-2 rounded-xl border border-border-strong bg-surface px-3 py-2 text-xs shadow-lg"
         >
           <span className="min-w-0 flex-1">{notice}</span>
           <button
