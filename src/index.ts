@@ -1355,22 +1355,28 @@ const openApiSpec = {
     '/settings/auto-download': {
       get: { summary: 'Auto-download interval and last sweep', responses: { '200': { description: 'OK' } } },
       put: {
-        summary: 'Set the auto-download interval in hours (0 = off)',
+        summary: 'Set the auto-download interval in hours (0 = off) and/or whether water-level datasets are included',
         requestBody: {
           required: true,
           content: {
             'application/json': {
               schema: {
                 type: 'object',
-                required: ['intervalHours'],
+                description: 'At least one of the two fields.',
+                minProperties: 1,
                 properties: {
                   intervalHours: { type: 'integer', enum: [...AUTO_DOWNLOAD_CHOICES], description: 'Hours between sweeps; 0 = off.' },
+                  includeWaterLevel: { type: 'boolean', description: 'Include water-level datasets in the automatic downloads.' },
                 },
               },
             },
           },
         },
-        responses: { '200': { description: 'OK' }, '400': { description: 'Invalid interval' } },
+        responses: {
+          '200': { description: 'OK' },
+          '400': { description: 'Neither field given, or an invalid interval or includeWaterLevel' },
+          '503': { description: 'The setting could not be saved' },
+        },
       },
     },
     '/cleanup-candidates': {

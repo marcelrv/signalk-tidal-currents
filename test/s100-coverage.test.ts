@@ -1575,7 +1575,10 @@ test('openapi: ids, per-depth entries, ISO step, the 413 body, servers and the m
   const au = spec.paths['/datasets/{id}/auto-update'].put.requestBody.content['application/json'].schema;
   assert.deepEqual([au.required, au.properties.enabled.type], [['enabled'], 'boolean']);
   const ad = spec.paths['/settings/auto-download'].put.requestBody.content['application/json'].schema;
-  assert.deepEqual(ad.required, ['intervalHours']);
+  // Either field alone is a valid body (includeWaterLevel from #24), so neither is required.
+  assert.equal(ad.required, undefined);
+  assert.equal(ad.minProperties, 1);
+  assert.equal(ad.properties.includeWaterLevel.type, 'boolean');
   assert.ok(ad.properties.intervalHours.enum.includes(0), 'off is a valid interval');
   // The dumped file is in sync.
   const dumped = JSON.parse(fs.readFileSync(path.join(HERE, '..', 'docs', 's100-openapi.json'), 'utf8'));

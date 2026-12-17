@@ -345,8 +345,10 @@ lon, limit?), getTimeline(id, startIso, endIso, stepMinutes?) }`; both
   `invoke` passes each body through a JSON round-trip (undefined keys dropped,
   NaN → null, no references into plugin state): keep it, it IS the parity. A
   route error status rejects with `CurrentsApiError {status, body}`; a
-  handler that returns without answering rejects with 500 (`invoke` guard —
-  the handlers must answer synchronously). ONE
+  handler that returns without answering rejects with 500 (`invoke` guard: a
+  sync handler must answer before it returns; an async one, such as
+  `handleCoverage`, may return a promise and must answer before that promise
+  settles). ONE
   frozen handle per plugin instance, reading `state` live and gated on the
   `running` flag (set as the LAST step of `start()`, so a start() that throws
   halfway never serves; cleared first thing in `stop()`), emitted
