@@ -486,7 +486,6 @@ export async function sampleS111Grid(state: ApiState, req: S100SampleRequest, op
   const depths = new Set<number>();
 
   for (const plan of plans) {
-    const planDepths = new Set<number>();
     const { series, layer } = plan;
     const g = series.grid;
     const cols = plan.ks.length;
@@ -515,7 +514,6 @@ export async function sampleS111Grid(state: ApiState, req: S100SampleRequest, op
     // node although it is a stored column: nudge such a column inside the grid (1e-9 degrees, ~0.1 mm).
     const claimLons = Float64Array.from(plan.lons, (lon) => (locateGridCell(g, lat(0), lon) ? lon : lon + 1e-9));
 
-    let datasetId = layer.datasetId;
     const ownByKey = new Map<string, Uint8Array>();
     const td: TimeDependence = { timeDependent: false };
     const matches = (claim: ReturnType<typeof claimAt>): boolean =>
@@ -556,20 +554,28 @@ export async function sampleS111Grid(state: ApiState, req: S100SampleRequest, op
       return own;
     };
 
-    const times: number[] = [];
-    const speeds: Float32Array[] = [];
-    const directions: Float32Array[] = [];
+    // One output instance per dataset: a stack layer is one dataset; a fallback layer is routed per time step to the
+    // `grib:<file>` of the slot that supplies that time (the merged series has one slot per valid time), so
+    // `datasetId` names the file the values come from. Step arrays stay views on the plan's shared buffers.
+    interface Group {
+      times: number[];
+      speeds: Float32Array[];
+      directions: Float32Array[];
+      depths: Set<number>;
+      any: boolean;
+    }
+    const groups = new Map<string, Group>();
     // ONE buffer per quantity (views per step): big buffers are returned to the OS when freed, many small ones are not.
     const allSp = new Float32Array(nodes * plan.slotIdx.length).fill(NaN);
     const allDi = new Float32Array(nodes * plan.slotIdx.length).fill(NaN);
-    let any = false;
+    let stepNo = 0;
     for (const si of plan.slotIdx) {
       let slotAny = false;
       await turn(true);
       const slot = series.slots[si];
       const t = slot.time;
       const own = await ownFor(t);
-      const step = times.length;
+      const step = stepNo++;
       const sp = allSp.subarray(step * nodes, (step + 1) * nodes);
       const di = allDi.subarray(step * nodes, (step + 1) * nodes);
       let chunk = 0;
@@ -594,9 +600,7 @@ export async function sampleS111Grid(state: ApiState, req: S100SampleRequest, op
           di[n] = ms > 1e-6 ? (((Math.atan2(u, v) * RAD2DEG) % 360) + 360) % 360 : 0;
           if (di[n] >= 360) di[n] = 0; // a value just below 360 rounds to 360 in Float32
           counters.samples++;
-          any = true;
           slotAny = true;
-          datasetId ??= labelFor(slot.file);
         }
         chunk += cols;
         if (chunk >= CHUNK_NODES) {
@@ -604,28 +608,36 @@ export async function sampleS111Grid(state: ApiState, req: S100SampleRequest, op
           await turn(false);
         }
       }
-      if (slotAny) planDepths.add(depthKey(slot.depth)); // decimal scale noise (0.30000000000000004 vs 0.3) is one depth
-      times.push(t);
-      speeds.push(sp);
-      directions.push(di);
+      const id = layer.datasetId ?? labelFor(slot.file);
+      let grp = groups.get(id);
+      if (!grp) groups.set(id, (grp = { times: [], speeds: [], directions: [], depths: new Set(), any: false }));
+      if (slotAny) {
+        grp.any = true;
+        grp.depths.add(depthKey(slot.depth)); // decimal scale noise (0.30000000000000004 vs 0.3) is one depth
+      }
+      grp.times.push(t);
+      grp.speeds.push(sp);
+      grp.directions.push(di);
     }
-    if (!any) continue; // shadowed by higher-priority sources (or all land) over the whole window
-    for (const d of planDepths) depths.add(d);
     // A single node row / column has no spacing of its own: report a positive one without moving the node.
     const dLon = Math.abs(g.di * stride) || Math.abs(g.dj * stride) || 1;
     const dLat = Math.abs(g.dj * stride) || Math.abs(g.di * stride) || 1;
-    instances.push({
-      datasetId: datasetId!,
-      dataDynamicity: S100Dynamicity.HydrodynamicForecast,
-      times,
-      grid: {
-        origin: [plan.lons[0], lat(0)],
-        spacing: [cols > 1 ? g.di * stride : dLon, plan.rows > 1 ? g.dj * stride : dLat],
-        columns: cols,
-        rows: plan.rows,
-      },
-    });
-    values.push({ speeds, directions });
+    for (const [id, grp] of groups) {
+      if (!grp.any) continue; // shadowed by higher-priority sources (or all land) over this file's times
+      for (const d of grp.depths) depths.add(d);
+      instances.push({
+        datasetId: id,
+        dataDynamicity: S100Dynamicity.HydrodynamicForecast,
+        times: grp.times,
+        grid: {
+          origin: [plan.lons[0], lat(0)],
+          spacing: [cols > 1 ? g.di * stride : dLon, plan.rows > 1 ? g.dj * stride : dLat],
+          columns: cols,
+          rows: plan.rows,
+        },
+      });
+      values.push({ speeds: grp.speeds, directions: grp.directions });
+    }
   }
 
   if (instances.length === 0) throw new S100RequestError('no GRIB values inside the requested box and window');

@@ -7,6 +7,8 @@
  */
 
 import { strict as assert } from 'node:assert';
+import * as fs from 'node:fs';
+import * as path from 'node:path';
 import { test } from 'node:test';
 
 import { ApiState, resolveVector } from '../dist/api.js';
@@ -531,6 +533,53 @@ test('a fallback instance is labelled from its answering file, grib:<basename> w
     out2.instances.map((i) => i.datasetId),
     ['grib:a.grb2'],
   );
+});
+
+test('merged: unstacked files on one grid are separate instances, one grib:<file> id each, values equal the per-file samples', async () => {
+  const fields = (hours: number[], a: number) => series(52.9, 4.9, 0.1, 3, hours, ramp(3, a, 0.1), ramp(3, 0.1, 0.1));
+  const dir = gribDirOf({ 'a.grb2': fields([0, 1], 0.4), 'b.grb2': fields([2, 3], 0.9) });
+  fs.mkdirSync(path.join(dir, 'sub'));
+  fs.renameSync(path.join(dir, 'b.grb2'), path.join(dir, 'sub', 'b.grb2'));
+  const state: ApiState = { data: null, error: null, preferGrib: true, grib: createGribSource(dir, 0) };
+  const req = { box: W, start: T0, end: T0 + 3 * HOUR };
+  const merged = await sampleS111Grid(state, req);
+  assert.deepEqual(
+    merged.instances.map((i) => i.datasetId),
+    ['grib:a.grb2', 'grib:sub/b.grb2'],
+  );
+  assert.deepEqual(merged.instances[0].times, [T0, T0 + HOUR]);
+  assert.deepEqual(merged.instances[1].times, [T0 + 2 * HOUR, T0 + 3 * HOUR]);
+  for (const [k, id] of ['grib:a.grb2', 'grib:sub/b.grb2'].entries()) {
+    const own = await sampleS111Grid(state, { ...req, source: id });
+    const times = merged.instances[k].times;
+    const idx = times.map((t) => own.instances[0].times.indexOf(t));
+    assert.ok(idx.every((i) => i >= 0));
+    times.forEach((_, ti) => {
+      assert.deepEqual(Array.from(merged.values[k].speeds[ti]), Array.from(own.values[0].speeds[idx[ti]]));
+      assert.deepEqual(Array.from(merged.values[k].directions[ti]), Array.from(own.values[0].directions[idx[ti]]));
+    });
+  }
+});
+
+test('merged: a request between two unstacked files still brackets on the merged series, each time in its own file instance', async () => {
+  const fields = (hours: number[], a: number) => series(52.9, 4.9, 0.1, 3, hours, ramp(3, a, 0.1), ramp(3, 0.1, 0.1));
+  const dir = gribDirOf({ 'a.grb2': fields([0, 1], 0.4), 'b.grb2': fields([3, 4], 0.9) });
+  const state: ApiState = { data: null, error: null, preferGrib: true, grib: createGribSource(dir, 0) };
+  const out = await sampleS111Grid(state, { box: W, start: T0 + 2 * HOUR, end: T0 + 2 * HOUR });
+  assert.deepEqual(
+    out.instances.map((i) => i.datasetId),
+    ['grib:a.grb2', 'grib:b.grb2'],
+  );
+  assert.deepEqual(out.instances[0].times, [T0 + HOUR]);
+  assert.deepEqual(out.instances[1].times, [T0 + 3 * HOUR]);
+});
+
+test('merged: claims do not scale with the slot count for one unstacked grid', async () => {
+  const state = stateOf({ 'a.grb2': series(52.0, 4.0, 0.1, 9, hoursTo(10), ramp(9, 0.3, 0.02), ramp(9, 0.1, 0.01)) });
+  const counters = newCounters();
+  const out = await sampleS111Grid(state, { box: box('4,52,4.8,52.8'), ...WIN }, { counters });
+  assert.equal(out.instances[0].times.length, 10);
+  assert.equal(counters.claims, 81);
 });
 
 test('times include the bracketing slots when the window lies between slots', async () => {
