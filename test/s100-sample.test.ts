@@ -822,6 +822,10 @@ test('depth selector: interleaved 5 m / 20 m / 5 m slots are rejected without de
     const deep = await sampleS111Grid(state, { ...win, source, depth: 20 });
     assert.deepEqual(deep.depth, { kind: 'heightOrDepth', depth: 20, verticalDatum: 3 });
     assert.deepEqual(deep.instances[0].times, [T0 + HOUR]);
+    // A window between the 5 m slots, holding only the 20 m one: depth filtering happens before bracketing, so the
+    // 5 m slots on both sides are used (not the 20 m slot inside the window).
+    const between = await sampleS111Grid(state, { ...win, source, start: T0 + 15 * MIN, end: T0 + 45 * MIN, depth: 5 });
+    assert.deepEqual(between.instances[0].times, [T0, T0 + 2 * HOUR]);
   }
   // Values at the selected depth are the slot values: the 20 m slot at hour 1 against a window of that hour alone.
   const alone = await sampleS111Grid(stateOf({ 'a.grb2': mk(1, 20, 0.6) }), { box: W, start: T0 + HOUR, end: T0 + HOUR });
@@ -851,6 +855,12 @@ test('depth selector: another geometry at another depth is not pulled in by brac
     ['fine'],
   );
   assert.deepEqual(out.depth, { kind: 'heightOrDepth', depth: 5, verticalDatum: 3 });
+  // A window between the 5 m slots, where only the other geometry's 20 m slot lies: the 5 m slots bracket it.
+  const between = await sampleS111Grid(state, { ...req, start: T0 + 15 * MIN, end: T0 + 45 * MIN, depth: 5 });
+  assert.deepEqual(
+    between.instances.map((i) => [i.datasetId, i.times]),
+    [['fine', [T0, T0 + 2 * HOUR]]],
+  );
   // The budget counts only the selected depth's slots.
   const counters = newCounters();
   await sampleS111Grid(state, { ...req, depth: 20 }, { counters });
