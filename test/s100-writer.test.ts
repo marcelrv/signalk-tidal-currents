@@ -954,7 +954,6 @@ async function drain(r: AsyncIterable<Uint8Array>): Promise<Buffer> {
   for await (const c of r) parts.push(Buffer.from(c)); // the chunk buffer is reused: copy
   return Buffer.concat(parts);
 }
-const dirCount = (): number => readdirSync(tmp).length;
 
 test('shared file: two readers get identical bytes, equal to writeS111File', { skip }, async () => {
   await hooks.reset();
@@ -982,12 +981,12 @@ test('shared file: the directory lives until close() and the last reader ended',
   const f = await writeS111Shared(bigGrid());
   const a = f.open();
   const b = f.open();
-  assert.equal(dirCount(), 1);
-  await drain(a);
-  assert.equal(dirCount(), 1, 'reader b is still open');
+  const x = await drain(a);
+  // a premature discard would make a freshly opened reader fail
+  assert.ok((await drain(f.open())).equals(x), 'a new reader after a finished one reads the whole file');
   f.close();
   f.close(); // idempotent
-  assert.equal(dirCount(), 1, 'closed handle, one reader still open');
+  assert.ok(f.closed);
   // b has not been read yet: it must still deliver the whole file
   const y = await drain(b);
   assert.equal(y.length, f.size);
@@ -1000,10 +999,10 @@ test('shared file: the directory is deleted after close() once the only reader f
   hooks.configure({ tmpBase: tmp });
   const f = await writeS111Shared(bigGrid());
   const a = f.open();
-  await drain(a);
-  assert.equal(dirCount(), 1, 'the shared handle still holds the file');
+  const x = await drain(a);
+  assert.ok((await drain(f.open())).equals(x), 'the shared handle still holds the file after its reader finished');
   f.close();
-  await tmpEmpty('close after the only reader');
+  await tmpEmpty('close after the readers');
   await hooks.reset();
 });
 
@@ -1029,7 +1028,9 @@ test('shared file: destroying one reader mid-stream leaves the other reading to 
 test('shared file: open() after close() throws', async () => {
   await useStub();
   const f = await writeS111Shared(tiny(2));
+  assert.equal(f.closed, false);
   f.close();
+  assert.equal(f.closed, true);
   assert.throws(() => f.open(), /closed/);
   f.close();
   await tmpEmpty('close without readers');
@@ -1064,10 +1065,11 @@ test('shared file: S-104 shared handle works too', { skip }, async () => {
 
 test('shared file: a handle never closed nor read is closed by the stall guard', async () => {
   await useStub({ stallMs: 100 });
-  const keepAlive = setInterval(() => undefined, 1_000);
+  const keepAlive = setInterval(() => undefined, 1_000); // the writer's timers are unref'd: keep the loop alive
   try {
     const f = await writeS111Shared(tiny(2));
     await tmpEmpty('an idle shared handle');
+    assert.equal(f.closed, true);
     assert.throws(() => f.open(), /closed/);
   } finally {
     clearInterval(keepAlive);
@@ -1075,14 +1077,44 @@ test('shared file: a handle never closed nor read is closed by the stall guard',
   await hooks.reset();
 });
 
-test('shared file: the stall guard does not close a handle that has an active reader', async () => {
+test('shared file: the stall guard leaves a handle alone while a reader keeps being read', { skip }, async () => {
+  const stall = 600;
+  await hooks.reset();
+  hooks.configure({ tmpBase: tmp, stallMs: stall });
+  const keepAlive = setInterval(() => undefined, 1_000);
+  try {
+    const f = await writeS111Shared(bigGrid());
+    const r = f.open();
+    const it = r[Symbol.asyncIterator]();
+    // Pull a chunk every stall/3 for about 3 x stall (or until the file ends): each pull re-arms the reader's own
+    // stall timer, and the guard must stay off the whole time because a reader is active.
+    const until = Date.now() + 3 * stall;
+    let done = false;
+    while (!done && Date.now() < until) {
+      done = Boolean((await it.next()).done);
+      assert.equal(f.closed, false, 'guard closed the handle under an active reader');
+      await sleep(stall / 3);
+    }
+    if (!done) {
+      assert.doesNotThrow(() => f.open().destroy(), 'a new reader can still be opened');
+      r.destroy();
+    }
+    f.close();
+    await tmpEmpty('the guard test');
+  } finally {
+    clearInterval(keepAlive);
+  }
+  await hooks.reset();
+});
+
+test('shared file: a stalled reader is cut off and then the idle handle closes itself', async () => {
   await useStub({ stallMs: 200 });
   const keepAlive = setInterval(() => undefined, 1_000);
   try {
     const f = await writeS111Shared(tiny(2));
-    const r = f.open(); // never read: its own stall timer ends it, then the guard (re-armed) closes the handle
+    const r = f.open(); // never read
     await tmpEmpty('a stalled reader and its idle handle');
-    assert.throws(() => f.open(), /closed/);
+    assert.equal(f.closed, true);
     await assert.rejects(drain(r), /stalled/);
   } finally {
     clearInterval(keepAlive);
@@ -1109,8 +1141,47 @@ test('shared file: abort after ready ends every reader and deletes the directory
   ac.abort();
   await assert.rejects(drain(a), { name: 'AbortError' });
   await assert.rejects(drain(b), { name: 'AbortError' });
-  assert.throws(() => f.open(), /closed/);
+  assert.equal(f.closed, true);
+  assert.throws(() => f.open(), { name: 'AbortError' });
   await tmpEmpty('an abort after ready');
+  await hooks.reset();
+});
+
+test('shared file: a reader destroyed while its open is in flight, then close(), deletes the directory', async () => {
+  await useStub();
+  const f = await writeS111Shared(tiny(9));
+  const r = f.open();
+  const next = r[Symbol.asyncIterator]().next(); // starts the open of the file handle
+  r.destroy(); // before the open landed
+  f.close();
+  await next.catch(() => undefined);
+  await tmpEmpty('a reader destroyed during its open');
+  await hooks.reset();
+});
+
+test('shared file: a reader destroyed during a pending read, then close(), deletes the directory', { skip }, async () => {
+  await hooks.reset();
+  hooks.configure({ tmpBase: tmp });
+  const f = await writeS111Shared(bigGrid());
+  const r = f.open();
+  const it = r[Symbol.asyncIterator]();
+  await it.next(); // handle is open
+  const pending = it.next(); // read in flight
+  r.destroy();
+  f.close();
+  await pending.catch(() => undefined);
+  await tmpEmpty('a reader destroyed during a read');
+  await hooks.reset();
+});
+
+test('shared file: readAll() on a truncated file fails and drops its reference', async () => {
+  await useStub();
+  const f = await writeS111Shared(tiny(9));
+  const r = f.open() as unknown as { readAll(): Promise<Uint8Array> };
+  truncateSync(join(tmp, readdirSync(tmp)[0], OUT_FILE), 0);
+  f.close();
+  await assert.rejects(r.readAll(), /shorter than announced/);
+  await tmpEmpty('a failed readAll');
   await hooks.reset();
 });
 

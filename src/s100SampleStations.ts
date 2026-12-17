@@ -303,17 +303,22 @@ async function sampleStations(
           }
         }
         counters.predictions++;
+        let speed: number;
+        let dir: number;
         if (g.kind === 'utcef') {
           const s = utcefSampleAt(st as UtcefCurrentStation, t);
-          sp[k] = s.speedKn;
-          di[k] = s.direction;
-          if (di[k] >= 360) di[k] = 0; // the 0.1-degree rounding (or Float32) can reach 360
+          speed = s.speedKn;
+          dir = s.direction;
         } else {
           const s = currentSampleAt(ctx.harmonics!, st as IdxStation, t);
           if (!s || s.direction === null) continue;
-          sp[k] = Math.abs(s.speedKn);
-          di[k] = s.direction;
-          if (di[k] >= 360) di[k] = 0; // a flood/ebb direction of exactly 360
+          speed = Math.abs(s.speedKn);
+          dir = s.direction;
+        }
+        if (Number.isNaN(speed) || Number.isNaN(dir)) continue; // not a value: `any` and the probe agree
+        if (!probe) {
+          sp[k] = speed;
+          di[k] = dir >= 360 ? 0 : dir; // the 0.1-degree rounding (or Float32) can reach 360
         }
         if (probe) return true;
         any[gi] = true;

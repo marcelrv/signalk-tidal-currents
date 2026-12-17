@@ -168,12 +168,14 @@ export interface S100FileStream extends AsyncIterable<Uint8Array> {
 export interface S100SharedFile {
   /** Total file size in bytes. */
   readonly size: number;
-  /** A new independent reader, same semantics as a single {@link S100FileStream}. Throws after {@link close}. */
+  /** True after {@link close}, after the idle guard closed it, or after an abort. */
+  readonly closed: boolean;
+  /** A new independent reader, same semantics as a single {@link S100FileStream}. Throws after {@link close} (an AbortError after an abort). */
   open(): S100FileStream;
   /**
    * No more readers will be opened. The temp directory is deleted once this is closed AND every reader that was
    * opened has finished or been destroyed. Idempotent. A handle that is never closed and has no active reader for the
-   * stall time (60 s) is closed automatically, so the directory cannot leak.
+   * stall time ({@link DEFAULT_STALL_MS}) is closed automatically, so the directory cannot leak.
    */
   close(): void;
 }
@@ -219,7 +221,8 @@ function dropRef(job: Job): void {
 /** The shared handle of a finished job: hands out readers, owns one reference, guards against being leaked. */
 class SharedImpl implements S100SharedFile {
   private readonly readers = new Set<StreamImpl>();
-  private closed = false;
+  private isClosed = false;
+  private abortErr: Error | undefined;
   private guard: NodeJS.Timeout | undefined;
   constructor(
     readonly size: number,
@@ -232,12 +235,15 @@ class SharedImpl implements S100SharedFile {
   /** Close automatically when idle (no reader, not closed) for the stall time. */
   private arm(): void {
     clearTimeout(this.guard);
-    if (this.closed || this.readers.size > 0) return;
+    if (this.isClosed || this.readers.size > 0) return;
     this.guard = setTimeout(() => this.close(), stallMs);
     this.guard.unref();
   }
+  get closed(): boolean {
+    return this.isClosed;
+  }
   open(): S100FileStream {
-    if (this.closed) throw new Error('S-100 shared file is closed');
+    if (this.isClosed) throw this.abortErr ?? new Error('S-100 shared file is closed');
     this.job.refs++;
     const r = new StreamImpl(this.size, this.job, this.path, (self) => {
       this.readers.delete(self);
@@ -248,13 +254,14 @@ class SharedImpl implements S100SharedFile {
     return r;
   }
   close(): void {
-    if (this.closed) return;
-    this.closed = true;
+    if (this.isClosed) return;
+    this.isClosed = true;
     clearTimeout(this.guard);
     dropRef(this.job);
   }
   /** The job was aborted after the file was ready: end every reader and close. */
   abort(err: Error): void {
+    this.abortErr ??= err;
     for (const r of [...this.readers]) r.abort(err);
     this.close();
   }
@@ -303,15 +310,15 @@ class StreamImpl implements S100FileStream {
     this.onEnd(this);
     const fh = this.fh;
     this.fh = undefined;
-    if (fh)
-      void fh
-        .close()
-        .catch(() => undefined)
-        .then(() => dropRef(this.job));
-    // An open still in flight closes its own handle once it lands (see handle()); delete the directory only after that,
-    // or Windows cannot remove the file it has just opened.
-    else if (this.opening) void this.opening.catch(() => undefined).then(() => dropRef(this.job));
-    else dropRef(this.job);
+    const settle = (p: Promise<unknown> | undefined): Promise<unknown> => (p ?? Promise.resolve()).catch(() => undefined);
+    // An open or a read still in flight must land first: a handle with a pending read cannot be closed, and Windows
+    // cannot delete a file that is still open. (An open that lands after destroy closes its own handle, see handle().)
+    void (async () => {
+      await settle(this.opening);
+      await settle(this.reading);
+      if (fh) await fh.close().catch(() => undefined);
+      dropRef(this.job);
+    })();
   }
   private finishOk(): void {
     this.finished = true;
@@ -319,6 +326,16 @@ class StreamImpl implements S100FileStream {
     this.release();
   }
   private opening: Promise<unknown> | undefined;
+  private reading: Promise<unknown> | undefined;
+  /** Track a read so release() can wait for it before closing the handle. */
+  private track<T>(p: Promise<T>): Promise<T> {
+    this.reading = p;
+    const clear = (): void => {
+      if (this.reading === p) this.reading = undefined;
+    };
+    p.then(clear, clear);
+    return p;
+  }
   private async handle(): Promise<Awaited<ReturnType<typeof open>>> {
     if (this.fh) return this.fh;
     const p = (async () => {
@@ -350,7 +367,7 @@ class StreamImpl implements S100FileStream {
       const fh = await this.handle();
       if (this.finished) throw this.err ?? new Error('S-100 stream destroyed');
       while (this.pos < this.size) {
-        const { bytesRead } = await fh.read(out, this.pos, Math.min(8 << 20, this.size - this.pos), this.pos);
+        const { bytesRead } = await this.track(fh.read(out, this.pos, Math.min(8 << 20, this.size - this.pos), this.pos));
         if (bytesRead === 0) throw this.truncated();
         this.pos += bytesRead;
         bytesRead_(bytesRead);
@@ -377,7 +394,7 @@ class StreamImpl implements S100FileStream {
           const fh = await this.handle();
           this.buf ??= Buffer.allocUnsafe(CHUNK_BYTES);
           if (this.finished) return end(); // destroyed while the file was opening
-          const { bytesRead } = await fh.read(this.buf, 0, Math.min(CHUNK_BYTES, this.size - this.pos), this.pos);
+          const { bytesRead } = await this.track(fh.read(this.buf, 0, Math.min(CHUNK_BYTES, this.size - this.pos), this.pos));
           if (this.finished) return end();
           if (bytesRead === 0 && this.pos < this.size) throw this.truncated();
           this.pos += bytesRead;
@@ -439,7 +456,10 @@ function s104Header(data: S104Data, opts: S104WriteOptions): JobHeader {
 /**
  * Writes an S-111 file once and returns a shared handle with any number of independent readers (see
  * {@link S100SharedFile}); resolves when the file is complete in the child. The same `S111Data` (same `issued`)
- * gives byte-identical files. Do not modify the arrays until it settles. Call `close()` when no more readers will be opened.
+ * is NOT guaranteed to give identical bytes: HDF5 stamps object-header times (1 s resolution), so files are identical
+ * only when written within the same second; an ETag must not assume byte identity. `signal` cancels the generation for
+ * ALL readers (before ready: the job; after: every reader and the handle): a per-request disconnect must destroy its own
+ * reader, not abort the shared signal. Do not modify the arrays until it settles. Call `close()` when no more readers will be opened.
  */
 export function writeS111Shared(data: S111Data, opts: S111WriteOptions & S100StreamOptions = {}): Promise<S100SharedFile> {
   return submit(s111Header(data, opts), data, opts.signal);

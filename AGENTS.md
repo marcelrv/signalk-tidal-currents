@@ -208,7 +208,9 @@ stepMs?, source?}, opts)` → `S111Data` with `layout: 'stations'` (4b): one
   independent reader with its own handle/buffer/stall timer, `close()`): one
   generation, many readers; the temp dir is refcounted (handle + readers) and
   an unclosed idle handle closes itself after the stall time. The stream forms
-  are `open()` + `close()` on it. Same data (same `issued`) = identical bytes.
+  are `open()` + `close()` on it. Bytes are identical only for writes within the same second (HDF5 stamps
+  object-header times): an ETag must not assume byte identity. `signal` aborts
+  all readers; a per-request disconnect destroys its own reader instead.
   `precision: null` = no rounding; an undefined field keeps its default.
   `s100WriterAvailable()` → `{ok}|{ok:false,reason}`. `@dirkwa/s-100` is an
   **optionalDependency** (Node >= 22.18; the plugin keeps `>=18`; about 22 MB per
