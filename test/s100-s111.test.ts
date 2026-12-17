@@ -12,6 +12,8 @@ import { test } from 'node:test';
 
 import type { ApiState, DatasetVersion } from '../dist/api.js';
 import { createGribSource } from '../dist/gribcurrents.js';
+import { loadHarmonicsDir } from '../dist/harmonics.js';
+import { isVectorCapable } from '../dist/predict.js';
 import { createUtcefSource } from '../dist/utcef.js';
 import {
   S111Request,
@@ -508,6 +510,20 @@ test('s111Etag: a far-away unowned UTCEF file does not move it; a near one does'
   assert.equal(s111Issued(contrib(state, req).contributors, 0), issued, 'and it is not the issue time');
   touch(path.join(utcefDir!, 'near.utcef'));
   assert.notEqual(s111Etag(state, req), base);
+});
+
+test('s111Issued: the legacy harmonic pair (two signatures in one string) gives the newest file mtime', () => {
+  const fixtures = path.join(path.dirname(new URL(import.meta.url).pathname), 'fixtures');
+  const data = loadHarmonicsDir(fixtures);
+  assert.ok(data.loadedSig?.includes('|'), 'the premise: one signature per file, joined');
+  const st = data.stations.find((x) => x.isCurrent && isVectorCapable(x))!;
+  const state: ApiState = { data, error: null };
+  const req = parsed({ bbox: `${st.longitude - 0.2},${st.latitude - 0.2},${st.longitude + 0.2},${st.latitude + 0.2}`, layout: 'stations' });
+  const c = contrib(state, req).contributors.filter((x) => x.kind === 'legacy');
+  assert.equal(c.length, 1);
+  const newest = Math.max(...data.loadedSig!.split('|').map((p) => Number(p.split(':')[1])));
+  assert.equal(c[0].updatedMs, newest);
+  assert.equal(s111Issued(c, 7), newest);
 });
 
 test('s111Etag: it follows the LOADED data, not the live disk (a replaced file counts after the reload)', () => {

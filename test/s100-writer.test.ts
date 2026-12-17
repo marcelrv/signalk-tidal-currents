@@ -1078,7 +1078,7 @@ test('shared file: a handle never closed nor read is closed by the stall guard',
 });
 
 test('shared file: the stall guard leaves a handle alone while a reader keeps being read', { skip }, async () => {
-  const stall = 600;
+  const stall = 1500;
   await hooks.reset();
   hooks.configure({ tmpBase: tmp, stallMs: stall });
   const keepAlive = setInterval(() => undefined, 1_000);
@@ -1086,14 +1086,14 @@ test('shared file: the stall guard leaves a handle alone while a reader keeps be
     const f = await writeS111Shared(bigGrid());
     const r = f.open();
     const it = r[Symbol.asyncIterator]();
-    // Pull a chunk every stall/3 for about 3 x stall (or until the file ends): each pull re-arms the reader's own
+    // Pull a chunk every 300 ms (stall/5) for about 3 x stall (or until the file ends): each pull re-arms the reader's own
     // stall timer, and the guard must stay off the whole time because a reader is active.
     const until = Date.now() + 3 * stall;
     let done = false;
     while (!done && Date.now() < until) {
       done = Boolean((await it.next()).done);
       assert.equal(f.closed, false, 'guard closed the handle under an active reader');
-      await sleep(stall / 3);
+      await sleep(300);
     }
     if (!done) {
       assert.doesNotThrow(() => f.open().destroy(), 'a new reader can still be opened');

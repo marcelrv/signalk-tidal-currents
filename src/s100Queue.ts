@@ -31,6 +31,8 @@ export interface JobContext {
 export interface GenerationQueueOptions<T, U> {
   /** Distinct entries WAITING behind the running one. Default 4. */
   maxQueued?: number;
+  /** Waiters that may share ONE entry (running or queued); a further joiner is refused like a full queue. Default 32. */
+  maxWaiters?: number;
   /** Per waiter, synchronously when the job resolves (e.g. `shared.open()`). */
   fanOut: (value: T) => U;
   /** Once after all current waiters got their fanOut (e.g. `shared.close()`); also when nobody was left. */
@@ -82,6 +84,7 @@ function abortError(): Error {
 
 export function createGenerationQueue<T, U>(opts: GenerationQueueOptions<T, U>): GenerationQueue<T, U> {
   const maxQueued = opts.maxQueued ?? 4;
+  const maxWaiters = opts.maxWaiters ?? 32;
   const now = opts.now ?? (() => performance.now());
   const graceMs = opts.abortGraceMs ?? 30_000;
   const schedule = opts.schedule ?? defaultSchedule;
@@ -212,6 +215,7 @@ export function createGenerationQueue<T, U>(opts: GenerationQueueOptions<T, U>):
         else start(entry);
         return w;
       }
+      if (e.waiters.size >= maxWaiters) return Promise.reject(new QueueFullError(retryAfter()));
       return attach(e, signal);
     },
     stats: () => ({ running: current !== undefined, waiting: waiting.length, keys: map.size }),

@@ -373,11 +373,13 @@ class StreamImpl implements S100FileStream {
       const fh = await this.handle();
       if (this.finished) throw this.err ?? new Error('S-100 stream destroyed');
       while (this.pos < this.size) {
+        if (this.finished) throw this.err ?? new Error('S-100 stream destroyed'); // aborted or destroyed between reads
         const { bytesRead } = await this.track(fh.read(out, this.pos, Math.min(8 << 20, this.size - this.pos), this.pos));
         if (bytesRead === 0) throw this.truncated();
         this.pos += bytesRead;
         bytesRead_(bytesRead);
       }
+      if (this.finished) throw this.err ?? new Error('S-100 stream destroyed');
       this.finishOk();
       return out;
     } catch (err) {

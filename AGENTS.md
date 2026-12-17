@@ -220,7 +220,7 @@ stepMs?, source?}, opts)` → `S111Data` with `layout: 'stations'` (4b): one
   only (a window the caller did not give stays out of the hash: stable hour to hour); `ifNoneMatch(header, etag)` =
   RFC 9110 weak comparison (lists, `*`, quoted commas, malformed ignored); `s111Issued(contributors, startMs)` = newest
   loaded mtime / manifest `downloadedAt`.
-- `src/s100Queue.ts` — `createGenerationQueue<T,U>({maxQueued=4, fanOut, dispose, now?})`
+- `src/s100Queue.ts` — `createGenerationQueue<T,U>({maxQueued=4, maxWaiters=32, fanOut, dispose, now?})`
   → `run(key, job({signal, alias}), {signal?})`, `stats()`. One job at a time, FIFO
   of `maxQueued` WAITING distinct entries, then `QueueFullError` (`retryAfterSec`:
   last job duration × (waiting+1), 1..60 s, 5 s before any job). Same key (or an
@@ -442,7 +442,7 @@ signal?, isRunning?})` → `{kind:'error', status, body, retryAfterSec?}` | `{ki
   RangeError from the clock is a 500) -> `s100WriterAvailable()` (501 with the reason) -> `noCurrentData` (503, same rule and
   message as /coverage, shared from s100Coverage.ts) -> `s111Contributing` (400 / 404) -> `s111Etag` + `s111FileName` ->
   `ifNoneMatch` (304: ETag + Cache-Control, no body, nothing generated) -> the queue. **Queue / pool wiring**: ONE
-  module-level `createGenerationQueue` (maxQueued 4, `onError` = `console.warn` with the `[signalk-tidal-currents]`
+  module-level `createGenerationQueue` (maxQueued 4, `maxWaiters` 32 per entry: a further joiner gets `QueueFullError` -> 503 + Retry-After, `onError` = `console.warn` with the `[signalk-tidal-currents]`
   prefix) keyed by the ETag, `fanOut` = `shared.open()` wrapped with the metadata, `dispose` = `shared.close()`;
   ONE module-level `createAnswerPool()`; both are created on the first request, with no timer beyond the unref'd 60 s idle drops of the pool and the writer child. A 413
   also goes through the queue (its probes cost CPU). **The job** (one at a time): recompute the resolve ctx,

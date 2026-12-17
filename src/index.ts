@@ -926,7 +926,7 @@ const s100OpenApi = {
             in: 'query',
             schema: { type: 'string', format: 'date-time' },
             description:
-              'First time, an ISO 8601 date-time with Z or an offset (calendar-checked: 2026-02-30 is a 400). Default: the current UTC hour. With layout=stations it must be a whole second. Give it once: a repeated parameter is a 400.',
+              'First time, an ISO 8601 date-time with Z or an offset (calendar-checked: 2026-02-30 is a 400). In a URL a `+hh:mm` offset must be encoded as `%2B` (a bare `+` reads as a space and is a 400); or use Z. Default: the current UTC hour. With layout=stations it must be a whole second. Give it once: a repeated parameter is a 400.',
           },
           {
             name: 'end',
@@ -962,7 +962,7 @@ const s100OpenApi = {
             required: false,
             schema: { type: 'number', minimum: 0 },
             description:
-              'layout=grid only (a 400 with layout=stations). Depth in metres below the surface (0 = surface), optional: select the depth of a /coverage entry. Only the slots of ' +
+              'layout=grid only (a 400 with layout=stations). Depth in metres below the surface (0 = surface; a plain decimal such as 2.5: no sign and no exponent notation, 1e-7 is a 400), optional: select the depth of a /coverage entry. Only the slots of ' +
               'that depth are used, for the window and its bracketing times. Required (otherwise the request is refused) when more than one depth would ' +
               "contribute values to the response; a depth whose values are all shadowed, or all land/NaN in the response, does not count (only depths that contribute values count), with an explicit `source=` there is no ownership step (all of that dataset's values in the window count), and the count spans all datasets in the response. " +
               'Only the levels the loader kept are served: per valid time and grid the shallowest complete level, so a deeper level at a time where a ' +
@@ -1003,7 +1003,8 @@ const s100OpenApi = {
             content: { 'application/x-hdf5': { schema: { type: 'string', format: 'binary' } } },
           },
           '304': {
-            description: 'If-None-Match matched the ETag (weak comparison); no body, nothing generated. Carries ETag and Cache-Control.',
+            description:
+              'If-None-Match matched the ETag (weak comparison); no body, nothing generated. Carries ETag and Cache-Control. `If-None-Match: *` answers 304 whenever an answer could exist: it is decided before sampling, so a request that would end in a sampler-level 404 or 413 gets the 304 first.',
           },
           '400': S100_ERROR_RESPONSE(
             'Bad or repeated bbox, start, end, step, res, depth, source or layout; `step` with layout=grid, `res` or `depth` with layout=stations; or the box and window mix current depths and no `depth` selects one (more than one depth contributes values after ownership).',
@@ -1024,7 +1025,7 @@ const s100OpenApi = {
           ),
           '503': {
             description:
-              'The plugin is stopped, no current data is loaded, or the generation queue is full (one generation runs, 4 wait): then `Retry-After` and `retryAfterSec` say when to retry.',
+              'The plugin is stopped, no current data is loaded, or the generation queue is full (one generation runs, 4 wait, and at most 32 requests share one entry): then `Retry-After` and `retryAfterSec` say when to retry.',
             headers: { 'Retry-After': { description: 'Seconds (queue full only).', schema: { type: 'integer' } } },
             content: {
               'application/json': {

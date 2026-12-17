@@ -240,9 +240,14 @@ export interface S111ContributingError {
   error: string;
 }
 
+/** Newest mtime of a load signature: `size:mtime`, or several of them joined by `|` (the legacy HARMONIC + IDX pair). */
 const mtimeOf = (sig: string | undefined): number | null => {
-  const m = sig === undefined ? NaN : Number(sig.split(':')[1]);
-  return Number.isFinite(m) ? m : null;
+  let best: number | null = null;
+  for (const part of sig === undefined ? [] : sig.split('|')) {
+    const m = Number(part.split(':')[1]);
+    if (Number.isFinite(m) && (best === null || m > best)) best = m;
+  }
+  return best;
 };
 
 /**
@@ -402,11 +407,11 @@ function sourceSlug(source: string): string {
 }
 
 /**
- * (`depths` includes claim-only grids, so a merged request may give `dauto` where the written file has one depth:
- * deliberate, stable and conservative.)
  * `S111_tidal-currents_<grid|stations>_<depth>_<source>_<hash8>.h5`. Built from the request and the candidate depth entries
  * only (nothing sampled), so a 304 and a 200 carry the same name. A window the caller did not give stays out of the hash:
  * the name is stable from hour to hour, and a client's next download replaces the file.
+ * (`depths` includes claim-only grids, so a merged request may give `dauto` where the written file has one depth:
+ * deliberate, stable and conservative.)
  */
 export function s111FileName(req: S111Request, depthEntries: readonly number[]): string {
   let slug: string;

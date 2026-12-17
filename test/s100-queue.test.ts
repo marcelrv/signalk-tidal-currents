@@ -448,3 +448,17 @@ test('abort listeners are removed after resolve and after a sibling aborts', asy
   await assert.rejects(p3);
   assert.equal(getEventListeners(long.signal, 'abort').length, 0);
 });
+
+test('maxWaiters: a joiner beyond the cap is refused like a full queue; a leaving waiter frees a place', async () => {
+  const q = createGenerationQueue<string, string>({ maxWaiters: 3, fanOut: (v) => v, dispose: () => undefined });
+  const d = deferred();
+  const ac = new AbortController();
+  const job = () => d.promise;
+  const ps = [q.run('k', job), q.run('k', job, { signal: ac.signal }), q.run('k', job)];
+  await assert.rejects(q.run('k', job), (e: unknown) => e instanceof QueueFullError && e.retryAfterSec === 5);
+  ac.abort();
+  await assert.rejects(ps[1], { name: 'AbortError' });
+  const again = q.run('k', job); // a place is free again
+  d.resolve('X');
+  assert.deepEqual(await Promise.all([ps[0], ps[2], again]), ['X', 'X', 'X']);
+});

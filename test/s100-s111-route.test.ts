@@ -949,3 +949,16 @@ test('pipeS100Stream never ends the destination on a short file', async () => {
   await assert.rejects(pipeS100Stream(short as any, w), /ended early/);
   assert.equal(ended, false);
 });
+
+test('a plugin stop during a running generation answers 503 and releases the file', async () => {
+  await useWriter('stub');
+  const state = stateOf({ grib: TEN(), stack: stubStack });
+  // The writer creates its temp dir while the job runs: the plugin "stops" from then on, after every earlier check passed.
+  const out = await runS111(
+    state,
+    { bbox: BOX, ...Object.fromEntries(new URLSearchParams(win(3))) },
+    { isRunning: () => leftovers().length === 0 },
+  );
+  assert.deepEqual(out, { kind: 'error', status: 503, body: { error: 'signalk-tidal-currents is not running' } });
+  await until(() => leftovers().length === 0, 'the temp dir is gone');
+});

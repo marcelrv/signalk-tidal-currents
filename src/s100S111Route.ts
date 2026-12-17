@@ -8,7 +8,8 @@
  * adapters over it, so both give the same answers by construction.
  *
  * Loaded lazily (the `api.ts` stubs `handleS111` / `s111InProcess` import it on the first call); nothing here runs at
- * plugin start. The queue and the pool are module state created on the first request; neither holds a timer beyond the unref'd 60 s idle drops (the pool's slab, the writer child).
+ * plugin start. The queue and the pool are module state created on the first request; neither holds a timer beyond the unref'd 60 s idle drops (the pool's slab, the writer child)
+ * and the queue's 30 s abort-grace timer, which exists only between the abort of a running job and its settle.
  *
  * Order of checks: stopped (503), query (400), writer available (501), any current data loaded (503), contributing data
  * (400 / 404), ETag + file name, `If-None-Match` (304), then the generation queue (503 + Retry-After when full). Every
@@ -277,6 +278,11 @@ export async function runS111(state: ApiState, query: Record<string, unknown>, o
     answer = await theQueue().run(etag, (jc) => generate(state, req, etag, opts.isRunning, jc), { signal: opts.signal });
   } catch (e) {
     return mapS111Failure(e);
+  }
+  // The plugin stopped while the generation ran: the answer is not served (the file goes with the reader).
+  if (stopped()) {
+    answer.reader.destroy();
+    return notRunning();
   }
   // Waiters of one run may have asked with a differently defaulted window (same ETag, different name hash), and the job
   // may have recomputed the depths after a data change: every waiter derives its OWN name from the job's depths.
