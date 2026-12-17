@@ -165,12 +165,16 @@ stride?, depth?}, {budget?, yieldMs?, signal?, now?, counters?})` → `S111Data`
   only offered when its probe finds a value; when the smallest fitting
   stride/end holds none it goes to `bound` and no further candidate is searched; yields via `setImmediate` between steps, aborts with
   `AbortError`.
-- `src/s100Pool.ts` — `createAnswerPool({idleMs?, maxFloats?, minFloats?, schedule?})`: ONE reused `Float32Array`
-  slab handing the samplers' answer arrays (`alloc` option of both samplers: `alloc(n)` = NaN-filled array of length n,
-  valid until the lease is released; default a fresh array, never called by probes) to ONE lease at a time (a second
-  `lease()` throws), so repeated 10-30 MB allocations don't ratchet glibc's mmap threshold. Overflow gets a standalone
-  array; on release the slab grows (power of two, 1 Mi..`maxFloats`) for the next lease; dropped after `idleMs` (60 s,
-  unref'd timer, none while idle/unused). Imported only by the `/s111` module, never at plugin start.
+- `src/s100Pool.ts` — `createAnswerPool({idleMs?, slabFloats?, schedule?})`: ONE reused `Float32Array` slab
+  handing the samplers' answer arrays (`alloc` option of both samplers: `alloc(n)` = NaN-filled array of length n,
+  valid until the lease is released, release in a `finally`; the returned `S111Data` step arrays are views into them;
+  default a fresh array, never called by probes) to ONE lease at a time (a second concurrent `lease()` degrades to
+  plain, counted allocation, never throws). The slab is allocated lazily on the first `alloc`, at ONE fixed size
+  (`S100_ANSWER_SLAB_FLOATS` = max(2 x budget, 8.4 M floats), just above 32 MiB: 64-bit glibc raises its mmap
+  threshold when it frees a smaller mmapped chunk, so the RSS ratchets; harmless on 32-bit glibc/musl/macOS), never
+  grown or shrunk; a lease needing more, or a failed slab allocation, goes standalone. Dropped `idleMs` (60 s,
+  unref'd timer, none while idle/unused) after the last release. `release()` allocates nothing. Imported only by the
+  `/s111` module, never at plugin start.
 - `src/s100SampleStations.ts` — `sampleS111Stations(state, {box, start, end,
 stepMs?, source?}, opts)` → `S111Data` with `layout: 'stations'` (4b): one
   instance per UTCEF dataset plus one for the legacy stations that have a

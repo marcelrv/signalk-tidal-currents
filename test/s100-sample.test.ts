@@ -1102,12 +1102,12 @@ test('alloc from an answer pool: output identical to the default (NaN positions 
   ]);
   const req = { box: box('4,52,8,56'), ...WIN };
   const plain = await sampleS111Grid(state, req);
-  const pool = createAnswerPool({ schedule: () => ({ cancel() {} }) });
+  const pool = createAnswerPool({ slabFloats: 1 << 16, schedule: () => ({ cancel() {} }) });
   for (let round = 0; round < 2; round++) {
     const lease = pool.lease();
     const pooled = await sampleS111Grid(state, req, { alloc: lease.alloc });
     assert.deepEqual({ ...pooled, issued: 0 }, { ...plain, issued: 0 });
-    assert.ok(pool.stats().standaloneAllocs > 0, 'the first round has no slab yet');
+    assert.equal(pool.stats().standaloneAllocs, 0, `round ${round}: the lazily allocated slab serves every answer array`);
     lease.release();
   }
   assert.ok(pool.stats().capacity > 0);

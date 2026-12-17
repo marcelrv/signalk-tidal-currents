@@ -94,7 +94,7 @@ export interface S100StationOptions {
   signal?: AbortSignal;
   now?: () => number;
   counters?: S100StationCounters;
-  /** Source of the answer arrays: `alloc(n)` returns a NaN-filled `Float32Array` of length `n`, valid until the caller releases its lease (see `s100Pool.ts`). Default: a fresh array. Never called in probe mode. */
+  /** Source of the answer arrays: `alloc(n)` returns a NaN-filled `Float32Array` of length `n`, valid until the caller releases its lease (see `s100Pool.ts`). Default: a fresh array. Never called in probe mode. The returned S111Data step arrays are views into these arrays and become invalid when the lease is released. */
   alloc?: (n: number) => Float32Array;
 }
 

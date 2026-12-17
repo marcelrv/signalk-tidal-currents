@@ -215,6 +215,7 @@ export interface S100SampleOptions {
    * Source of the ANSWER arrays (the big per-plan speed and direction buffers). `alloc(n)` returns a `Float32Array`
    * of exactly length `n` filled with NaN, valid until the caller releases its lease (see `s100Pool.ts`). Default:
    * a fresh `new Float32Array(n).fill(NaN)`. Never called in probe mode.
+   * The returned S111Data step arrays are views into these arrays and become invalid when the lease is released.
    */
   alloc?: (n: number) => Float32Array;
 }

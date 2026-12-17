@@ -525,12 +525,13 @@ test('alloc from an answer pool: station output identical to the default, no sta
   ];
   const req = { box: box('5,53,5.5,55'), ...WIN };
   const plain = await sampleS111Stations(state, req);
-  const pool = createAnswerPool({ schedule: () => ({ cancel() {} }) });
+  const pool = createAnswerPool({ slabFloats: 1 << 16, schedule: () => ({ cancel() {} }) });
   let lease = pool.lease();
   assert.deepEqual({ ...(await sampleS111Stations(state, req, { alloc: lease.alloc })), issued: 0 }, { ...plain, issued: 0 });
   lease.release();
   const before = pool.stats().standaloneAllocs;
-  assert.ok(before > 0 && pool.stats().capacity > 0);
+  assert.equal(before, 0);
+  assert.ok(pool.stats().capacity > 0);
   lease = pool.lease();
   assert.deepEqual({ ...(await sampleS111Stations(state, req, { alloc: lease.alloc })), issued: 0 }, { ...plain, issued: 0 });
   assert.equal(pool.stats().standaloneAllocs, before);
