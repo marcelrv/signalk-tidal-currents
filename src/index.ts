@@ -829,11 +829,11 @@ const s100OpenApi = {
           "is not listed), in the user priority order (`rank` is the position), with the dataset's full extent, native resolution, time range and " +
           'steps (ISO 8601 durations), depth, `nodesInBox`, version and ETag. A grid dataset whose slots have different depths is listed once per ' +
           'depth (same `id`, own `depth`, `time` (only the slots of that depth) and `nodesInBox`, filed in the matching `files[]` group): select a depth ' +
-          'with the `depth` parameter of /s111; the time window alone does not select it. Only the shallowest complete level per valid time of a file ' +
+          'with the `depth` parameter of /s111; `depth` is required only when the time window covers slots of more than one depth (a window covering slots of a single depth returns that depth). Only the shallowest complete level per valid time of a file ' +
           'is loaded, so a deeper entry lacks the times at which a shallower level exists (known limitation). ' +
           '`files[]` says how the sources split into files: S-111 by layout (grid, stations) and depth, S-104 by vertical datum; ' +
           'a source that cannot be served (`s104Eligible: false`) is in no file. Data coding format: 2 = regular grid, 1 = fixed stations. ' +
-          'Manager actions (download, delete, priority change) show at once. A file replaced outside the manager is picked up when the loader re-reads it (the GRIB/UTCEF sources re-stat their directory about every 60 s), and in that window a source ETag may change before the body does. The ETag is in the body (`etag`); there is no HTTP ETag or 304 on this route. ' +
+          'Manager actions (download, delete, priority change) show at once. A file replaced outside the manager is picked up when the loader re-reads it (the GRIB/UTCEF sources re-stat their directory about every 60 s), and in that window a source ETag may change before the body does. The ETag contract is the body `etag`; the route sets no HTTP ETag or conditional handling itself, but the host\'s HTTP layer (Express) may add its own weak HTTP ETag and answer 304 to If-None-Match, which clients should not rely on. ' +
           'Also available in process: `coverage(bbox, { quantity })` on the separate `tidalCurrentsS100` PropertyValue (`apiVersion` 1), with the same JSON. ' +
           'Registered on `/plugins/signalk-tidal-currents` only, not on `/signalk/v2/api/currents`. ' +
           'With data loaded, a box without sources answers 200 with empty `files` and `sources`.\n\n' +
