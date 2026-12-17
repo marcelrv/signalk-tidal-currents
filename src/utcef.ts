@@ -96,6 +96,8 @@ export interface UtcefDataSource {
 export interface UtcefData {
   dir: string;
   files: string[];
+  /** Size:mtime of each listed file as observed by THIS load (what the loaded data is built from, not the live disk). Absent on hand-built data. */
+  fileSigs?: ReadonlyMap<string, string>;
   title?: string;
   /** Legal copyright/attribution statement (`metadata.copyright`). */
   copyright?: string;
@@ -467,6 +469,7 @@ export function loadUtcefDir(dir: string, cache?: UtcefFileCache): UtcefData | n
   const warnings: string[] = [];
   const currentStations: UtcefCurrentStation[] = [];
   const files: string[] = [];
+  const fileSigs = new Map<string, string>();
   const seenIds = new Set<string>();
   const present = new Set<string>();
   let title: string | undefined;
@@ -489,6 +492,7 @@ export function loadUtcefDir(dir: string, cache?: UtcefFileCache): UtcefData | n
     } catch {
       continue; // vanished between listing and stat
     }
+    fileSigs.set(name, sig);
 
     let entry = cache?.get(name);
     if (!entry || entry.sig !== sig) {
@@ -541,6 +545,7 @@ export function loadUtcefDir(dir: string, cache?: UtcefFileCache): UtcefData | n
   return {
     dir,
     files,
+    fileSigs,
     title,
     copyright,
     license,

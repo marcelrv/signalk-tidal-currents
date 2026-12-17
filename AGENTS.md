@@ -190,6 +190,34 @@ stepMs?, source?}, opts)` → `S111Data` with `layout: 'stations'` (4b): one
   multiple and/or an earlier `end`, offered only when its probe finds a value,
   else it goes to `bound` and no further candidate is searched). UTCEF `metadata.grid` datasets (router-data#29)
   are not handled yet.
+- `src/s100Source.ts` — `selectExplicitSource(ctx, source, 'grid'|'stations')`: the ONE place that resolves an explicit
+  `source=<id>` (stack id, `grib:<file>`, `utcef:<file>`, `orphan:...`, the legacy label) to layers / files, with
+  `{error, reason: 'unknown'|'layout'|'nodata'}`. Both samplers and the `/s111` ETag use it, so they accept and resolve
+  the same ids and files (the samplers turn an error into `S100RequestError`, wording unchanged). `s100Coverage.ts` only
+  exports `sourceTypeOrder` for the ETag; `/coverage` output and ETags are unchanged.
+- Load signatures: `GribCurrentsData.fileSigs` / `UtcefData.fileSigs` (`size:mtime` per file as the LOAD saw it, set once
+  per load) and `HarmonicsData.loadedSig`. The `/s111` ETag hashes these, never the live disk, because the loaded data lags
+  the disk by up to the 60 s re-check. `utcefLayerFilesReaching` (resolve.ts) lists the files of a UTCEF layer whose
+  station reach meets a box (the per-file extents of the layer pre-filter); `resolverBbox` (bbox.ts) is the box as the
+  resolver reads it.
+- `src/s100S111.ts` — the pure pieces of `GET /s111` (no route, queue or writer call; lazy like the rest of the S-100
+  code, nothing in index.ts / api.ts / currentsS100Api.ts imports it statically). `parseS111Query(query, nowMs)` →
+  `S111Request` | `{status: 400, error}` (a repeated parameter, bad bbox / times (calendar-checked, zone required) /
+  ISO duration of whole seconds / `res` / plain-decimal `depth`; `step` only with `layout=stations`, `res` / `depth` only
+  with grid; omitted `start` = the UTC hour, `end` = start + 96 h, both flagged `...Defaulted`; a non-finite `nowMs`
+  throws, it is a server fault). `s111Contributing(state, req)` → the contributors (`kind`, `id`, files with load
+  signature, manifest version, `updatedMs`), the candidate `depths` and the orders, or `{status: 400 | 404, error}`
+  (unknown id / other layout: 400; known id or merged with nothing in the box: 404) so the endpoint answers before any
+  ETag. Contributors = exactly what the samplers consult: merged = every layer of `createResolveCtxForBox` of any type
+  (a stack layer is its dataset; a fallback layer is only the files that reach the box), explicit = what
+  `selectExplicitSource` resolves. `s111Etag(state, req, pre?)` → WEAK `W/"s111-<20 hex>"` (HDF5 object headers carry
+  one-second timestamps, so equal data is not byte-identical): hash of `S111_SCHEMA` (bump when the layout logic
+  changes), plugin and `@dirkwa/s-100` versions (`s111Versions`, read once per module load), `S111_PRECISION`, budget,
+  step cap, the contributors, dataset / type order, reach and the normalised request; sync, no sampling, no disk access.
+  `s111FileName(req, depths)` = `S111_tidal-currents_<grid|stations>_<depth>_<source>_<hash8>.h5` from pre-sampling inputs
+  only (a window the caller did not give stays out of the hash: stable hour to hour); `ifNoneMatch(header, etag)` =
+  RFC 9110 weak comparison (lists, `*`, quoted commas, malformed ignored); `s111Issued(contributors, startMs)` = newest
+  loaded mtime / manifest `downloadedAt`.
 - `src/s100Writer.ts` + `src/s100WriterChild.ts` (+ `s100WriterProtocol.ts`:
   message types, file names, segment order; importable without running the
   child) — S-111/S-104 file writer. **Serve with the stream form**:

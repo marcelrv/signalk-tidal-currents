@@ -17,11 +17,14 @@ import * as crypto from 'node:crypto';
 import { createRequire } from 'node:module';
 
 import type { ApiState } from './api.js';
-import { BboxWrap, parseBboxWrap } from './bbox.js';
-import { S111Contributor, s111Contributors, sourceTypeOrder } from './s100Coverage.js';
+import { BboxWrap, createResolveCtxForBox, parseBboxWrap, resolverBbox } from './bbox.js';
+import { isVectorCapable } from './predict.js';
+import { stationReachKm, utcefLayerFilesReaching } from './resolve.js';
+import { sourceTypeOrder } from './s100Coverage.js';
 import { MAX_EPOCH_MS, S100_DEFAULT_BUDGET, S100_MAX_STEPS } from './s100Sample.js';
-import { S100_DEFAULT_STEP_MS } from './s100SampleStations.js';
-import { S111_PRECISION } from './s100Types.js';
+import { S100_DEFAULT_STEP_MS, ranksIn } from './s100SampleStations.js';
+import { selectExplicitSource } from './s100Source.js';
+import { S111_PRECISION, legacyHarmonicLabel } from './s100Types.js';
 
 /** Bump only when the file layout logic changes (what is written for the same samples). Part of every ETag. */
 export const S111_SCHEMA = 1;
@@ -59,10 +62,22 @@ export interface S111QueryError {
 
 const bad = (error: string): S111QueryError => ({ status: 400, error });
 
-const DATE_TIME = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:\d{2})$/i;
+const DATE_TIME = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2})(\.\d+)?)?(Z|[+-](\d{2}):(\d{2}))$/i;
+
+const daysIn = (y: number, m: number): number =>
+  m === 2 ? (y % 4 === 0 && (y % 100 !== 0 || y % 400 === 0) ? 29 : 28) : [4, 6, 9, 11].includes(m) ? 30 : 31;
 
 function parseTime(raw: string, name: string): number | S111QueryError {
-  if (!DATE_TIME.test(raw)) return bad(`${name} must be an ISO 8601 date-time with a time zone, such as 2026-01-01T00:00:00Z`);
+  const m = DATE_TIME.exec(raw);
+  const msg = `${name} must be an ISO 8601 date-time with a time zone, such as 2026-01-01T00:00:00Z`;
+  if (!m) return bad(msg);
+  const [y, mo, d, h, mi] = [m[1], m[2], m[3], m[4], m[5]].map(Number);
+  const sec = m[6] === undefined ? 0 : Number(m[6]);
+  const fracZero = m[7] === undefined || /^\.0+$/.test(m[7]);
+  // Calendar and clock ranges: 2026-02-30 is not a date, 24:00:00 (end of day) is valid ISO 8601, a leap second is refused.
+  if (mo < 1 || mo > 12 || d < 1 || d > daysIn(y, mo)) return bad(msg);
+  if (mi > 59 || sec > 59 || h > 24 || (h === 24 && (mi !== 0 || sec !== 0 || !fracZero))) return bad(msg);
+  if (m[9] !== undefined && (Number(m[9]) > 23 || Number(m[10]) > 59)) return bad(msg);
   const t = Date.parse(raw);
   if (!Number.isFinite(t) || Math.abs(t) > MAX_EPOCH_MS) return bad(`${name} must be a representable time`);
   return t;
@@ -84,6 +99,8 @@ export function parseIsoDurationMs(raw: string): number | null {
  * A repeated parameter is a 400; unknown parameters are ignored.
  */
 export function parseS111Query(query: Record<string, unknown>, nowMs: number): S111Request | S111QueryError {
+  // A server fault (the caller's clock), not a bad request: the endpoint answers it with a 500.
+  if (!Number.isFinite(nowMs)) throw new RangeError('parseS111Query: nowMs must be a finite time');
   const get = (name: string): string | undefined | S111QueryError => {
     const v = query[name];
     if (v === undefined) return undefined;
@@ -111,7 +128,6 @@ export function parseS111Query(query: Record<string, unknown>, nowMs: number): S
   let start: number;
   const startDefaulted = raw.start === undefined;
   if (raw.start === undefined) {
-    if (!Number.isFinite(nowMs)) return bad('the clock is not a time');
     start = Math.floor(nowMs / HOUR_MS) * HOUR_MS;
   } else {
     const t = parseTime(raw.start, 'start');
@@ -140,9 +156,10 @@ export function parseS111Query(query: Record<string, unknown>, nowMs: number): S
     }
     let depth: number | undefined;
     if (raw.depth !== undefined) {
-      const d = raw.depth.trim() === '' ? NaN : Number(raw.depth);
-      if (!Number.isFinite(d) || d < 0) return bad('depth must be a number >= 0 (metres below the surface)');
-      depth = d + 0; // no -0
+      // Plain decimals only: 5, 2.5, 0.5 (no sign, exponent, hex, spaces, ".5" or "5.").
+      const d = /^\d+(\.\d+)?$/.test(raw.depth) ? Number(raw.depth) : NaN;
+      if (!Number.isFinite(d)) return bad('depth must be a number >= 0 (metres below the surface)');
+      depth = d;
     }
     return { box, start, end, startDefaulted, endDefaulted, layout, source, ...(depth !== undefined ? { depth } : {}), res };
   }
@@ -163,7 +180,8 @@ export function parseS111Query(query: Record<string, unknown>, nowMs: number): S
 
 let versions: { plugin: string; s100: string } | undefined;
 
-function readVersions(): { plugin: string; s100: string } {
+/** The plugin version and the installed `@dirkwa/s-100` version ('none' when it cannot be resolved); read once, they cannot change without a restart. */
+export function s111Versions(): { plugin: string; s100: string } {
   if (versions) return versions;
   const req = createRequire(import.meta.url);
   let plugin = 'unknown';
@@ -185,21 +203,136 @@ const sha = (s: string): string => crypto.createHash('sha1').update(s).digest('h
 
 const boxNumbers = (b: BboxWrap): number[] => [b.west, b.south, b.east, b.north];
 
-/** The datasets whose bytes can end up in the file (see {@link s111Etag}), in priority order, and what orders them. */
+// ── Contributors ──
+
+/**
+ * One dataset (or the reaching files of a fallback layer) the samplers consult for a request. What it contributes to the
+ * ETag is what is LOADED (the load signature of each file, `size:mtime` as the loader saw it), never the live disk: the
+ * loaded data lags the disk by up to the re-check interval, and the bytes come from the loaded data.
+ */
+export interface S111Contributor {
+  kind: 'grib' | 'utcef' | 'legacy';
+  /** Stack dataset id, the explicit source, or the legacy label; null for the files of a type-rank fallback layer. */
+  id: string | null;
+  /** [dataset-relative file, load signature], sorted by file. */
+  files: Array<[string, string]>;
+  /** Manifest version fields of a stack dataset (cycle, downloadedAt, sha256), when it has some. */
+  version: [string, string, string] | null;
+  /** Newest of the loaded files' mtimes and the manifest `downloadedAt`, epoch ms; null when neither is known. */
+  updatedMs: number | null;
+}
+
+/** What the samplers will consult for a request, and what orders it. */
 export interface S111Contributing {
   contributors: S111Contributor[];
+  /** The distinct depths (m, 0 = surface) of the grid entries that can answer; empty for layout=stations. */
+  depths: number[];
   datasetOrder: Array<string | null>;
   reach: number;
 }
 
+/** The request cannot be answered: 400 for an unknown id or the other layout's id, 404 for known data with nothing in the box. */
+export interface S111ContributingError {
+  status: 400 | 404;
+  error: string;
+}
+
+const mtimeOf = (sig: string | undefined): number | null => {
+  const m = sig === undefined ? NaN : Number(sig.split(':')[1]);
+  return Number.isFinite(m) ? m : null;
+};
+
 /**
- * Merged: EVERY dataset of the box's resolve context, any type (a higher-priority source of the other layout, or a station
- * outside the box but within reach, claims nodes and changes the bytes). An explicit source: only that dataset.
+ * The contributors of a request, from exactly what the samplers consult (`createResolveCtxForBox`):
+ * - merged: every layer of the context, any type. A stack layer is its dataset; a type-rank fallback layer is the files
+ *   that can reach the box (GRIB: the series the resolver kept for the box; UTCEF: the files whose station reach meets it).
+ *   A higher-priority source claims positions without having a node in the box, so it counts.
+ * - explicit source: the one the samplers' own selection (`selectExplicitSource`) resolves, with its files.
+ * Sync and cheap: no sampling, no disk access.
  */
-export function s111Contributing(state: ApiState, req: S111Request): S111Contributing {
-  const { ctx, reach, contributors } = s111Contributors(state, req.box);
+export function s111Contributing(state: ApiState, req: S111Request): S111Contributing | S111ContributingError {
+  const reach = stationReachKm(state);
+  const ctx = createResolveCtxForBox(state, reach, req.box);
+  const vmap = state.datasetVersions?.();
+  const out: S111Contributor[] = [];
+  const depths = new Set<number>();
+
+  const make = (
+    kind: S111Contributor['kind'],
+    id: string | null,
+    names: Iterable<string>,
+    sigs: ReadonlyMap<string, string> | undefined,
+  ): void => {
+    const files = [...new Set(names)]
+      .filter((f) => f !== '')
+      .sort()
+      .map((f): [string, string] => [f, sigs?.get(f) ?? 'unloaded']);
+    const v = id === null ? undefined : vmap?.get(id);
+    const str = (x: unknown): string => (typeof x === 'string' ? x : '');
+    const version: S111Contributor['version'] = v ? [str(v.cycle), str(v.downloadedAt), str(v.sha256)] : null;
+    let updated: number | null = null;
+    const bump = (t: number | null): void => {
+      if (t !== null && (updated === null || t > updated)) updated = t;
+    };
+    for (const [, sig] of files) bump(mtimeOf(sig));
+    const dl = version ? Date.parse(version[1]) : NaN;
+    if (Number.isFinite(dl)) bump(dl);
+    out.push({ kind, id, files, version, updatedMs: updated });
+  };
+  const gribFiles = (layers: ReadonlyArray<{ series?: ReadonlyArray<{ files: readonly string[] }> }>): string[] =>
+    layers.flatMap((l) => (l.series ?? []).flatMap((s) => s.files));
+  const noteDepths = (layers: ReadonlyArray<{ series?: ReadonlyArray<{ slots: ReadonlyArray<{ depth: number }> }> }>): void => {
+    for (const l of layers)
+      for (const s of l.series ?? []) for (const sl of s.slots) depths.add(Math.max(0, Math.round(sl.depth * 1e6) / 1e6));
+  };
+  const legacy = (id: string): void => {
+    const h = ctx.harmonics!;
+    const files = h.loadedFiles ? [h.loadedFiles.harmonic, h.loadedFiles.idx] : [];
+    make('legacy', id, files, new Map(files.map((f) => [f, h.loadedSig ?? 'unloaded'])));
+  };
+
+  if (req.source === 'merged') {
+    for (const l of ctx.layers) {
+      if (l.type === 'grib2') {
+        make('grib', l.datasetId ?? null, gribFiles([l]), ctx.grib?.fileSigs);
+        if (req.layout === 'grid') noteDepths([l]);
+      } else if (l.type === 'utcef') {
+        const files = ctx.utcef ? utcefLayerFilesReaching(ctx.utcef, ctx.snapshot, l, resolverBbox(req.box)) : [];
+        make('utcef', l.datasetId ?? null, files, ctx.utcef?.fileSigs);
+      } else legacy(legacyHarmonicLabel(ctx.snapshot));
+    }
+    if (req.layout === 'grid' && !ctx.layers.some((l) => l.type === 'grib2'))
+      return { status: 404, error: 'no GRIB data in the requested box' };
+    if (req.layout === 'stations' && !ctx.layers.some((l) => l.type !== 'grib2'))
+      return { status: 404, error: 'no UTCEF or legacy current stations in the requested box' };
+  } else {
+    const sel = selectExplicitSource(ctx, req.source, req.layout);
+    if ('error' in sel) return { status: sel.reason === 'nodata' ? 404 : 400, error: sel.error };
+    const none = (): S111ContributingError => ({ status: 404, error: `source '${req.source}' has no data in the requested box` });
+    if (sel.kind === 'grib') {
+      make('grib', req.source, gribFiles(sel.layers), ctx.grib?.fileSigs);
+      noteDepths(sel.layers);
+    } else if (sel.kind === 'utcef') {
+      if (!ctx.utcef || !ctx.utcefIndex) return none();
+      const items = ctx.utcef.currentStations;
+      const inBox = ranksIn(ctx.utcefIndex.points, req.box).some((r) => items[r].file !== undefined && sel.files.has(items[r].file!));
+      if (!inBox) return none();
+      make(
+        'utcef',
+        req.source,
+        [...sel.files].filter((f) => ctx.utcef!.fileSigs?.has(f)),
+        ctx.utcef.fileSigs,
+      );
+    } else {
+      if (!ctx.harmonics || !ctx.legacyIndex) return none();
+      const index = ctx.legacyIndex.index;
+      if (!ranksIn(index, req.box).some((r) => isVectorCapable(index.items[r]))) return none();
+      legacy(req.source);
+    }
+  }
   return {
-    contributors: req.source === 'merged' ? contributors : contributors.filter((c) => c.id === req.source),
+    contributors: out,
+    depths: [...depths].sort((a, b) => a - b),
     datasetOrder: ctx.snapshot.map((l) => l.datasetId ?? null),
     reach,
   };
@@ -218,11 +351,14 @@ const requestKey = (req: S111Request): unknown[] => [
 ];
 
 /**
- * Weak ETag of the file for this request: `W/"s111-<hex>"`. Sync and cheap (a few stats, nothing sampled); call it
- * again right before sampling to detect a change during the wait. `pre` reuses an earlier {@link s111Contributing}.
+ * Weak ETag of the file for this request: `W/"s111-<hex>"`. Sync and cheap (nothing sampled, no disk access); call it
+ * again right before sampling to detect a change during the wait. `pre` reuses an earlier {@link s111Contributing}
+ * (without it, an unanswerable request throws: check `s111Contributing` first).
  */
-export function s111Etag(state: ApiState, req: S111Request, pre: S111Contributing = s111Contributing(state, req)): string {
-  const v = readVersions();
+export function s111Etag(state: ApiState, req: S111Request, pre?: S111Contributing): string {
+  const c = pre ?? s111Contributing(state, req);
+  if ('status' in c) throw new Error(`s111Etag: ${c.error}`);
+  const v = s111Versions();
   const h = sha(
     JSON.stringify([
       S111_SCHEMA,
@@ -231,10 +367,10 @@ export function s111Etag(state: ApiState, req: S111Request, pre: S111Contributin
       S111_PRECISION,
       S100_DEFAULT_BUDGET,
       S100_MAX_STEPS,
-      pre.contributors.map((c) => [c.id, c.layout, c.depth, c.etag]),
-      pre.datasetOrder,
+      c.contributors.map((x) => [x.kind, x.id, x.files, x.version]),
+      c.datasetOrder,
       sourceTypeOrder(state),
-      pre.reach,
+      c.reach,
       requestKey(req),
     ]),
   );
@@ -257,13 +393,6 @@ function sourceSlug(source: string): string {
     .slice(0, 40)
     .replace(/-+$/g, '');
   return s === '' ? 'source' : s;
-}
-
-/** The depths (metres; 0 = surface) of the grid entries that could answer this request, from {@link s111Contributing}. */
-export function s111DepthEntries(contributing: S111Contributing): number[] {
-  const set = new Set<number>();
-  for (const c of contributing.contributors) if (c.layout === 'grid') set.add(c.depth ?? 0);
-  return [...set].sort((a, b) => a - b);
 }
 
 /**
@@ -344,14 +473,11 @@ export function ifNoneMatch(header: unknown, etag: string): boolean {
 // ── Issue time ──
 
 /**
- * The data's issue time (epoch ms): the newest `lastUpdated` among the contributing datasets, else `fallbackMs`
- * (the request start).
+ * The data's issue time (epoch ms): the newest loaded file mtime / manifest `downloadedAt` among the contributors (the
+ * same inputs as the ETag), else `fallbackMs` (the request start).
  */
-export function s111Issued(contributing: ReadonlyArray<Pick<S111Contributor, 'lastUpdated'>>, fallbackMs: number): number {
+export function s111Issued(contributors: ReadonlyArray<Pick<S111Contributor, 'updatedMs'>>, fallbackMs: number): number {
   let max = -Infinity;
-  for (const c of contributing) {
-    const t = c.lastUpdated === null ? NaN : Date.parse(c.lastUpdated);
-    if (Number.isFinite(t) && t > max) max = t;
-  }
+  for (const c of contributors) if (c.updatedMs !== null && c.updatedMs > max) max = c.updatedMs;
   return Number.isFinite(max) ? max : fallbackMs;
 }

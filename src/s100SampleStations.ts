@@ -44,6 +44,7 @@
 import type { ApiState } from './api.js';
 import { BboxWrap, createResolveCtxForBox, normalizeLon } from './bbox.js';
 import { currentSampleAt, isVectorCapable } from './predict.js';
+import { selectExplicitSource } from './s100Source.js';
 import { OWN_TIME_DEPENDENT, OWN_WINS, claimAt, ownWinFor, stationReachKm } from './resolve.js';
 import {
   S100BudgetError,
@@ -56,7 +57,7 @@ import {
   MAX_EPOCH_MS,
   abortError,
 } from './s100Sample.js';
-import { LEGACY_HARMONIC_ID, legacyHarmonicLabel, S100Dynamicity, S100Instance, S111Data, S111InstanceValues } from './s100Types.js';
+import { legacyHarmonicLabel, S100Dynamicity, S100Instance, S111Data, S111InstanceValues } from './s100Types.js';
 import { UtcefCurrentStation, utcefSampleAt } from './utcef.js';
 import type { IdxStation } from './harmonics.js';
 
@@ -166,20 +167,10 @@ async function sampleStations(
   let utcefFilter: ReadonlySet<string> | undefined;
   let legacyOnly = false;
   if (explicit) {
-    const named = ctx.snapshot.find((l) => l.datasetId === source);
-    if (named) {
-      if (named.type === 'grib2') throw new S100RequestError(`source '${source}' is a GRIB dataset: it is served as layout=grid`);
-      if (named.type === 'utcef') utcefFilter = named.files;
-      else if (source === legacyHarmonicLabel(ctx.snapshot)) legacyOnly = true;
-      else throw new S100RequestError(`unknown source '${source}'`); // only the id `/coverage` lists names the legacy stations
-    } else if (source === LEGACY_HARMONIC_ID && source === legacyHarmonicLabel(ctx.snapshot)) {
-      legacyOnly = true; // the legacy stations when the stack has no harmonic entry or its first one has a reserved id
-    } else if (source.startsWith('utcef:') && source.length > 6 && ctx.utcef?.currentStations.some((st) => st.file === source.slice(6))) {
-      // An unstacked UTCEF file, as `/coverage` lists it: `utcef:<dataset-relative file>`.
-      utcefFilter = new Set([source.slice(6)]);
-    } else if (source.startsWith('grib:')) {
-      throw new S100RequestError(`source '${source}' is a GRIB dataset: it is served as layout=grid`);
-    } else throw new S100RequestError(`unknown source '${source}'`);
+    const sel = selectExplicitSource(ctx, source, 'stations');
+    if ('error' in sel) throw new S100RequestError(sel.error);
+    if (sel.kind === 'utcef') utcefFilter = sel.files;
+    else legacyOnly = sel.kind === 'legacy';
   }
 
   // Dataset of a UTCEF file: the first stack entry (priority order) that owns it, else a label from the file name.

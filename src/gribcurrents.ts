@@ -90,6 +90,8 @@ export interface GribCurrentsData {
   series: GridSeries[];
   /** Reasons for anything skipped during parsing (surfaced in the summary). */
   warnings: string[];
+  /** Size:mtime of each listed file as observed by THIS load (what the loaded data is built from, not the live disk). Absent on hand-built data. */
+  fileSigs?: ReadonlyMap<string, string>;
 }
 
 export const GRIB_EXT_RE = /\.(grb2?|grib2?)$/i;
@@ -296,6 +298,7 @@ export function loadGribDir(dir: string, cache?: GribFileCache): GribCurrentsDat
   const warnings: string[] = [];
   const slots: TimeSlot[] = [];
   const files: string[] = [];
+  const fileSigs = new Map<string, string>();
   const present = new Set<string>();
   for (const name of entries) {
     const full = path.join(dir, name);
@@ -307,6 +310,7 @@ export function loadGribDir(dir: string, cache?: GribFileCache): GribCurrentsDat
     } catch {
       continue; // vanished between listing and stat
     }
+    fileSigs.set(name, sig);
 
     const cached = cache?.get(name);
     let fileSlots: TimeSlot[];
@@ -341,7 +345,7 @@ export function loadGribDir(dir: string, cache?: GribFileCache): GribCurrentsDat
   if (cache) {
     for (const key of [...cache.keys()]) if (!present.has(key)) cache.delete(key);
   }
-  return { dir, files, series: buildGridSeries(slots), warnings };
+  return { dir, files, series: buildGridSeries(slots), warnings, fileSigs };
 }
 
 /**

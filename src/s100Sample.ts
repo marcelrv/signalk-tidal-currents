@@ -55,10 +55,11 @@
 import type { ApiState } from './api.js';
 import { BboxWrap, createResolveCtxForBox } from './bbox.js';
 import { type Grib2Grid } from './grib2.js';
-import { GridSeries, TimeDependence, bracketIndex, gribSeriesDefinedAt, gribSubsetSeries } from './gribcurrents.js';
+import { GridSeries, TimeDependence, bracketIndex, gribSeriesDefinedAt } from './gribcurrents.js';
 import { KNOTS_TO_MS } from './predict.js';
+import { selectExplicitSource } from './s100Source.js';
 import { CtxLayer, claimAt, stationReachKm } from './resolve.js';
-import { LEGACY_HARMONIC_ID, S100Dynamicity, S100Instance, S100_MAX_STEPS, S111Data, S111InstanceValues } from './s100Types.js';
+import { S100Dynamicity, S100Instance, S100_MAX_STEPS, S111Data, S111InstanceValues } from './s100Types.js';
 
 /** Default value budget: nodes x steps summed over all instances (about 32 MB of raw float32 pairs). Dirk's largest request (#19): about 3.5 x 3.5 degrees, 96 h, at the source's own steps. */
 export const S100_DEFAULT_BUDGET = 4_000_000;
@@ -496,23 +497,9 @@ async function sampleGrid(state: ApiState, req: S100SampleRequest, opts: S100Sam
   let layers: CtxLayer[] = ctx.layers;
   const explicit = source !== 'merged';
   if (explicit) {
-    const named = ctx.snapshot.find((l) => l.datasetId === source);
-    if (named) {
-      if (named.type !== 'grib2') throw new S100RequestError(`source '${source}' is not a GRIB dataset (only GRIB is sampled here)`);
-      layers = ctx.layers.filter((l) => l.type === 'grib2' && l.datasetId === source);
-    } else if (source.startsWith('grib:') && source.length > 5) {
-      // An unstacked file, as `/coverage` lists it: `grib:<dataset-relative file>`. Served as its own layer over just that file.
-      const file = source.slice(5);
-      if (!ctx.grib || !ctx.fullLayers.some((l) => l.type === 'grib2' && !l.stack) || !ctx.grib.series.some((s) => s.files.includes(file)))
-        throw new S100RequestError(`unknown source '${source}'`);
-      const fallback = ctx.layers.find((l) => l.type === 'grib2' && !l.stack);
-      layers = fallback
-        ? [{ ...fallback, datasetId: source, files: new Set([file]), series: gribSubsetSeries(ctx.grib, new Set([file])) }]
-        : [];
-    } else if (source.startsWith('utcef:') || source === LEGACY_HARMONIC_ID) {
-      throw new S100RequestError(`source '${source}' is not a GRIB dataset (only GRIB is sampled here)`);
-    } else throw new S100RequestError(`unknown source '${source}'`);
-    if (layers.length === 0) throw new S100RequestError(`source '${source}' has no data in the requested box`);
+    const sel = selectExplicitSource(ctx, source, 'grid');
+    if ('error' in sel) throw new S100RequestError(sel.error);
+    layers = (sel as Extract<typeof sel, { kind: 'grib' }>).layers;
   } else if (!ctx.layers.some((l) => l.type === 'grib2')) {
     throw new S100RequestError('no GRIB data in the requested box');
   }

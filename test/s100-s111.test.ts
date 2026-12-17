@@ -19,7 +19,8 @@ import {
   parseIsoDurationMs,
   parseS111Query,
   s111Contributing,
-  s111DepthEntries,
+  s111Versions,
+  S111Contributing,
   s111Etag,
   s111FileName,
   s111Issued,
@@ -71,6 +72,21 @@ const rejected = (query: Record<string, unknown>, now = NOW): string => {
   assert.ok('status' in r, `expected a 400 for ${JSON.stringify(query)}`);
   assert.equal((r as { status: number }).status, 400);
   return (r as { error: string }).error;
+};
+
+const contrib = (state: ApiState, req: S111Request): S111Contributing => {
+  const c = s111Contributing(state, req);
+  assert.ok(!('status' in c), JSON.stringify(c));
+  return c as S111Contributing;
+};
+const contribErr = (state: ApiState, req: S111Request): { status: number; error: string } => {
+  const c = s111Contributing(state, req);
+  assert.ok('status' in c, 'expected an error result');
+  return c as { status: 400 | 404; error: string };
+};
+const touch = (file: string, ms = 5000): void => {
+  const st = fs.statSync(file);
+  fs.utimesSync(file, st.atime, new Date(st.mtimeMs + ms));
 };
 
 // ── parse ──
@@ -140,6 +156,20 @@ test('parseS111Query: every bad request is a 400', () => {
     { ...base, depth: 'deep' },
     { ...base, depth: 'Infinity' },
     { ...base, depth: '' },
+    { ...base, depth: '0x1A' },
+    { ...base, depth: ' 5' },
+    { ...base, depth: '1e2' },
+    { ...base, depth: '.5' },
+    { ...base, depth: '5.' },
+    { ...base, depth: '+5' },
+    { ...base, start: '2026-02-30T00:00:00Z' },
+    { ...base, start: '2026-02-29T00:00:00Z' },
+    { ...base, start: '2026-04-31T00:00:00Z' },
+    { ...base, start: '2026-01-01T24:00:01Z' },
+    { ...base, start: '2026-01-01T23:59:60Z' },
+    { ...base, start: '2026-01-01T25:00:00Z' },
+    { ...base, start: '2026-01-01T00:60:00Z' },
+    { ...base, start: '2026-01-01T00:00:00+24:00' },
     { ...base, layout: 'both' },
     { ...base, source: '' },
   ])
@@ -227,10 +257,10 @@ test('s111Etag: merged follows a higher-priority station dataset in reach (even 
 
   // The station dataset is a contributor of the merged request in both boxes, and of no explicit one.
   for (const bbox of [inBox, outside]) {
-    const ids = s111Contributing(state, parsed({ bbox })).contributors.map((c) => c.id);
-    assert.deepEqual(ids, ['UA', 'A'], bbox);
+    const ids = contrib(state, parsed({ bbox })).contributors.map((c) => c.id);
+    assert.deepEqual(ids.slice(0, 2), ['UA', 'A'], bbox);
     assert.deepEqual(
-      s111Contributing(state, parsed({ bbox, source: 'A' })).contributors.map((c) => c.id),
+      contrib(state, parsed({ bbox, source: 'A' })).contributors.map((c) => c.id),
       ['A'],
     );
   }
@@ -273,7 +303,7 @@ test('s111FileName: stable for defaulted windows, distinct for explicit ones, gr
   });
   const name = (q: Record<string, unknown>, now = NOW): string => {
     const r = parsed({ bbox: W, ...q }, now);
-    return s111FileName(r, s111DepthEntries(s111Contributing(state, r)));
+    return s111FileName(r, contrib(state, r).depths);
   };
   const base = name({});
   assert.match(base, /^S111_tidal-currents_grid_dauto_merged_[0-9a-f]{8}\.h5$/, 'two depths are candidates');
@@ -297,7 +327,7 @@ test('s111FileName: stable for defaulted windows, distinct for explicit ones, gr
   // One candidate depth: its slug; the name does not need the depth parameter.
   const only = stateOf({ grib: { 'd.grb2': atDepth(A(), 10) }, stack: [{ id: 'D', type: 'grib2', files: ['d.grb2'] }] }).state;
   const r = parsed({ bbox: W });
-  assert.match(s111FileName(r, s111DepthEntries(s111Contributing(only, r))), /_grid_d10_merged_/);
+  assert.match(s111FileName(r, contrib(only, r).depths), /_grid_d10_merged_/);
 
   const weird = parsed({ bbox: W, source: '  Grib:Sub/Dir/ÄÖ file (v2).grb2 ' + 'x'.repeat(80) });
   const n = s111FileName(weird, []);
@@ -340,10 +370,164 @@ test('ifNoneMatch: weak comparison, lists, *, arrays, quoted commas, malformed',
 test('s111Issued: newest lastUpdated of the contributors, else the request start', () => {
   const t1 = '2026-01-01T00:00:00.000Z';
   const t2 = '2026-01-05T12:00:00.000Z';
-  assert.equal(s111Issued([{ lastUpdated: t1 }, { lastUpdated: t2 }, { lastUpdated: null }], 42), Date.parse(t2));
-  assert.equal(s111Issued([{ lastUpdated: null }], 42), 42);
+  assert.equal(s111Issued([{ updatedMs: Date.parse(t1) }, { updatedMs: Date.parse(t2) }, { updatedMs: null }], 42), Date.parse(t2));
+  assert.equal(s111Issued([{ updatedMs: null }], 42), 42);
   assert.equal(s111Issued([], 42), 42);
   const { state } = stateOf({ grib: { 'a.grb2': A() }, stack: [STACK[0]] });
-  const c = s111Contributing(state, parsed({ bbox: W })).contributors;
+  const c = contrib(state, parsed({ bbox: W })).contributors;
   assert.ok(s111Issued(c, 1) > 1e12, 'a real file mtime');
+});
+
+test('parseS111Query: calendar validation, depth decimals, a non-finite clock throws', () => {
+  assert.equal(parsed({ bbox: W, start: '2024-02-29T00:00:00Z' }).start, Date.UTC(2024, 1, 29), 'a leap day');
+  assert.equal(parsed({ bbox: W, start: '2026-01-01T24:00:00Z' }).start, Date.UTC(2026, 0, 2), '24:00:00 is the end of the day');
+  assert.equal(parsed({ bbox: W, start: '2026-01-01T00:00:00.250+05:30' }).start, Date.UTC(2025, 11, 31, 18, 30, 0, 250));
+  for (const d of ['0', '5', '2.5', '0.5', '10.25']) assert.equal(parsed({ bbox: W, depth: d }).depth, Number(d));
+  assert.throws(() => parseS111Query({ bbox: W }, NaN), RangeError);
+  assert.throws(() => parseS111Query({ bbox: W }, Infinity), RangeError);
+});
+
+test('s111Versions: the plugin version and the installed @dirkwa/s-100 version are read, not "none"', () => {
+  const v = s111Versions();
+  assert.match(v.plugin, /^\d+\.\d+\.\d+/);
+  assert.notEqual(v.s100, 'none', '@dirkwa/s-100 is a dependency of this repo');
+  assert.match(v.s100, /^\d+\.\d+\.\d+/);
+  assert.equal(s111Versions(), v, 'memoised');
+});
+
+// ── Contributors: what the samplers consult ──
+
+test('s111Contributing: a coarse higher-priority grid with no node in the box contributes, for both layouts', () => {
+  const coarse = uvFields(50, 2, 2, 6, { u: 0.4, v: 0.2, forecastHours: 0 }); // nodes at 2,4,6,...: none inside the box below
+  const { state, gribDir } = stateOf({
+    grib: { 'c.grb2': coarse, 'a.grb2': A() },
+    stack: [
+      { id: 'C', type: 'grib2', files: ['c.grb2'] },
+      { id: 'A', type: 'grib2', files: ['a.grb2'] },
+    ],
+  });
+  const small = '5.12,53.12,5.18,53.18';
+  const grid = contrib(state, parsed({ bbox: small }));
+  assert.ok(
+    grid.contributors.some((x) => x.id === 'C'),
+    'C reaches the box without a node in it',
+  );
+  assert.ok(grid.contributors.some((x) => x.id === 'A'));
+  const req = parsed({ bbox: small });
+  const before = s111Etag(state, req);
+  touch(path.join(gribDir!, 'c.grb2'));
+  assert.notEqual(s111Etag(state, req), before, 'rewriting the coarse file moves the ETag');
+
+  // With a station dataset too: both layouts see C.
+  const mixed = stateOf({
+    grib: { 'c.grb2': coarse },
+    utcef: { 'u.utcef': [['S1', 53.15, 5.15]] },
+    stack: [
+      { id: 'C', type: 'grib2', files: ['c.grb2'] },
+      { id: 'UA', type: 'utcef', files: ['u.utcef'] },
+    ],
+  });
+  for (const layout of ['grid', 'stations'] as const) {
+    const ids = contrib(mixed.state, parsed({ bbox: small, layout })).contributors.map((x) => x.id);
+    assert.ok(ids.includes('C') && ids.includes('UA'), `${layout}: ${ids}`);
+  }
+});
+
+test('s111Etag: source=grib:<file> and source=utcef:<file> of an owned file follow that file', () => {
+  const { state, gribDir, utcefDir } = stateOf({
+    grib: { 'a.grb2': A() },
+    utcef: { 'u.utcef': [['S1', 53.0, 5.0]] },
+    stack: [
+      { id: 'A', type: 'grib2', files: ['a.grb2'] },
+      { id: 'UA', type: 'utcef', files: ['u.utcef'] },
+    ],
+  });
+  const g = parsed({ bbox: W, source: 'grib:a.grb2' });
+  const u = parsed({ bbox: W, source: 'utcef:u.utcef', layout: 'stations' });
+  assert.deepEqual(
+    contrib(state, g).contributors.map((c) => c.files.map((f) => f[0])),
+    [['a.grb2']],
+  );
+  assert.deepEqual(
+    contrib(state, u).contributors.map((c) => c.files.map((f) => f[0])),
+    [['u.utcef']],
+  );
+  const [eg, eu] = [s111Etag(state, g), s111Etag(state, u)];
+  touch(path.join(gribDir!, 'a.grb2'));
+  assert.notEqual(s111Etag(state, g), eg);
+  assert.equal(s111Etag(state, u), eu);
+  touch(path.join(utcefDir!, 'u.utcef'));
+  assert.notEqual(s111Etag(state, u), eu);
+});
+
+test('s111Contributing: unknown ids, the other layout and an empty box are error results, not ETags', () => {
+  const { state } = stateOf({
+    grib: { 'a.grb2': A() },
+    utcef: { 'u.utcef': [['S1', 53.0, 5.0]] },
+    stack: [
+      { id: 'A', type: 'grib2', files: ['a.grb2'] },
+      { id: 'UA', type: 'utcef', files: ['u.utcef'] },
+    ],
+  });
+  const err = (q: Record<string, unknown>) => contribErr(state, parsed({ bbox: W, ...q }));
+  assert.equal(err({ source: 'nope' }).status, 400);
+  assert.match(err({ source: 'nope' }).error, /unknown source 'nope'/);
+  assert.equal(err({ source: 'grib:zzz.grb2' }).status, 400);
+  assert.equal(err({ source: 'UA' }).status, 400, 'a station dataset as layout=grid');
+  assert.match(err({ source: 'UA' }).error, /not a GRIB dataset/);
+  assert.equal(err({ source: 'utcef:u.utcef' }).status, 400);
+  assert.equal(err({ source: 'A', layout: 'stations' }).status, 400, 'a GRIB dataset as layout=stations');
+  assert.match(err({ source: 'A', layout: 'stations' }).error, /layout=grid/);
+  assert.equal(err({ source: 'grib:a.grb2', layout: 'stations' }).status, 400);
+  assert.equal(err({ source: 'utcef:zzz', layout: 'stations' }).status, 400);
+  // Known data, nothing in the box: 404.
+  const far = { bbox: '100,10,101,11' };
+  assert.equal(contribErr(state, parsed({ ...far, source: 'A' })).status, 404);
+  assert.equal(contribErr(state, parsed({ ...far })).status, 404, 'merged grid, no GRIB near');
+  assert.equal(contribErr(state, parsed({ ...far, layout: 'stations' })).status, 404);
+  assert.equal(contribErr(state, parsed({ ...far, source: 'UA', layout: 'stations' })).status, 404);
+  assert.throws(() => s111Etag(state, parsed({ bbox: W, source: 'nope' })));
+});
+
+test('s111Etag: a far-away unowned UTCEF file does not move it; a near one does', () => {
+  const { state, utcefDir } = stateOf({
+    grib: { 'a.grb2': A() },
+    utcef: { 'far.utcef': [['F1', -40, 150]], 'near.utcef': [['N1', 53.0, 5.0]] },
+    stack: [{ id: 'A', type: 'grib2', files: ['a.grb2'] }],
+  });
+  for (const layout of ['grid', 'stations'] as const) {
+    const req = parsed({ bbox: W, layout });
+    const files = contrib(state, req).contributors.flatMap((c) => (c.kind === 'utcef' ? c.files.map((f) => f[0]) : []));
+    assert.deepEqual(files, ['near.utcef'], layout);
+  }
+  const req = parsed({ bbox: W });
+  const base = s111Etag(state, req);
+  const issued = s111Issued(contrib(state, req).contributors, 0);
+  touch(path.join(utcefDir!, 'far.utcef'), 3_600_000);
+  assert.equal(s111Etag(state, req), base, 'an unrelated file');
+  assert.equal(s111Issued(contrib(state, req).contributors, 0), issued, 'and it is not the issue time');
+  touch(path.join(utcefDir!, 'near.utcef'));
+  assert.notEqual(s111Etag(state, req), base);
+});
+
+test('s111Etag: it follows the LOADED data, not the live disk (a replaced file counts after the reload)', () => {
+  const dir = gribDirOf({ 'a.grb2': A() });
+  const state: ApiState = {
+    data: null,
+    error: null,
+    preferGrib: true,
+    grib: createGribSource(dir, 3_600_000), // never re-checks by itself
+    datasetRank: () => [{ id: 'A', type: 'grib2', files: ['a.grb2'] }],
+  };
+  const req = parsed({ bbox: W });
+  const base = s111Etag(state, req); // loads
+  const issued = s111Issued(contrib(state, req).contributors, 0);
+  fs.writeFileSync(path.join(dir, 'a.grb2'), fs.readFileSync(path.join(dir, 'a.grb2')));
+  touch(path.join(dir, 'a.grb2'), 60_000);
+  assert.equal(s111Etag(state, req), base, 'replaced on disk, not reloaded: old bytes, old ETag');
+  assert.equal(s111Issued(contrib(state, req).contributors, 0), issued);
+  state.grib!.invalidate();
+  state.grib!.get();
+  assert.notEqual(s111Etag(state, req), base, 'after the reload');
+  assert.ok(s111Issued(contrib(state, req).contributors, 0) > issued);
 });
