@@ -45,9 +45,10 @@ import type { ApiState } from './api.js';
 import { BboxWrap, createResolveCtxForBox, normalizeLon } from './bbox.js';
 import { currentSampleAt, isVectorCapable } from './predict.js';
 import { selectExplicitSource } from './s100Source.js';
-import { OWN_TIME_DEPENDENT, OWN_WINS, claimAt, ownWinFor, stationReachKm } from './resolve.js';
+import { OWN_TIME_DEPENDENT, OWN_WINS, ResolveCtx, claimAt, ownWinFor, stationReachKm } from './resolve.js';
 import {
   S100BudgetError,
+  S100NoDataError,
   S100RequestError,
   S100Suggestion,
   verifySuggestion,
@@ -97,6 +98,8 @@ export interface S100StationOptions {
   counters?: S100StationCounters;
   /** Source of the answer arrays: `alloc(n)` returns a NaN-filled `Float32Array` of length `n`, valid until the caller releases its lease (see `s100Pool.ts`). Default: a fresh array. Never called in probe mode. The returned S111Data step arrays are views into these arrays and become invalid when the lease is released. */
   alloc?: (n: number) => Float32Array;
+  /** A prebuilt resolve context for the box, used instead of building one (see `S100SampleOptions.ctx`). */
+  ctx?: ResolveCtx;
 }
 
 type Item = UtcefCurrentStation | IdxStation;
@@ -160,7 +163,7 @@ async function sampleStations(
   if (!Number.isFinite(budget) || budget < 1) throw new S100RequestError('budget must be positive');
   if (opts.signal?.aborted) throw abortError();
 
-  const ctx = createResolveCtxForBox(state, stationReachKm(state), box);
+  const ctx = opts.ctx ?? createResolveCtxForBox(state, stationReachKm(state), box);
   const explicit = source !== 'merged';
   const wantUtcef = ctx.layers.some((l) => l.type === 'utcef') && !!ctx.utcef && !!ctx.utcefIndex;
   const wantLegacy = ctx.layers.some((l) => l.type === 'harmonic') && !!ctx.harmonics && !!ctx.legacyIndex;
@@ -168,7 +171,7 @@ async function sampleStations(
   let legacyOnly = false;
   if (explicit) {
     const sel = selectExplicitSource(ctx, source, 'stations');
-    if ('error' in sel) throw new S100RequestError(sel.error);
+    if ('error' in sel) throw sel.reason === 'nodata' ? new S100NoDataError(sel.error) : new S100RequestError(sel.error);
     if (sel.kind === 'utcef') utcefFilter = sel.files;
     else legacyOnly = sel.kind === 'legacy';
   }
@@ -217,7 +220,7 @@ async function sampleStations(
       groups.push({ datasetId, kind: 'station', ranks, items: index.items });
     }
   }
-  if (groups.length === 0) throw new S100RequestError('no UTCEF or legacy current stations in the requested box');
+  if (groups.length === 0) throw new S100NoDataError('no UTCEF or legacy current stations in the requested box');
 
   const stations = groups.reduce((a, g) => a + g.ranks.length, 0);
   const steps = Math.floor((end - start) / stepMs) + 1;
@@ -239,7 +242,7 @@ async function sampleStations(
       sampleStations(
         state,
         { ...req, stepMs: c.stepMs ?? stepMs, end: c.end ?? end },
-        { budget, yieldMs: opts.yieldMs, signal: opts.signal, now: opts.now },
+        { budget, yieldMs: opts.yieldMs, signal: opts.signal, now: opts.now, ctx: opts.ctx },
         true,
       ) as Promise<boolean>;
     const { suggestion, bound } = await verifySuggestion(sg, probeWith);
@@ -337,6 +340,6 @@ async function sampleStations(
     });
     values.push({ speeds: speeds[gi], directions: directions[gi] });
   });
-  if (instances.length === 0) throw new S100RequestError('no station values inside the requested box and window');
+  if (instances.length === 0) throw new S100NoDataError('no station values inside the requested box and window');
   return { issued: Date.now(), layout: 'stations', instances, values };
 }

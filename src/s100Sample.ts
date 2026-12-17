@@ -58,7 +58,7 @@ import { type Grib2Grid } from './grib2.js';
 import { GridSeries, TimeDependence, bracketIndex, gribSeriesDefinedAt } from './gribcurrents.js';
 import { KNOTS_TO_MS } from './predict.js';
 import { selectExplicitSource } from './s100Source.js';
-import { CtxLayer, claimAt, stationReachKm } from './resolve.js';
+import { CtxLayer, ResolveCtx, claimAt, stationReachKm } from './resolve.js';
 import { S100Dynamicity, S100Instance, S100_MAX_STEPS, S111Data, S111InstanceValues } from './s100Types.js';
 
 /** Default value budget: nodes x steps summed over all instances (about 32 MB of raw float32 pairs). Dirk's largest request (#19): about 3.5 x 3.5 degrees, 96 h, at the source's own steps. */
@@ -79,6 +79,14 @@ export class S100RequestError extends Error {
   constructor(message: string) {
     super(message);
     this.name = 'S100RequestError';
+  }
+}
+
+/** The request is fine but nothing answers it: no data, nodes or values in the box and window (HTTP 404, where other request errors are 400). */
+export class S100NoDataError extends S100RequestError {
+  constructor(message: string) {
+    super(message);
+    this.name = 'S100NoDataError';
   }
 }
 
@@ -219,6 +227,12 @@ export interface S100SampleOptions {
    * The returned S111Data step arrays are views into these arrays and become invalid when the lease is released.
    */
   alloc?: (n: number) => Float32Array;
+  /**
+   * A prebuilt resolve context for the request's box (`createResolveCtxForBox(state, stationReachKm(state), box)`), used
+   * instead of building one: `/s111` hashes its ETag from the same context it samples, so both come from one snapshot.
+   * Behaviour is otherwise unchanged; budget probes reuse it.
+   */
+  ctx?: ResolveCtx;
 }
 
 // ── Planning ──
@@ -493,20 +507,20 @@ async function sampleGrid(state: ApiState, req: S100SampleRequest, opts: S100Sam
   const wantDepth = req.depth === undefined ? undefined : depthKey(req.depth);
   if (opts.signal?.aborted) throw abortError();
 
-  const ctx = createResolveCtxForBox(state, stationReachKm(state), box);
+  const ctx = opts.ctx ?? createResolveCtxForBox(state, stationReachKm(state), box);
   let layers: CtxLayer[] = ctx.layers;
   const explicit = source !== 'merged';
   if (explicit) {
     const sel = selectExplicitSource(ctx, source, 'grid');
-    if ('error' in sel) throw new S100RequestError(sel.error);
+    if ('error' in sel) throw sel.reason === 'nodata' ? new S100NoDataError(sel.error) : new S100RequestError(sel.error);
     layers = (sel as Extract<typeof sel, { kind: 'grib' }>).layers;
   } else if (!ctx.layers.some((l) => l.type === 'grib2')) {
-    throw new S100RequestError('no GRIB data in the requested box');
+    throw new S100NoDataError('no GRIB data in the requested box');
   }
 
   const plans = plansFor(layers, box, stride, start, end, wantDepth);
   if (plans.length === 0)
-    throw new S100RequestError(
+    throw new S100NoDataError(
       wantDepth === undefined
         ? 'no GRIB nodes and times inside the requested box and window'
         : `no GRIB nodes and times at depth ${wantDepth} m inside the requested box and window`,
@@ -520,7 +534,7 @@ async function sampleGrid(state: ApiState, req: S100SampleRequest, opts: S100Sam
       sampleGrid(
         state,
         { ...req, stride: c.stride ?? stride, end: c.end ?? end },
-        { budget, yieldMs: opts.yieldMs, signal: opts.signal, now: opts.now },
+        { budget, yieldMs: opts.yieldMs, signal: opts.signal, now: opts.now, ctx: opts.ctx },
         true,
       ) as Promise<boolean>;
     const { suggestion, bound } = await verifySuggestion(raw, probeWith);
@@ -718,7 +732,7 @@ async function sampleGrid(state: ApiState, req: S100SampleRequest, opts: S100Sam
   }
 
   if (probe) return depths.size > 0;
-  if (instances.length === 0) throw new S100RequestError('no GRIB values inside the requested box and window');
+  if (instances.length === 0) throw new S100NoDataError('no GRIB values inside the requested box and window');
   counters.claims = ctx.counters.claims;
   counters.layerProbes = ctx.counters.layerProbes;
   // One depth per file (S-111 root attribute): a subsurface field is not written as surface, mixed depths are refused.

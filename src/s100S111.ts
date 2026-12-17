@@ -20,7 +20,7 @@ import { createRequire } from 'node:module';
 import type { ApiState } from './api.js';
 import { BboxWrap, createResolveCtxForBox, parseBboxWrap, resolverBbox } from './bbox.js';
 import { isVectorCapable } from './predict.js';
-import { stationReachKm, utcefLayerFilesReaching } from './resolve.js';
+import { ResolveCtx, stationReachKm, utcefLayerFilesReaching } from './resolve.js';
 import { sourceTypeOrder } from './s100Coverage.js';
 import { MAX_EPOCH_MS, S100_DEFAULT_BUDGET, S100_MAX_STEPS } from './s100Sample.js';
 import { S100_DEFAULT_STEP_MS, ranksIn } from './s100SampleStations.js';
@@ -251,11 +251,12 @@ const mtimeOf = (sig: string | undefined): number | null => {
  *   that can reach the box (GRIB: the series the resolver kept for the box; UTCEF: the files whose station reach meets it).
  *   A higher-priority source claims positions without having a node in the box, so it counts.
  * - explicit source: the one the samplers' own selection (`selectExplicitSource`) resolves, with its files.
- * Sync and cheap: no sampling, no disk access.
+ * Sync and cheap: no sampling, no disk access. `prebuilt` = the resolve context to read instead of building one.
  */
-export function s111Contributing(state: ApiState, req: S111Request): S111Contributing | S111ContributingError {
+export function s111Contributing(state: ApiState, req: S111Request, prebuilt?: ResolveCtx): S111Contributing | S111ContributingError {
   const reach = stationReachKm(state);
-  const ctx = createResolveCtxForBox(state, reach, req.box);
+  // `prebuilt` must be a context made for this box in the same synchronous block (the job passes the one it samples from).
+  const ctx = prebuilt ?? createResolveCtxForBox(state, reach, req.box);
   const vmap = state.datasetVersions?.();
   const out: S111Contributor[] = [];
   const depths = new Set<number>();

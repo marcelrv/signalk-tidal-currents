@@ -724,12 +724,19 @@ export function buildCoverage(state: ApiState, box: BboxWrap, opts: CoverageOpti
   };
 }
 
+/** No current data at all (harmonics, GRIB, UTCEF stations): `/coverage` and `/s111` answer 503 with {@link NO_CURRENT_DATA}. */
+export function noCurrentData(state: ApiState): boolean {
+  const utcef = state.utcef?.get() ?? null;
+  return !state.data && !state.grib?.get() && !(utcef && utcef.currentStations.length > 0);
+}
+
+/** A fixed public message: `state.error` can carry file paths. The plugin status already reports it server-side. */
+export const NO_CURRENT_DATA = 'no current data loaded';
+
 /** The route handler behind the `api.ts` stub: parameter checks, the 503 rule, and the JSON answer. */
 export function handleCoverageRequest(state: ApiState, req: Req, res: Res): void {
-  const utcef = state.utcef?.get() ?? null;
-  if (!state.data && !state.grib?.get() && !(utcef && utcef.currentStations.length > 0)) {
-    // A fixed public message: `state.error` can carry file paths. The plugin status already reports it server-side.
-    res.status(503).json({ error: 'no current data loaded' });
+  if (noCurrentData(state)) {
+    res.status(503).json({ error: NO_CURRENT_DATA });
     return;
   }
   const box = parseBboxWrap(req.query.bbox);
