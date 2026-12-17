@@ -169,6 +169,8 @@ test('a water-level file takes its datum from the source when it has none, and t
 
 test('water-level file checks: vocabulary, method pair and a missing method each drop only that file', () => {
   const raw = rawCatalogFixture('catalog-1.1.0-waterlevel.json');
+  // The linked currents source lists these regions, so only the datum/method checks can drop the files.
+  withCurrentsRegions(raw, ['P', 'Q', 'R', 'S', 'T']);
   const wl = raw.sources[1];
   const base = wl.files[0];
   wl.files = [
@@ -184,7 +186,29 @@ test('water-level file checks: vocabulary, method pair and a missing method each
     (document.sources[1].files as any[]).map((f) => f.region_id),
     ['A'],
   );
-  assert.equal(warnings.filter((w) => /cur-wl/.test(w)).length, 5);
+  const wlWarnings = warnings.filter((w) => /cur-wl/.test(w));
+  assert.equal(wlWarnings.length, 5);
+  assert.ok(
+    wlWarnings.some((w) => /"P".*datum_method "raw" is not allowed/.test(w)),
+    wlWarnings.join('\n'),
+  );
+  assert.ok(
+    wlWarnings.some((w) => /"Q".*unknown vertical_datum "xyz"/.test(w)),
+    wlWarnings.join('\n'),
+  );
+  assert.ok(
+    wlWarnings.some((w) => /"R".*unknown datum_method "magic"/.test(w)),
+    wlWarnings.join('\n'),
+  );
+  assert.ok(
+    wlWarnings.some((w) => /"S".*no datum_method/.test(w)),
+    wlWarnings.join('\n'),
+  );
+  assert.ok(
+    wlWarnings.some((w) => /"T".*no currents_region_id/.test(w)),
+    wlWarnings.join('\n'),
+  );
+  assert.ok(!wlWarnings.some((w) => /is not a region of/.test(w)), 'none was dropped by the linked-region rule');
 });
 
 test('rule R1 compares the last path segment of the url_template with <region_id>_wl_<tag>.grb2', () => {

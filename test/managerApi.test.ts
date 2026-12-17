@@ -1734,3 +1734,31 @@ test('mixed-case WaterLevel/ orphan directory is visible in /datasets and deleta
   assert.equal((await h.call('DELETE', '/datasets/:id', { params: { id: ds[0].id } })).statusCode, 200);
   assert.ok(!fs.existsSync(path.join(h.dataDir, 'WaterLevel/stray.grb2')));
 });
+
+test('DELETE works when a type folder is itself a symlink to other storage (currents and water level); a nested link out of it is refused', async () => {
+  const h = wlHarness([curI('A'), wlI('A')]);
+  const storage = fs.mkdtempSync(path.join(os.tmpdir(), 'signalk-tidal-usb-'));
+  try {
+    for (const dir of ['grib', 'waterlevel']) {
+      fs.cpSync(path.join(h.dataDir, dir), path.join(storage, dir), { recursive: true });
+      fs.rmSync(path.join(h.dataDir, dir), { recursive: true });
+      fs.symlinkSync(path.join(storage, dir), path.join(h.dataDir, dir), 'dir');
+    }
+  } catch {
+    return; // no symlinks here
+  }
+  assert.equal((await h.call('DELETE', '/datasets/:id', { params: { id: 'cur-wl:A:forecast' } })).statusCode, 200);
+  assert.equal((await h.call('DELETE', '/datasets/:id', { params: { id: 'cur-grib:A:forecast' } })).statusCode, 200);
+  assert.ok(!fs.existsSync(path.join(storage, 'waterlevel/A/f.grb2')));
+  assert.ok(!fs.existsSync(path.join(storage, 'grib/A/forecast.grb2')));
+  assert.deepEqual(readManifest(h.manifestPath).installs, []);
+
+  // A link INSIDE the type folder that leads out of it is still refused and keeps the install tracked.
+  const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'signalk-tidal-outside-'));
+  fs.writeFileSync(path.join(outside, 'forecast.grb2'), 'x');
+  const nested = wlHarness([curI('B')]);
+  fs.rmSync(path.join(nested.dataDir, 'grib/B'), { recursive: true });
+  fs.symlinkSync(outside, path.join(nested.dataDir, 'grib/B'), 'dir');
+  assert.equal((await nested.call('DELETE', '/datasets/:id', { params: { id: 'cur-grib:B:forecast' } })).statusCode, 500);
+  assert.ok(fs.existsSync(path.join(outside, 'forecast.grb2')));
+});

@@ -345,11 +345,12 @@ function waterLevelOrphanRefusal(mgr: ManagerState, filename: string, target: st
   return null;
 }
 
-/** Deletes one tracked file; null = gone (a missing file or folder counts), else an error code. The real parent must stay inside the real data dir. */
+/** Deletes one tracked file; null = gone (a missing file or folder counts), else an error code. The real parent must stay inside the real type folder (first path segment: grib/, waterlevel/, ...), the rule downloads write by. That folder may itself be a link to other storage; a nested link leading out of it is refused. */
 function unlinkManaged(dataDir: string, target: string): string | null {
   try {
+    const typeDir = path.relative(dataDir, target).split(path.sep)[0];
     const parent = fs.realpathSync(path.dirname(target));
-    const root = fs.realpathSync(dataDir);
+    const root = fs.realpathSync(path.join(dataDir, typeDir));
     if (parent !== root && !parent.startsWith(root + path.sep)) return 'EOUTSIDE';
     fs.unlinkSync(target);
     return null;
