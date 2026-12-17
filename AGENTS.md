@@ -204,6 +204,11 @@ stepMs?, source?}, opts)` → `S111Data` with `layout: 'stations'` (4b): one
   arrays are read until then (don't mutate them). `writeS111File` /
   `writeS104File` read the file straight into one exact-size, standalone
   `Uint8Array` (tests, small files; holds the whole file here).
+  `writeS111Shared` / `writeS104Shared` → `S100SharedFile` (`size`, `open()` =
+  independent reader with its own handle/buffer/stall timer, `close()`): one
+  generation, many readers; the temp dir is refcounted (handle + readers) and
+  an unclosed idle handle closes itself after the stall time. The stream forms
+  are `open()` + `close()` on it. Same data (same `issued`) = identical bytes.
   `precision: null` = no rounding; an undefined field keeps its default.
   `s100WriterAvailable()` → `{ok}|{ok:false,reason}`. `@dirkwa/s-100` is an
   **optionalDependency** (Node >= 22.18; the plugin keeps `>=18`; about 22 MB per
