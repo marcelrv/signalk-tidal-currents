@@ -883,7 +883,7 @@ const s100OpenApi = {
         parameters: [
           ...S100_FILE_PARAMS,
           S100_SOURCE_PARAM(
-            '"merged" (default): priority ownership as /vector decides it, nodes owned by another source are FILL. ' +
+            '"merged" (default, reserved: no dataset has this id): priority ownership as /vector decides it, nodes owned by another source are FILL. ' +
               'Or a current source `id` from /coverage (quantity current), as the layout accepts it: layout=grid the id of a GRIB dataset (install id, ' +
               '`orphan:grib:<file>` or `grib:<file>`), layout=stations the id of a UTCEF or harmonic dataset (install id, `orphan:utcef:<file>`, `utcef:<file>` or ' +
               '`legacy:harmonic`); file = dataset-relative path. That dataset alone, wherever it has values (higher-priority sources are not consulted). ' +
@@ -1037,7 +1037,7 @@ const s100OpenApi = {
           id: {
             type: 'string',
             description:
-              'The dataset id. A current source id is usable as `source=` of /s111; a waterLevel source id (s104Eligible true) as `source=` of /s104. A manifest install id, `orphan:grib:<file>`, `orphan:utcef:<file>`, ' +
+              'The dataset id (catalog ids never start with `grib:`, `utcef:`, `orphan:` or `legacy:` and are never `merged`: that is the selector vocabulary). A current source id is usable as `source=` of /s111; a waterLevel source id (s104Eligible true) as `source=` of /s104. A manifest install id, `orphan:grib:<file>`, `orphan:utcef:<file>`, ' +
               '`grib:<file>` or `utcef:<file>` (files no stack entry owns; file = dataset-relative path), or `legacy:harmonic` (legacy ' +
               'harmonic stations when the stack has no harmonic entry). /s111 accepts the GRIB ids with layout=grid and the UTCEF / harmonic ids with layout=stations. A grid dataset with several depths appears once per depth with the same id.',
           },

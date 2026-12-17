@@ -1905,6 +1905,32 @@ test('plugin: a harmonic install with non-string files is skipped, the loaded pa
   }
 });
 
+test('coverage: a stack dataset with a reserved id (merged) is not listed; the others are', async () => {
+  const state = stateOf({
+    grib: { 'a.grb2': A(), 'c.grb2': A() },
+    stack: [
+      { id: 'merged', type: 'grib2', files: ['a.grb2'] },
+      { id: 'OK', type: 'grib2', files: ['c.grb2'] },
+    ],
+  });
+  const got = ids(await cover(state, W));
+  assert.ok(!got.includes('merged'), got.join());
+  assert.ok(got.includes('OK'));
+});
+
+test('coverage: the top-level ETag follows the dataset priority even when only one dataset has data in the box', async () => {
+  const G: StackEntry = { id: 'G', type: 'grib2', files: ['g.grb2'] };
+  const U: StackEntry = { id: 'U', type: 'utcef', files: ['u.utcef'] };
+  let stack = [G, U];
+  const state = stateOf({ grib: { 'g.grb2': A() }, utcef: { 'u.utcef': [['P', 10, 10]] }, stack: () => stack });
+  const gu = await cover(state, W);
+  stack = [U, G];
+  const ug = await cover(state, W);
+  assert.deepEqual(ids(gu), ['G']);
+  assert.deepEqual(ug.sources, gu.sources);
+  assert.notEqual(ug.etag, gu.etag);
+});
+
 // ── Review follow-ups ──
 
 test('coverage: GRIB time fields describe one axis (steps from the dataset-wide distinct valid times)', async () => {

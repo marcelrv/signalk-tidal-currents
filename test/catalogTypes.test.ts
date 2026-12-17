@@ -454,3 +454,35 @@ test('a separation source drops a file whose filename is already used in the sam
   assert.equal(document.sources.find((x) => x.id === 'sep-grids')!.files.length, 2);
   assert.ok(warnings.some((w) => /duplicate filename/.test(w)));
 });
+
+test('drops sources whose id collides with the plugin selector vocabulary, with a warning', () => {
+  const src = (id: string) => ({
+    id,
+    source: 'x',
+    type: 'grib2',
+    name: id,
+    description: '',
+    contributor: '',
+    url: 'https://example.org',
+    tags: [],
+    region: region(),
+    update_check: updateCheck(),
+    files: [staticFile()],
+  });
+  const { document, warnings } = validateCatalogDocument(
+    validDoc([
+      src('merged'),
+      src('grib:x'),
+      src('legacy:harmonic'),
+      src('utcef:a'),
+      src('orphan:grib:a'),
+      src('merged-model'),
+      src('good'),
+    ]),
+  );
+  assert.deepEqual(
+    document.sources.map((s) => s.id),
+    ['merged-model', 'good'],
+  );
+  assert.equal(warnings.filter((w) => /reserved/.test(w)).length, 5, warnings.join('; '));
+});

@@ -48,6 +48,7 @@ import * as path from 'node:path';
 import type { ApiState, DatasetVersion, Req, Res } from './api.js';
 import { BboxWrap, createResolveCtxForBox, normalizeLon, parseBboxWrap } from './bbox.js';
 import type { CoverageBboxDto, CoverageDepthDto, CoverageDto, CoverageFileDto, CoverageSourceDto } from './currentsS100Api.js';
+import { RESERVED_SOURCE_ID } from './catalogTypes.js';
 import { GridSeries, gribSubsetSeries } from './gribcurrents.js';
 import { isVectorCapable } from './predict.js';
 import { CtxLayer, ResolveCtx, stationReachKm } from './resolve.js';
@@ -287,6 +288,13 @@ interface GridPiece {
   slots: Slots;
 }
 
+/**
+ * A stack dataset whose id is `merged` or a `grib:` / `utcef:` / `legacy:` label (a manifest from an older plugin;
+ * the catalog now drops such ids) cannot be selected: the samplers read it as their own vocabulary. Not listed.
+ * `orphan:` ids are the plugin's own (index.ts) and stay.
+ */
+const unselectable = (id: string | undefined): boolean => id !== undefined && RESERVED_SOURCE_ID.test(id) && !id.startsWith('orphan:');
+
 function currentSources(state: ApiState, ctx: ResolveCtx, box: BboxWrap): SourceOut[] {
   const versions = state.datasetVersions?.();
   const out: SourceOut[] = [];
@@ -297,7 +305,8 @@ function currentSources(state: ApiState, ctx: ResolveCtx, box: BboxWrap): Source
   /** Dataset of a file of `type`: the first stack entry (priority order) that owns it, else `grib:<file>` / `utcef:<file>` (the samplers' label, and their `source=`). */
   const datasetOfFile = (type: 'grib2' | 'utcef', file: string | undefined): string => {
     const owner = ctx.snapshot.find(
-      (l) => l.stack && l.type === type && l.datasetId !== undefined && file !== undefined && l.files?.has(file),
+      (l) =>
+        l.stack && l.type === type && l.datasetId !== undefined && !unselectable(l.datasetId) && file !== undefined && l.files?.has(file),
     );
     if (owner) return owner.datasetId!;
     return type === 'grib2' ? `grib:${file ?? 'unknown'}` : `utcef:${file ?? 'unknown'}`;
@@ -402,6 +411,7 @@ function currentSources(state: ApiState, ctx: ResolveCtx, box: BboxWrap): Source
   const order: Array<() => void> = [];
   const subsetOf = new Map<string, GridSeries[]>();
   for (const layer of ctx.layers) {
+    if (unselectable(layer.datasetId)) continue;
     if (layer.type === 'grib2') {
       const full = fullOf(layer);
       for (const series of full.series ?? []) {
@@ -609,8 +619,12 @@ export function buildCoverage(state: ApiState, box: BboxWrap, opts: CoverageOpti
   const quantity = opts.quantity;
   const reach = stationReachKm(state);
   const sources: Array<Omit<CoverageSourceDto, 'rank'>> = [];
+  // Dataset ids in priority order from the snapshot this answer is built from: a swap of two datasets that leaves the
+  // listed entries and ranks alone (one has no data in the box) still changes the order a client may rely on.
+  let datasetOrder: Array<string | null> = [];
   if (quantity !== 'waterLevel') {
     const ctx = createResolveCtxForBox(state, reach, box);
+    datasetOrder = ctx.snapshot.map((l) => l.datasetId ?? null);
     for (const s of currentSources(state, ctx, box)) sources.push(s.dto);
   }
   if (quantity !== 'current') {
@@ -645,6 +659,7 @@ export function buildCoverage(state: ApiState, box: BboxWrap, opts: CoverageOpti
       S100_DEFAULT_BUDGET,
       S100_MAX_STEPS,
       ranked,
+      datasetOrder,
       typeOrder,
       reach,
       [bbox.west, bbox.south, bbox.east, bbox.north],

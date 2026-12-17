@@ -328,10 +328,20 @@ function validateSeparationFile(raw: any, sourceId: string, warnings: string[]):
   return f;
 }
 
+/**
+ * The plugin's own `source=` vocabulary: `merged` (priority-merged mode) and the `grib:` / `utcef:` / `orphan:` /
+ * `legacy:` label prefixes. A catalog dataset id must not collide with it. A plain constant: no S-100 import here.
+ */
+export const RESERVED_SOURCE_ID = /^(merged$|(grib|utcef|orphan|legacy):)/;
+
 function validateSource(raw: any, warnings: string[]): CatalogSource | null {
   const id = raw?.id;
   if (typeof id !== 'string' || !id) {
     warnings.push('dropped a catalog source with no id');
+    return null;
+  }
+  if (RESERVED_SOURCE_ID.test(id)) {
+    warnings.push(`source "${id}": id is reserved ("merged" or a grib:/utcef:/orphan:/legacy: prefix) — dropped`);
     return null;
   }
   if (!SOURCE_TYPES.has(raw.type)) {
