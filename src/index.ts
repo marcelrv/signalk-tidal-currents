@@ -85,7 +85,11 @@ const DEFAULTS: Config = {
 // manager's own bookkeeping (catalog cache, install manifest, priority
 // override) at the root alongside them.
 /* eslint-disable @typescript-eslint/no-explicit-any */
-/** Manifest installs that have the fields the readers rely on (the file is hand-editable: a null or half-written entry is skipped, not a 500). */
+/**
+ * Manifest installs that have the fields the readers rely on (the file is hand-editable: a null or half-written entry is skipped, not a 500).
+ * The `type` value is deliberately not checked against the known catalog types: an install of a type this version does not know
+ * (e.g. a newer non-current GRIB product) keeps its files referenced, so they are never offered as `orphan:grib:` current sources.
+ */
 function wellFormedInstalls(manifestPath: string): ManifestInstall[] {
   return readManifest(manifestPath).installs.filter(
     (i) =>
