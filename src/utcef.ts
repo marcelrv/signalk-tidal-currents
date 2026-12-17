@@ -212,7 +212,9 @@ export function parseUtcef(
       if (requireChartDatum) {
         const datum = props.chart_datum;
         if (typeof datum !== 'string' || !Object.prototype.hasOwnProperty.call(UTCEF_CHART_DATUMS, datum)) {
-          warnings.push(`${sourceLabel}: height station "${id || name}" has missing or unknown chart_datum "${String(datum ?? '')}" in UTCEF ${version}`);
+          warnings.push(
+            `${sourceLabel}: height station "${id || name}" has missing or unknown chart_datum "${String(datum ?? '')}" in UTCEF ${version}`,
+          );
         }
       }
       heightStationCount++;

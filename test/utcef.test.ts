@@ -529,7 +529,10 @@ test('UTCEF 1.1.0: parses metadata.grid and validates height station chart_datum
   assert.equal(data.currentStations.length, 1);
   assert.equal(data.heightStationCount, 2);
   assert.deepEqual(data.grids?.['v11.utcef'], { lon0: 3.0, lat0: 51.0, dlon: 0.25, dlat: 0.25, nx: 4, ny: 3 });
-  assert.ok(data.warnings.some((w) => w.includes('H_BAD') && w.includes('chart_datum')), data.warnings.join('; '));
+  assert.ok(
+    data.warnings.some((w) => w.includes('H_BAD') && w.includes('chart_datum')),
+    data.warnings.join('; '),
+  );
   assert.ok(!data.warnings.some((w) => w.includes('H_OK')));
 });
 
