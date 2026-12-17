@@ -1195,12 +1195,14 @@ test('openapi: the plugin spec is well formed, every $ref resolves, every operat
   for (const r of refsOf(s100OpenApi)) resolveRef(s100OpenApi, r);
   assert.deepEqual(Object.keys(s100OpenApi.paths), ['/coverage', '/s111', '/s104']);
   assert.ok(spec.paths['/coverage']);
-  assert.equal(spec.paths['/s111'], undefined, '/s111 is not mounted');
+  assert.ok(spec.paths['/s111'], '/s111 is mounted');
+  assert.deepEqual(spec.paths['/s111'], (s100OpenApi.paths as any)['/s111']);
+  assert.notEqual(spec.paths['/s111'], (s100OpenApi.paths as any)['/s111'], 'not shared by reference');
   assert.equal(spec.paths['/s104'], undefined, '/s104 is not mounted');
   assert.deepEqual(spec.paths['/coverage'], (s100OpenApi.paths as any)['/coverage']);
   assert.notEqual(spec.paths['/coverage'], (s100OpenApi.paths as any)['/coverage'], 'not shared by reference');
   assert.notEqual(spec.components.schemas.CoverageResponse, (s100OpenApi.components.schemas as any).CoverageResponse);
-  assert.equal(spec.components.schemas.BudgetError, undefined, 'the 413 schema belongs to /s111 only');
+  assert.ok(spec.components.schemas.BudgetError && spec.components.schemas.QueueFullError, 'the /s111 error schemas are served');
 });
 
 test('openapi: every route the plugin registers has a path and method in the spec; /coverage is on the plugin router only', () => {
@@ -1215,8 +1217,7 @@ test('openapi: every route the plugin registers has a path and method in the spe
     const item = spec.paths[p.replace(/:([A-Za-z]+)/g, '{$1}')];
     return !item || !item[method];
   });
-  // /s111 is mounted since subproject 6 step 6; its path moves from the draft document into the served spec in step 7 (contract docs).
-  assert.deepEqual(missing, ['get /s111']);
+  assert.deepEqual(missing, []);
   // The /signalk/v2/api/currents mount (app.get) never gets /coverage.
   const v2: string[] = [];
   const plugin = pluginConstructor({
@@ -1235,16 +1236,17 @@ test('openapi: every route the plugin registers has a path and method in the spe
   assert.ok(!v2.some((p) => /coverage|s111|s104/.test(p)), v2.join(','));
 });
 
-test('openapi: /s111 and /s104 are drafts with the agreed parameters and responses; open questions are listed', () => {
+function S100_TRANSPORT(d: any): string {
+  return d['x-decisions'][0];
+}
+
+test('openapi: /s111 is implemented, /s104 is a draft; agreed parameters and responses', () => {
   const spec = pluginSpec();
-  const draft = s100OpenApi as any; // the drafts live in the standalone document only
+  const draft = s100OpenApi as any;
   for (const p of ['/s111', '/s104']) {
     const op = draft.paths[p].get;
-    assert.equal(op['x-status'], 'draft');
-    assert.match(op.description, /not mounted/);
     const names = op.parameters.map((x: any) => x.name);
     for (const n of ['bbox', 'start', 'end', 'source', 'layout', 'res']) assert.ok(names.includes(n), `${p} ${n}`);
-    assert.deepEqual(Object.keys(op.responses).sort(), ['200', '304', '400', '413', '501', '503']);
     assert.ok(op.responses['200'].content['application/x-hdf5']);
     assert.ok(op.responses['200'].headers.ETag);
     assert.ok(op.responses['503'].headers['Retry-After']);
@@ -1252,6 +1254,19 @@ test('openapi: /s111 and /s104 are drafts with the agreed parameters and respons
     assert.equal(op['x-decisions'].length, 4);
     assert.match(op.responses['200'].headers['Content-Disposition'].description, /DISTINCT/);
   }
+  const s111 = draft.paths['/s111'].get;
+  assert.equal(s111['x-status'], 'implemented');
+  assert.doesNotMatch(s111.summary + s111.description, /DRAFT|not mounted/);
+  assert.deepEqual(Object.keys(s111.responses).sort(), ['200', '304', '400', '404', '413', '500', '501', '503']);
+  assert.match(s111.responses['200'].headers.ETag.description, /WEAK/);
+  for (const h of ['ETag', 'Content-Disposition', 'Content-Type', 'Content-Length', 'Cache-Control'])
+    assert.ok(s111.responses['200'].headers[h], h);
+  assert.ok(draft.components.schemas.QueueFullError.properties.retryAfterSec);
+  assert.ok(draft.components.schemas.BudgetError.properties.bound);
+  assert.equal(draft.paths['/s104'].get['x-status'], 'draft');
+  assert.match(draft.paths['/s104'].get.description, /not mounted/);
+  assert.deepEqual(Object.keys(draft.paths['/s104'].get.responses).sort(), ['200', '304', '400', '413', '501', '503']);
+  assert.match(S100_TRANSPORT(draft), /s111\(\)/);
   assert.ok(draft.paths['/s111'].get.parameters.some((x: any) => x.name === 'step'));
   assert.deepEqual(draft.paths['/s104'].get.parameters.find((x: any) => x.name === 'layout').schema.enum, ['grid']);
   // Each route describes its own source ids; the 400 of /s104 does not mention the step it has no parameter for.
