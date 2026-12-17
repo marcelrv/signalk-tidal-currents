@@ -422,7 +422,7 @@ test('a water-level or separation source never hides a currents source with the 
 test('a separation file needs a datum_method allowed for its from or to datum', () => {
   const raw: any = rawCatalogFixture('catalog-1.1.0-waterlevel.json');
   const sep = raw.sources.find((x: any) => x.id === 'sep-grids');
-  Object.assign(sep.files[0], { from_datum: 'msl', to_datum: 'lat', datum_method: 'provider_field' });
+  Object.assign(sep.files[0], { from_datum: 'chs_cd', to_datum: 'lat', datum_method: 'provider_field' });
   const { document, warnings } = validateCatalogDocument(raw);
   assert.deepEqual(
     document.sources.find((s) => s.id === 'sep-grids')!.files.map((f: any) => f.filename),

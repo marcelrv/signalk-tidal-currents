@@ -476,3 +476,135 @@ test('loadUtcefDir per-file cache: a corrupt file is parsed once per change, its
   assert.ok(second.warnings.some((w) => w.startsWith('bad.utcef')));
   assert.equal(cache.get('bad.utcef'), badEntry); // same entry — not re-parsed
 });
+
+test('UTCEF 1.1.0: parses metadata.grid and validates height station chart_datum', () => {
+  const dir = tmpDir();
+  const doc = {
+    metadata: {
+      schema_version: '1.1.0',
+      grid: { lon0: 3.0, lat0: 51.0, dlon: 0.25, dlat: 0.25, nx: 4, ny: 3 },
+    },
+    dataset: {
+      type: 'FeatureCollection',
+      features: [
+        {
+          type: 'Feature',
+          id: 'H_OK',
+          geometry: { type: 'Point', coordinates: [3.5, 51.4] },
+          properties: {
+            prediction_method: 'harmonic_constituents_heights',
+            data_unit_height: 'meters',
+            chart_datum: 'LAT',
+            chart_datum_note: 'NLLAT2018',
+            mean_sea_level: 1.95,
+            harmonic_constituents: { M2: { amplitude: 1.7, phase_g: 105 } },
+          },
+        },
+        {
+          type: 'Feature',
+          id: 'H_BAD',
+          geometry: { type: 'Point', coordinates: [3.6, 51.5] },
+          properties: {
+            prediction_method: 'harmonic_constituents_heights',
+            data_unit_height: 'meters',
+            mean_sea_level: 1.5,
+            harmonic_constituents: { M2: { amplitude: 1.5, phase_g: 100 } },
+          },
+        },
+        {
+          type: 'Feature',
+          id: 'H_OBJ',
+          geometry: { type: 'Point', coordinates: [3.7, 51.6] },
+          properties: {
+            prediction_method: 'harmonic_constituents_heights',
+            data_unit_height: 'meters',
+            chart_datum: { toString: 'LAT' },
+            mean_sea_level: 1.5,
+            harmonic_constituents: { M2: { amplitude: 1.5, phase_g: 100 } },
+          },
+        },
+        {
+          type: 'Feature',
+          id: 'C_1',
+          geometry: { type: 'Point', coordinates: [3.0, 51.0] },
+          properties: {
+            prediction_method: 'harmonic_constituents_currents',
+            data_unit_speed: 'meters_per_second',
+            harmonic_constituents: { M2: { u_amplitude: 0.5, u_phase_g: 100, v_amplitude: 0.1, v_phase_g: 200 } },
+          },
+        },
+      ],
+    },
+  };
+  fs.writeFileSync(path.join(dir, 'v11.utcef'), JSON.stringify(doc));
+  const data = loadUtcefDir(dir)!;
+  assert.equal(data.currentStations.length, 1);
+  assert.equal(data.heightStationCount, 3);
+  assert.deepEqual(data.grids?.['v11.utcef'], { lon0: 3.0, lat0: 51.0, dlon: 0.25, dlat: 0.25, nx: 4, ny: 3 });
+  assert.ok(
+    data.warnings.some((w) => w.includes('1 height station(s)') && w.includes('"(missing)"')),
+    data.warnings.join('; '),
+  );
+  assert.ok(
+    data.warnings.some((w) => w.includes('1 height station(s)') && w.includes('"(object)"')),
+    data.warnings.join('; '),
+  );
+  assert.equal(data.warnings.length, 2);
+});
+
+test('UTCEF 1.1.0: malformed metadata.grid warns and is ignored; 1.0.0 omits chart_datum without warning', () => {
+  const warnings11: string[] = [];
+  const p11 = parseUtcef(
+    JSON.stringify({
+      metadata: { schema_version: '1.1.0', grid: { lon0: 0, lat0: 0, dlon: -1, dlat: 0.1, nx: 2, ny: 2 } },
+      dataset: { type: 'FeatureCollection', features: [] },
+    }),
+    'badgrid.utcef',
+    warnings11,
+  );
+  assert.equal(p11.grid, undefined);
+  assert.ok(warnings11.some((w) => w.includes('metadata.grid')));
+
+  for (const bad of [
+    { lon0: 0, lat0: 500, dlon: 0.1, dlat: 0.1, nx: 2, ny: 2 },
+    { lon0: 0, lat0: 85, dlon: 0.1, dlat: 1, nx: 2, ny: 10 },
+    { lon0: -200, lat0: 0, dlon: 0.1, dlat: 0.1, nx: 2, ny: 2 },
+    { lon0: 0, lat0: 0, dlon: 10, dlat: 1, nx: 40, ny: 2 },
+  ]) {
+    const w: string[] = [];
+    const p = parseUtcef(
+      JSON.stringify({ metadata: { schema_version: '1.1.0', grid: bad }, dataset: { type: 'FeatureCollection', features: [] } }),
+      'oob.utcef',
+      w,
+    );
+    assert.equal(p.grid, undefined);
+    assert.ok(w.some((m) => m.includes('metadata.grid')));
+  }
+
+  const warnings10: string[] = [];
+  const p10 = parseUtcef(
+    JSON.stringify({
+      metadata: { schema_version: '1.0.0' },
+      dataset: {
+        type: 'FeatureCollection',
+        features: [
+          {
+            type: 'Feature',
+            id: 'H_LEGACY',
+            geometry: { type: 'Point', coordinates: [3.5, 51.4] },
+            properties: {
+              prediction_method: 'harmonic_constituents_heights',
+              data_unit_height: 'meters',
+              mean_sea_level: 1.95,
+              harmonic_constituents: { M2: { amplitude: 1.7, phase_g: 105 } },
+            },
+          },
+        ],
+      },
+    }),
+    'legacy.utcef',
+    warnings10,
+  );
+  assert.equal(p10.heightStationCount, 1);
+  assert.equal(warnings10.length, 0);
+});
