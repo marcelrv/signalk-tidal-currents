@@ -917,3 +917,78 @@ test('depth selector: another geometry at another depth is not pulled in by brac
   await sampleS111Grid(state, { ...req, depth: 20 }, { counters });
   assert.equal(counters.values, counters.nodes * 1);
 });
+
+/** Per time, the dataset ids that emit a finite value at a node (merged output must give each node one owner). */
+function ownersByTime(out: S111Data): Map<number, string[]> {
+  const owners = new Map<number, string[]>();
+  out.instances.forEach((inst, i) => {
+    inst.times.forEach((t, k) => {
+      if (Array.from(out.values[i].speeds[k]).some((sp) => Number.isFinite(sp))) owners.set(t, [...(owners.get(t) ?? []), inst.datasetId]);
+    });
+  });
+  return owners;
+}
+
+test('a node two non-global grids both hold near the western edge has exactly one owner, the higher priority one', async () => {
+  // A (priority, lon0 359.8) and B (lon0 359.5) both store the node at -0.2, lat 0.
+  const state = stateOf(
+    {
+      'a.grb2': series(-0.2, 359.8, 0.1, 5, [0, 1, 2], ramp(5, 1, 0.1), ramp(5, 0.5, 0.1)),
+      'b.grb2': series(-0.2, 359.5, 0.1, 8, [0, 1, 2], ramp(8, 3, 0.1), ramp(8, 2, 0.1)),
+    },
+    [
+      { id: 'A', files: ['a.grb2'] },
+      { id: 'B', files: ['b.grb2'] },
+    ],
+  );
+  const out = await sampleS111Grid(state, { box: box('-0.21,-0.01,-0.19,0.01'), start: T0, end: T0 + 2 * HOUR });
+  const owners = ownersByTime(out);
+  assert.equal(owners.size, 3);
+  for (const [t, who] of owners) assert.deepEqual(who, ['A'], `time ${t}`);
+  assert.ok(assertMatchesVector(state, out) >= 3);
+  const r = resolveVector(state, 0, -0.2, T0);
+  assert.ok(r && r.source === 'grib' && r.series?.grid.ni === 5);
+});
+
+test("coastline: a sea node of B on A's land column is emitted by B with the value /vector gives", async () => {
+  const nan = Number.NaN;
+  const state = stateOf(
+    {
+      'a.grb2': series(52.0, 4.0, 0.25, 3, [0, 1], [1, nan, 1, 1, nan, 1, 1, nan, 1], [0.5, nan, 0.5, 0.5, nan, 0.5, 0.5, nan, 0.5]),
+      'b.grb2': series(52.0, 3.75, 0.25, 5, [0, 1], ramp(5, 2, 0.2), ramp(5, 1, 0.1)),
+    },
+    [
+      { id: 'A', files: ['a.grb2'] },
+      { id: 'B', files: ['b.grb2'] },
+    ],
+  );
+  const out = await sampleS111Grid(state, { box: box('4.2,52.2,4.3,52.3'), start: T0, end: T0 + HOUR });
+  const owners = ownersByTime(out);
+  assert.ok(owners.size > 0);
+  for (const [t, who] of owners) assert.deepEqual(who, ['B'], `time ${t}`);
+  assert.ok(assertMatchesVector(state, out) >= 1);
+  const r = resolveVector(state, 52.25, 4.25, T0);
+  assert.ok(r && r.source === 'grib' && r.series?.grid.ni === 5);
+});
+
+test('fine grid east edge: a coincident node of a coarser lower-priority grid is FILL, A owns it like /vector', async () => {
+  const lo0 = 5.1237;
+  const east = lo0 + 5 * 0.001;
+  const state = stateOf(
+    {
+      'a.grb2': series(52.3, lo0, 0.001, 6, [0, 1], ramp(6, 1, 0.1), ramp(6, 0.5, 0.1)),
+      'b.grb2': series(52.29, east - 0.01, 0.005, 4, [0, 1], ramp(4, 3, 0.1), ramp(4, 2, 0.1)),
+    },
+    [
+      { id: 'A', files: ['a.grb2'] },
+      { id: 'B', files: ['b.grb2'] },
+    ],
+  );
+  const out = await sampleS111Grid(state, { box: box(`${east - 0.0004},52.2995,${east + 0.0004},52.3005`), start: T0, end: T0 + HOUR });
+  const owners = ownersByTime(out);
+  assert.ok(owners.size > 0);
+  for (const [t, who] of owners) assert.deepEqual(who, ['A'], `time ${t}`);
+  assert.ok(assertMatchesVector(state, out) >= 1);
+  const r = resolveVector(state, 52.3, east, T0);
+  assert.ok(r && r.source === 'grib' && r.series?.grid.ni === 6);
+});
