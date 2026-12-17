@@ -899,6 +899,19 @@ const SRC = path.join(HERE, '..', 'src');
 /** Specifiers that are S-100 code or its dependencies: s100*.js / bbox modules, `s100/...` paths, @dirkwa/s-100 and h5wasm. */
 const S100_SPECIFIER = /(^|\/)(s100[A-Za-z]*|bbox)(\.js)?$|(^|\/)s100\/|^@dirkwa\/s-100(\/|$)|^h5wasm(\/|$)/;
 
+/** [start, end) offsets of the brace-delimited body of `function <name>(` in `code`, or undefined. */
+function functionBodyRange(code: string, name: string): [number, number] | undefined {
+  const at = code.search(new RegExp(`\\bfunction\\s+${name}\\s*\\(`));
+  if (at < 0) return undefined;
+  const open = code.indexOf('{', code.indexOf(')', at));
+  let depth = 0;
+  for (let i = open; i < code.length; i++) {
+    if (code[i] === '{') depth++;
+    else if (code[i] === '}' && --depth === 0) return [open, i + 1];
+  }
+  return undefined;
+}
+
 test('zero cost (static): index.ts, api.ts, currentsApi.ts and currentsS100Api.ts have no non-type import of S-100 code', () => {
   const offenders: string[] = [];
   for (const file of ['index.ts', 'api.ts', 'currentsApi.ts', 'currentsS100Api.ts']) {
@@ -917,10 +930,15 @@ test('zero cost (static): index.ts, api.ts, currentsApi.ts and currentsS100Api.t
     if (file === 'currentsS100Api.ts')
       assert.deepEqual([...valueSpecs].sort(), ['./api.js', './currentsApi.js'], 'currentsS100Api.ts value imports');
     // A dynamic import of S-100 code or its dependencies is allowed in api.ts only, and only the /coverage stub.
-    const dyn = [...code.matchAll(/\bimport\(\s*['"]([^'"]+)['"]/g)].map((m) => m[1]);
-    for (const spec of dyn) {
+    const dynMatches = [...code.matchAll(/\bimport\(\s*['"]([^'"]+)['"]/g)];
+    const dyn = dynMatches.map((m) => m[1]);
+    // The exemption covers the body of the /coverage request handler (handleCoverage) only, not the rest of api.ts.
+    const handler = file === 'api.ts' ? functionBodyRange(code, 'handleCoverage') : undefined;
+    if (file === 'api.ts') assert.ok(handler, 'api.ts has a handleCoverage function');
+    for (const m of dynMatches) {
+      const spec = m[1];
       if (!S100_SPECIFIER.test(spec)) continue;
-      if (file === 'api.ts' && spec === './s100Coverage.js') continue;
+      if (handler && spec === './s100Coverage.js' && m.index! >= handler[0] && m.index! < handler[1]) continue;
       offenders.push(`${file}: dynamic import of ${spec}`);
     }
     if (file === 'currentsS100Api.ts') assert.deepEqual(dyn, [], 'currentsS100Api.ts has no dynamic import');
