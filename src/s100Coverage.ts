@@ -416,6 +416,23 @@ function currentSources(state: ApiState, ctx: ResolveCtx, box: BboxWrap): Source
 
   const order: Array<() => void> = [];
   const subsetOf = new Map<string, GridSeries[]>();
+  // Per unowned file: does any of its grids have nodes in the box? Each unowned file is its own dataset, and a dataset with
+  // no node in the box is never listed, so such a file's subset (a dedup + cell mask) is not built at all.
+  const gridInBox = new Map<GridSeries['grid'], boolean>();
+  const fileInBox = new Map<string, boolean>();
+  const fileTouchesBox = (file: string): boolean => {
+    let r = fileInBox.get(file);
+    if (r !== undefined) return r;
+    r = false;
+    for (const s of ctx.grib?.series ?? []) {
+      if (!s.files.includes(file)) continue;
+      let b = gridInBox.get(s.grid);
+      if (b === undefined) gridInBox.set(s.grid, (b = gridNodesInBox(s.grid, box) > 0));
+      if (b) r = true;
+    }
+    fileInBox.set(file, r);
+    return r;
+  };
   for (const layer of ctx.layers) {
     // A reserved-id harmonic layer is still the one legacy source (the resolver keeps only the first harmonic layer): it is
     // listed under the label the sampler uses (legacyHarmonicLabel), not under the reserved id.
@@ -435,6 +452,7 @@ function currentSources(state: ApiState, ctx: ResolveCtx, box: BboxWrap): Source
         for (const file of series.files) {
           const id = datasetOfFile('grib2', file);
           if (stackIndex.has(id)) continue;
+          if (!fileTouchesBox(file)) continue;
           // Cost note: gribSubsetSeries rebuilds the cell mask of this file, once per unowned file per request. This branch is
           // only reached without a dataset stack, or in the (at most 5 s) rank-refresh window, so it is not cached.
           let subset = subsetOf.get(file);

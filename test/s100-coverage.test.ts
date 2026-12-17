@@ -2139,3 +2139,17 @@ test('coverage: a deeper level at a valid time where a shallower complete one ex
   assert.deepEqual(shallowOut.instances[0].times, [T0]);
   assert.equal(deepOut.instances[0].times.length, deep.time.count);
 });
+
+test("coverage: an unstacked older file shadowed by a newer file's NaN-winning slots is still listed (per-file subset, not the canonical mask)", async () => {
+  // Same grid, same valid times (T0+1h..3h). The newer file (later refTime) wins every slot in the merged series and is NaN
+  // everywhere; the older file holds the values. `source=grib:old.grb2` samples values, so /coverage must list it.
+  const state = stateOf({
+    grib: {
+      'old.grb2': [1, 2, 3].flatMap((h) => uvFields(52.9, 4.9, 0.1, 7, { u: 0.4, v: 0.2, forecastHours: h, refTime: T0 })),
+      'new.grb2': masked(52.9, 4.9, 0.1, 7, [0, 1, 2], () => false).map((f) => ({ ...f, refTime: T0 + HOUR })),
+    },
+  });
+  const [listed, sampled] = await listedAndSampled(state, W, 'grib:old.grb2');
+  assert.equal(sampled, true, 'the sampler finds values from the older file');
+  assert.equal(listed, true, '/coverage lists grib:old.grb2');
+});
