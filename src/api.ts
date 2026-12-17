@@ -50,6 +50,8 @@ export interface Req {
   query: Record<string, unknown>;
   /** Lower-case header names, as Node gives them. Absent on the in-process capture. */
   headers?: Record<string, string | string[] | undefined>;
+  /** HTTP method, upper case (Express routes HEAD to the GET handlers). */
+  method?: string;
 }
 export interface Res {
   json(body: unknown): void;
@@ -63,7 +65,9 @@ export interface Res {
   on?(event: 'close', cb: () => void): unknown;
   end?(): unknown;
   destroy?(): unknown;
+  removeHeader?(name: string): unknown;
   readonly writableFinished?: boolean;
+  readonly headersSent?: boolean;
 }
 export interface RouterLike {
   get(path: string, handler: (req: Req, res: Res) => void): void;

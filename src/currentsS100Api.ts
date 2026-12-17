@@ -189,8 +189,8 @@ export interface TidalCurrentsS100ApiV1 {
    * The S-111 file for a box: the same answer as `GET /plugins/signalk-tidal-currents/s111` (one core behind both, so
    * the checks, ETags, errors and bytes are the HTTP ones). The options are the query parameters of the route
    * (docs/s100-openapi.json): `start` / `end` ISO 8601 date-time strings, `step` an ISO 8601 duration (e.g. 'PT30M',
-   * layout 'stations' only; copy one from `coverage()` `time.steps`), `depth` metres below the surface (a plain
-   * decimal such as 2.5; 0 = surface), `res` an integer node stride (every res-th node from the grid index 0), `source`
+   * layout 'stations' only; copy one from `coverage()` `time.steps`), `depth` metres below the surface (a finite
+   * number, sent as a plain decimal; 0 = surface), `res` an integer node stride (every res-th node from the grid index 0), `source`
    * and `layout` as in HTTP. `ifNoneMatch` is an `If-None-Match` header value (the ETag is weak, `W/"s111-..."`).
    * `signal` abandons the request: it rejects with an `AbortError`, and when no other request shares the generation it
    * is aborted.
@@ -200,7 +200,7 @@ export interface TidalCurrentsS100ApiV1 {
    * `source` (the requested selector), `layout`, `dataCodingFormat` (2 grid, 1 stations) and `depth` (null = surface),
    * plus the body, which can be consumed ONCE: `bytes()` (one exact-size copy), `pipeTo(writable)` (waits for each write)
    * or `chunks()` (<= 64 KB views on ONE reused buffer, valid only until the next chunk is requested: copy or write it
-   * first). Call `destroy()` when you will not read it; an unread body is dropped by the plugin after 60 s.
+   * first). Call `destroy()` when you will not read it; an unread body is dropped by the plugin after 60 s. Consuming after that drop rejects with a plain `Error` (the stall message), not a `CurrentsApiError`. An aborted `signal` ends an unfinished body with an `AbortError` (a half file never looks whole).
    *
    * Rejects with `CurrentsApiError`: 400 (bad request), 404 (nothing in the box / window / source), 413 (over the
    * budget: the body has `suggestion` and possibly `bound`, as the HTTP body), 501 (S-100 output not available), 503

@@ -1025,6 +1025,8 @@ const r = await call('GET /coverage', { bbox: '4.5,52.5,6,54' });
 mark('covered ' + r.code + ' ' + r.body.sources.length);
 const h = await emitted.tidalCurrentsS100.coverage({ west: 4.5, south: 52.5, east: 6, north: 54 });
 mark('handle ' + (JSON.stringify(h) === JSON.stringify(r.body)));
+// NOTE: this proves the LOADING boundary (a request that fails its parse check still imports the route module and
+// its static imports), not the full generation path; the route tests cover that.
 mark('s111 begin');
 // A request that fails its parameter check: it still loads the route module (and the writer behind it), but writes nothing.
 const s = await call('GET /s111', { start: 'x' });

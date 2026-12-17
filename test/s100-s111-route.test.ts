@@ -13,6 +13,7 @@ import { strict as assert } from 'node:assert';
 import * as fs from 'node:fs';
 import * as http from 'node:http';
 import * as path from 'node:path';
+import { getEventListeners } from 'node:events';
 import { Writable } from 'node:stream';
 import { after, test as nodeTest, type TestContext } from 'node:test';
 
@@ -27,7 +28,7 @@ import { S100BudgetError, S100NoDataError, S100RequestError, sampleS111Grid } fr
 import { sampleS111Stations } from '../dist/s100SampleStations.js';
 import { mapS111Failure, runS111, s111Stats } from '../dist/s100S111Route.js';
 import type { S111Data } from '../dist/s100Types.js';
-import { S100UnavailableError, s100WriterAvailable, s100WriterTestHooks as hooks } from '../dist/s100Writer.js';
+import { S100UnavailableError, pipeS100Stream, s100WriterAvailable, s100WriterTestHooks as hooks } from '../dist/s100Writer.js';
 import { createUtcefSource } from '../dist/utcef.js';
 import { encodeGrib2File } from './grib2-testutil.js';
 import { HOUR, ROOT, T0, UtcefStationSpec, gribDirOf, uvFields, writeUtcefDir } from './grid-testutil.js';
@@ -55,10 +56,11 @@ async function useWriter(mode: 'real' | 'stub'): Promise<void> {
 }
 const leftovers = (): string[] => fs.readdirSync(tmpBase);
 
+const realNow = Date.now;
 async function until(cond: () => boolean, what: string, ms = 20_000): Promise<void> {
-  const end = Date.now() + ms;
+  const end = realNow() + ms;
   while (!cond()) {
-    if (Date.now() > end) assert.fail(`timed out waiting for: ${what}`);
+    if (realNow() > end) assert.fail(`timed out waiting for: ${what}`);
     await new Promise((r) => setTimeout(r, 10));
   }
 }
@@ -129,7 +131,7 @@ async function serve(state: ApiState): Promise<Served> {
     };
     const h = routes.get(u.pathname);
     if (!h) return void res.writeHead(404).end();
-    h({ params: {}, query, headers: req.headers }, r);
+    h({ params: {}, query, headers: req.headers, method: req.method }, r);
   });
   await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
   const port = (server.address() as { port: number }).port;
@@ -155,10 +157,11 @@ function open(
   base: string,
   p: string,
   headers: http.OutgoingHttpHeaders = {},
+  method = 'GET',
 ): { req: http.ClientRequest; result: Promise<Got | undefined> } {
   let req!: http.ClientRequest;
   const result = new Promise<Got | undefined>((resolve) => {
-    req = http.get(base + p, { agent: false, headers }, (res) => {
+    req = http.request(base + p, { agent: false, headers, method }, (res) => {
       const parts: Buffer[] = [];
       res.on('data', (c: Buffer) => parts.push(c));
       res.on('end', () => {
@@ -169,6 +172,7 @@ function open(
       res.on('aborted', () => resolve(undefined));
     });
     req.on('error', () => resolve(undefined));
+    req.end();
   });
   return { req, result };
 }
@@ -768,4 +772,180 @@ test('samplers with a prebuilt ctx give the same answer, and really use it', asy
     sampleS111Grid(state, { ...grid, stride: 0 }),
     (e) => e instanceof S100RequestError && !(e instanceof S100NoDataError),
   );
+});
+
+// ── Review follow-ups ──
+
+test('HEAD answers the 200 headers after the ETag step and generates nothing', async () => {
+  await useWriter('stub');
+  const srv = await serve(stateOf({ grib: { 'a.grb2': series([0, 1, 2, 3]) } }));
+  try {
+    const before = s111Stats();
+    const head = await open(srv.base, gridQ(3), {}, 'HEAD').result;
+    assert.equal(head?.status, 200);
+    assert.match(String(head!.headers.etag), WEAK_ETAG);
+    assert.equal(head!.headers['content-type'], 'application/x-hdf5');
+    assert.match(String(head!.headers['content-disposition']), /^attachment; filename="S111_/);
+    assert.equal(head!.headers['cache-control'], 'no-cache');
+    assert.equal(head!.headers['content-length'], undefined);
+    assert.equal(head!.body.length, 0);
+    const after = s111Stats();
+    assert.equal(after.generations, before.generations);
+    assert.equal(after.reachedQueue, before.reachedQueue, 'no queue');
+    const m = await open(srv.base, gridQ(3), { 'If-None-Match': String(head!.headers.etag) }, 'HEAD').result;
+    assert.equal(m?.status, 304);
+    assert.equal((await open(srv.base, '/s111', {}, 'HEAD').result)?.status, 400, 'the checks still run');
+  } finally {
+    await srv.close();
+  }
+});
+
+test('waiters that joined under one ETag each get the file name of their own request, also after a data change', async () => {
+  await useWriter('stub');
+  const dir = gribDirOf(TEN());
+  const state: ApiState = {
+    data: null,
+    error: null,
+    preferGrib: true,
+    grib: createGribSource(dir, 60_000),
+    datasetRank: () => stubStack as any,
+  };
+  const srv = await serve(state);
+  const clock = T0 + 30 * 60_000;
+  const spy = Date.now;
+  try {
+    const running = await stall(srv.base);
+    Date.now = () => clock; // the defaulted window is then T0 .. T0 + 96 h
+    const explicit = `/s111?bbox=${BOX}&start=${iso(T0)}&end=${iso(T0 + 96 * HOUR)}`;
+    const defaulted = `/s111?bbox=${BOX}`;
+    const nameOf = async (q: string): Promise<string> => {
+      const o = await runS111(state, Object.fromEntries(new URL(q, 'http://x').searchParams), { ifNoneMatch: '*' });
+      assert.equal(o.kind, 'notModified');
+      return (o as any).fileName;
+    };
+    const [nA, nB] = [await nameOf(explicit), await nameOf(defaulted)];
+    assert.notEqual(nA, nB, 'the premise: the two requests name different files');
+    const reached = s111Stats().reachedQueue;
+    const a = open(srv.base, explicit);
+    const b = open(srv.base, defaulted);
+    await until(() => s111Stats().reachedQueue === reached + 2, 'both are queued');
+    assert.equal(s111Stats().queue.waiting, 1, 'one entry for both');
+    const file = path.join(dir, 'h.grb2');
+    fs.writeFileSync(file, encodeGrib2File(series([0, 1, 2, 3, 4, 5, 6, 7, 8, 10])));
+    const bumped = new Date(fs.statSync(file).mtimeMs + 5000);
+    fs.utimesSync(file, bumped, bumped);
+    state.grib!.invalidate();
+    await running.release();
+    const [ra, rb] = [await a.result, await b.result];
+    assert.equal(ra?.status, 200);
+    assert.equal(rb?.status, 200);
+    assert.equal(ra!.headers.etag, rb!.headers.etag);
+    assert.equal(ra!.headers['content-disposition'], `attachment; filename="${nA}"`);
+    assert.equal(rb!.headers['content-disposition'], `attachment; filename="${nB}"`);
+  } finally {
+    Date.now = spy;
+    await srv.close();
+  }
+});
+
+test('in-process: an abort after the answer ends a pipe with AbortError and never ends the writable', async () => {
+  await useWriter('stub');
+  const state = stateOf({ grib: TEN(), stack: stubStack });
+  const api = createS100Api(state, () => true);
+  const ac = new AbortController();
+  const r = await api.s111(BOX_OBJ, { start: iso(T0), end: iso(T0 + 9 * HOUR), signal: ac.signal }); // 10 MB
+  assert.ok(!r.notModified);
+  let got = 0;
+  let release!: () => void;
+  const gate = new Promise<void>((res) => (release = res));
+  let firstWrite!: () => void;
+  const first = new Promise<void>((res) => (firstWrite = res));
+  const w = new Writable({
+    highWaterMark: 1,
+    write(c, _e, cb) {
+      got += c.length;
+      firstWrite();
+      void gate.then(() => cb());
+    },
+  });
+  const piped = r.pipeTo(w);
+  piped.catch(() => undefined);
+  await first;
+  ac.abort();
+  release();
+  await assert.rejects(piped, { name: 'AbortError' });
+  assert.equal(w.writableEnded, false, 'the destination was not ended');
+  assert.ok(got < 10_000_000);
+  await until(() => leftovers().length === 0, 'the temp dir is gone');
+  assert.equal(getEventListeners(ac.signal, 'abort').length, 0);
+});
+
+test('in-process: after an abort every consume method rejects with AbortError', async () => {
+  await useWriter('stub');
+  const state = stateOf({ grib: TEN(), stack: stubStack });
+  const api = createS100Api(state, () => true);
+  for (const method of ['bytes', 'pipeTo', 'chunks'] as const) {
+    const ac = new AbortController();
+    const r = await api.s111(BOX_OBJ, { start: iso(T0), end: iso(T0 + 3 * HOUR), signal: ac.signal });
+    assert.ok(!r.notModified);
+    ac.abort();
+    if (method === 'chunks') assert.throws(() => r.chunks(), { name: 'AbortError' });
+    else if (method === 'bytes') await assert.rejects(r.bytes(), { name: 'AbortError' });
+    else await assert.rejects(r.pipeTo(new Writable({ write: (_c, _e, cb) => cb() })), { name: 'AbortError' });
+  }
+  await until(() => leftovers().length === 0, 'the temp dirs are gone');
+});
+
+test('in-process: the abort listener goes with an unconsumed body (stall guard, chunks() returned unread)', async () => {
+  await useWriter('stub');
+  hooks.configure({ tmpBase, stub: true, stallMs: 50 });
+  const state = stateOf({ grib: TEN(), stack: stubStack });
+  const api = createS100Api(state, () => true);
+  const ac = new AbortController();
+  const listeners = (): number => getEventListeners(ac.signal, 'abort').length;
+  const r = await api.s111(BOX_OBJ, { start: iso(T0), end: iso(T0 + 3 * HOUR), signal: ac.signal });
+  assert.ok(!r.notModified);
+  assert.equal(listeners(), 1);
+  await until(() => listeners() === 0, 'the stalled reader dropped its listener');
+  await assert.rejects(r.bytes(), /stalled|discarded/);
+
+  hooks.configure({ tmpBase, stub: true, stallMs: 60_000 });
+  const r2 = await api.s111(BOX_OBJ, { start: iso(T0), end: iso(T0 + 3 * HOUR), signal: ac.signal });
+  assert.ok(!r2.notModified);
+  assert.equal(listeners(), 1);
+  const it = r2.chunks()[Symbol.asyncIterator]();
+  await it.return!();
+  assert.equal(listeners(), 0, 'return() without a single next() releases it');
+  await until(() => leftovers().length === 0, 'the temp dir is gone');
+});
+
+test('in-process: depth and res numbers are sent as plain decimals; non-finite is a 400', async () => {
+  await useWriter('stub');
+  const api = createS100Api(stateOf({ grib: { 'a.grb2': series([0, 1, 2, 3]) } }), () => true);
+  const win2 = { start: iso(T0), end: iso(T0 + HOUR) };
+  const r = await api.s111(BOX_OBJ, { ...win2, depth: 1e-7 });
+  assert.ok(!r.notModified, 'a depth under 1e-6 m is the surface');
+  r.destroy();
+  await assert.rejects(api.s111(BOX_OBJ, { ...win2, depth: NaN }), (e: any) => e.status === 400);
+  await assert.rejects(api.s111(BOX_OBJ, { ...win2, res: Infinity }), (e: any) => e.status === 400);
+});
+
+test('pipeS100Stream never ends the destination on a short file', async () => {
+  const short = {
+    size: 10,
+    destroy() {},
+    async *[Symbol.asyncIterator]() {
+      yield Uint8Array.of(1, 2, 3, 4, 5);
+    },
+  };
+  let ended = false;
+  const w = new Writable({
+    write: (_c, _e, cb) => cb(),
+    final: (cb) => {
+      ended = true;
+      cb();
+    },
+  });
+  await assert.rejects(pipeS100Stream(short as any, w), /ended early/);
+  assert.equal(ended, false);
 });

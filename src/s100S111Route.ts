@@ -8,11 +8,11 @@
  * adapters over it, so both give the same answers by construction.
  *
  * Loaded lazily (the `api.ts` stubs `handleS111` / `s111InProcess` import it on the first call); nothing here runs at
- * plugin start. The queue and the pool are module state created on the first request; neither holds a timer while idle.
+ * plugin start. The queue and the pool are module state created on the first request; neither holds a timer beyond the unref'd 60 s idle drops (the pool's slab, the writer child).
  *
  * Order of checks: stopped (503), query (400), writer available (501), any current data loaded (503), contributing data
  * (400 / 404), ETag + file name, `If-None-Match` (304), then the generation queue (503 + Retry-After when full). Every
- * error of the queued job (413, 404, 400, 501, 500) is mapped by {@link failure}; an `AbortError` means the request is
+ * error of the queued job (413, 404, 400, 501, 500) is mapped by {@link mapS111Failure}; an `AbortError` means the request is
  * gone and is rethrown to the adapter.
  */
 
@@ -40,7 +40,7 @@ import {
 } from './s100Writer.js';
 
 const TAG = '[signalk-tidal-currents]';
-/** A response that has not finished this long after the request arrived is dropped (generation wait included). */
+/** Idle timeout of the response socket (`res.setTimeout`): no byte moved for this long (generation wait included) drops it. Not a deadline: a slow but steady download is never cut. */
 export const S111_RESPONSE_TIMEOUT_MS = 5 * 60_000;
 
 /** What `/s111` knows about a file before and after it is written. */
@@ -59,17 +59,22 @@ interface FileMeta {
 /** The queue's job result: the finished file (one shared handle) plus its metadata. */
 interface JobResult extends FileMeta {
   shared: S100SharedFile;
+  /** The candidate depths the job saw: each waiter derives its OWN file name from them. */
+  depths: number[];
 }
 
 /** What each waiter receives: its own independent reader. */
 interface Answer extends FileMeta {
   reader: S100FileStream;
+  depths: number[];
 }
 
 export type S111Outcome =
   | { kind: 'error'; status: number; body: Record<string, unknown>; retryAfterSec?: number }
   | { kind: 'notModified'; etag: string; fileName: string }
-  | ({ kind: 'file' } & Answer);
+  /** HEAD: the headers of the 200 (nothing generated). */
+  | { kind: 'head'; etag: string; fileName: string }
+  | ({ kind: 'file' } & Omit<Answer, 'depths'>);
 
 export interface RunS111Options {
   /** The request's `If-None-Match` header (a string or the header lines). */
@@ -78,6 +83,8 @@ export interface RunS111Options {
   signal?: AbortSignal;
   /** False while the plugin is stopped: answers 503. */
   isRunning?: () => boolean;
+  /** HEAD: stop after the ETag / 304 step and answer `kind: 'head'` (no generation, no queue). */
+  headOnly?: boolean;
 }
 
 // ── Module state (created on first use) ──
@@ -207,6 +214,7 @@ async function generate(
     const shared = await writeS111Shared(data, { signal });
     return {
       shared,
+      depths: c.depths,
       etag,
       fileName,
       size: shared.size,
@@ -261,6 +269,7 @@ export async function runS111(state: ApiState, query: Record<string, unknown>, o
     return mapS111Failure(e);
   }
   if (ifNoneMatch(opts.ifNoneMatch, etag)) return { kind: 'notModified', etag, fileName };
+  if (opts.headOnly) return { kind: 'head', etag, fileName };
 
   let answer: Answer;
   try {
@@ -269,8 +278,10 @@ export async function runS111(state: ApiState, query: Record<string, unknown>, o
   } catch (e) {
     return mapS111Failure(e);
   }
-  // Waiters of one run may have asked with a differently defaulted window (same ETag, different name hash): keep our own name.
-  return { kind: 'file', ...answer, fileName: answer.etag === etag ? fileName : answer.fileName };
+  // Waiters of one run may have asked with a differently defaulted window (same ETag, different name hash), and the job
+  // may have recomputed the depths after a data change: every waiter derives its OWN name from the job's depths.
+  const { depths, ...rest } = answer;
+  return { kind: 'file', ...rest, fileName: s111FileName(req, depths) };
 }
 
 // ── HTTP adapter ──
@@ -280,7 +291,9 @@ const header = (req: Req, name: string): unknown => req.headers?.[name];
 /**
  * `GET /s111`: 200 with the HDF5 file, 304, or a JSON error. `isRunning` gates it (503 while stopped). A client that
  * closes before the answer is handed over leaves the queue (the last one aborts the generation); one that closes while
- * streaming destroys only its own reader. The response times out after {@link S111_RESPONSE_TIMEOUT_MS}.
+ * streaming destroys only its own reader. The response socket is dropped after {@link S111_RESPONSE_TIMEOUT_MS} of
+ * inactivity (an idle timeout, not a deadline). HEAD runs every check up to the ETag / 304 step and answers the headers
+ * of the 200 without generating anything.
  */
 export async function handleS111Request(state: ApiState, req: Req, res: Res, isRunning?: () => boolean): Promise<void> {
   const ac = new AbortController();
@@ -293,12 +306,22 @@ export async function handleS111Request(state: ApiState, req: Req, res: Res, isR
   });
   res.setTimeout?.(S111_RESPONSE_TIMEOUT_MS, () => res.destroy?.());
 
+  const fail = (): void => {
+    res.status(500).json({ error: 's111 unavailable' });
+  };
   let out: S111Outcome;
   try {
-    out = await runS111(state, req.query, { ifNoneMatch: header(req, 'if-none-match'), signal: ac.signal, isRunning });
+    out = await runS111(state, req.query, {
+      ifNoneMatch: header(req, 'if-none-match'),
+      signal: ac.signal,
+      isRunning,
+      headOnly: req.method === 'HEAD',
+    });
   } catch (e) {
-    if (isAbort(e)) return; // the client is gone: nothing to send
-    throw e;
+    if (isAbort(e) && ac.signal.aborted) return; // this client is gone: nothing to send
+    console.warn(`${TAG} /s111 failed: ${describe(e)}`);
+    fail();
+    return;
   }
   if (out.kind === 'file') reader = out.reader;
   if (ac.signal.aborted) {
@@ -319,8 +342,14 @@ export async function handleS111Request(state: ApiState, req: Req, res: Res, isR
     return;
   }
   res.setHeader?.('Content-Type', 'application/x-hdf5');
-  res.setHeader?.('Content-Length', String(out.size));
   res.setHeader?.('Content-Disposition', `attachment; filename="${out.fileName}"`);
+  if (out.kind === 'head') {
+    // No Content-Length: the size is only known after generating.
+    res.status(200);
+    res.end?.();
+    return;
+  }
+  res.setHeader?.('Content-Length', String(out.size));
   res.status(200);
   try {
     await pipeS100Stream(out.reader, res as unknown as Writable);
@@ -333,6 +362,12 @@ export async function handleS111Request(state: ApiState, req: Req, res: Res, isR
       (typeof code === 'string' && ['ECONNRESET', 'EPIPE', 'ERR_STREAM_DESTROYED', 'ERR_STREAM_PREMATURE_CLOSE'].includes(code)) ||
       /destination closed early/.test(e instanceof Error ? e.message : '');
     if (!clientGone) console.warn(`${TAG} /s111 stream ended early: ${describe(e)}`);
+    if (!clientGone && res.headersSent === false) {
+      // Nothing was sent yet (the first read failed): a proper 500 instead of a dropped connection.
+      for (const h of ['Content-Length', 'Content-Type', 'Content-Disposition', 'ETag']) res.removeHeader?.(h);
+      fail();
+      return;
+    }
     res.destroy?.();
   }
 }
@@ -341,13 +376,21 @@ export async function handleS111Request(state: ApiState, req: Req, res: Res, isR
 
 const SECOND_CONSUME = 'the s111 body was already consumed or destroyed';
 
+/** A number as a plain decimal (no exponent notation), as the query parser requires; non-finite stays `NaN` / `Infinity` (a 400). */
+function plainDecimal(n: number): string {
+  const s = String(n);
+  if (!Number.isFinite(n) || !/e/i.test(s)) return s;
+  const t = n.toFixed(12).replace(/0+$/, '').replace(/\.$/, '');
+  return t === '' || t === '-0' ? '0' : t;
+}
+
 /** The query strings the HTTP route takes, from the in-process arguments (`bbox` as `west,south,east,north`). */
 function queryOf(bbox: S100Bbox, opts: S111InProcessOptions): Record<string, unknown> {
   const b = bbox ?? ({} as Partial<S100Bbox>);
   const q: Record<string, unknown> = { bbox: `${b.west},${b.south},${b.east},${b.north}` };
   for (const k of ['start', 'end', 'step', 'source', 'layout'] as const) if (opts[k] !== undefined) q[k] = opts[k];
-  if (opts.depth !== undefined) q.depth = typeof opts.depth === 'number' ? String(opts.depth) : opts.depth;
-  if (opts.res !== undefined) q.res = typeof opts.res === 'number' ? String(opts.res) : opts.res;
+  if (opts.depth !== undefined) q.depth = typeof opts.depth === 'number' ? plainDecimal(opts.depth) : opts.depth;
+  if (opts.res !== undefined) q.res = typeof opts.res === 'number' ? plainDecimal(opts.res) : opts.res;
   return q;
 }
 
@@ -366,27 +409,33 @@ export async function runS111InProcess(
   if (out.kind === 'error') throw new CurrentsApiError(out.status, JSON.parse(JSON.stringify(out.body)));
   if (out.kind === 'notModified') return { notModified: true, etag: out.etag, fileName: out.fileName };
 
-  const reader = out.reader;
+  if (out.kind === 'head') throw new Error('unreachable: headOnly is not set here');
+  const file = out;
+  const reader = file.reader;
   const signal = opts.signal;
   let used = false;
-  const onAbort = (): void => reader.destroy();
+  // A caller abort ends the body with an AbortError (never a quiet end that looks like a whole file).
+  const onAbort = (): void => (reader.abort ? reader.abort(abortError()) : reader.destroy());
+  const done = (): void => signal?.removeEventListener('abort', onAbort);
   signal?.addEventListener('abort', onAbort, { once: true });
   if (signal?.aborted) onAbort();
-  const done = (): void => signal?.removeEventListener('abort', onAbort);
+  // The listener also goes when the reader ends on its own (the stall guard, a failed read): nothing keeps it alive.
+  void reader.terminated?.then(done);
   const take = (): S100FileStream => {
+    if (signal?.aborted) throw abortError();
     if (used) throw new Error(SECOND_CONSUME);
     used = true;
     return reader;
   };
   return {
     notModified: false,
-    etag: out.etag,
-    fileName: out.fileName,
-    size: out.size,
-    source: out.source,
-    layout: out.layout,
-    dataCodingFormat: out.dataCodingFormat,
-    depth: out.depth,
+    etag: file.etag,
+    fileName: file.fileName,
+    size: file.size,
+    source: file.source,
+    layout: file.layout,
+    dataCodingFormat: file.dataCodingFormat,
+    depth: file.depth,
     async pipeTo(w: Writable): Promise<void> {
       const r = take();
       try {
@@ -397,19 +446,44 @@ export async function runS111InProcess(
     },
     chunks(): AsyncIterable<Uint8Array> {
       const r = take();
-      return (async function* () {
-        try {
-          for await (const c of r) yield c;
-        } finally {
-          r.destroy();
-          done();
-        }
-      })();
+      const it = r[Symbol.asyncIterator]();
+      let total = 0;
+      // A hand-written iterator (not an async generator) so that return() without any next() still releases the file.
+      const close = (): void => {
+        r.destroy();
+        done();
+      };
+      return {
+        [Symbol.asyncIterator]: () => ({
+          next: async (): Promise<IteratorResult<Uint8Array>> => {
+            try {
+              const x = await it.next();
+              if (!x.done) {
+                total += x.value.length;
+                return x;
+              }
+              if (signal?.aborted && total < file.size) throw abortError();
+              if (total < file.size) throw new Error('s111 file is shorter than announced');
+              done();
+              return x;
+            } catch (e) {
+              close();
+              throw e;
+            }
+          },
+          return: async (): Promise<IteratorResult<Uint8Array>> => {
+            close();
+            return { done: true, value: undefined };
+          },
+        }),
+      };
     },
     async bytes(): Promise<Uint8Array> {
       const r = take();
       try {
-        const bytes = new Uint8Array(out.size);
+        const readAll = (r as { readAll?: () => Promise<Uint8Array> }).readAll;
+        if (typeof readAll === 'function') return await readAll.call(r); // one exact-size array, large reads
+        const bytes = new Uint8Array(file.size);
         let at = 0;
         for await (const c of r) {
           if (at + c.length > bytes.length) throw new Error('s111 file is longer than announced');

@@ -442,13 +442,13 @@ signal?, isRunning?})` → `{kind:'error', status, body, retryAfterSec?}` | `{ki
   `ifNoneMatch` (304: ETag + Cache-Control, no body, nothing generated) -> the queue. **Queue / pool wiring**: ONE
   module-level `createGenerationQueue` (maxQueued 4, `onError` = `console.warn` with the `[signalk-tidal-currents]`
   prefix) keyed by the ETag, `fanOut` = `shared.open()` wrapped with the metadata, `dispose` = `shared.close()`;
-  ONE module-level `createAnswerPool()`; both are created on the first request, neither holds a timer while idle. A 413
+  ONE module-level `createAnswerPool()`; both are created on the first request, with no timer beyond the unref'd 60 s idle drops of the pool and the writer child. A 413
   also goes through the queue (its probes cost CPU). **The job** (one at a time): recompute the resolve ctx,
   `s111Contributing(state, req, ctx)` and the ETag in ONE synchronous block (`alias(newEtag)` when it changed; the answer
   carries the recomputed ETag), sample from THAT ctx (`ctx` option of both samplers, so ETag and bytes come from one
   snapshot), `data.issued = s111Issued(...)`, `writeS111Shared(data, {signal})`, lease released in a `finally`. Its signal
-  aborts sampling and kills the writer child, so an abandoned generation stops promptly. A waiter keeps its OWN
-  `fileName` (waiters of one run may have defaulted the window differently). **Error mapping** (`mapS111Failure`):
+  aborts sampling and kills the writer child, so an abandoned generation stops promptly. Every waiter derives its OWN
+  `fileName` from the job's `depths` (waiters of one run may have defaulted the window differently). **Error mapping** (`mapS111Failure`):
   `S100BudgetError` -> 413 `{error, values, budget, steps?, suggestion: {res?, end?, step?}, bound?}` (stride -> `res`,
   end ms -> ISO date-time, stepMs -> ISO duration via `isoDuration`; `suggestion` always present, `bound` only when
   non-empty); `S100NoDataError` (a `S100RequestError` subclass both samplers throw for no data / no nodes / no values,
@@ -457,17 +457,17 @@ signal?, isRunning?})` → `{kind:'error', status, body, retryAfterSec?}` | `{ki
   anything else -> 500 `{error: 's111 unavailable'}`, the cause logged (never in the body). **HTTP**: `registerS100Routes`
   (plugin router only, behind `router.access('readonly')`, never the `/signalk/v2/api/currents` mount) gives 503 while
   stopped before the stub; 200 headers `Content-Type: application/x-hdf5`, `Content-Length`, weak `ETag`,
-  `Content-Disposition: attachment; filename=...`, `Cache-Control: no-cache`, body by `pipeS100Stream`;
-  `res.setTimeout(5 min)` destroys the response; `res.on('close')` BEFORE the answer aborts that waiter (the queue
+  `Content-Disposition: attachment; filename=...`, `Cache-Control: no-cache`, body by `pipeS100Stream` (only `write(chunk, cb)` / `end(cb)`, safe behind `compression`); HEAD answers the 200 headers (no Content-Length) after the ETag / 304 step without generating;
+  `res.setTimeout(5 min)` is an IDLE timeout (no byte for 5 min, a generation wait included; not a deadline) and destroys the response; `res.on('close')` BEFORE the answer aborts that waiter (the queue
   detaches it, the last one aborts the generation), DURING streaming destroys only that reader (`req.on('close')` is not
   used: since Node 16 it fires when the request is read, not when the connection drops). `Req` / `Res` gained optional
   `headers`, `setHeader`, `setTimeout`, `on('close')`, `end`, `destroy`, `writableFinished`. **In-process**
   `s111(bbox, {start?, end?, step?, source?, layout?, depth?, res?, ifNoneMatch?, signal?})` maps to the same query strings
-  (bbox `w,s,e,n`; numbers via `String`, so `depth` / `res` must be plain decimals) and resolves `{notModified: true,
+  (bbox `w,s,e,n`; `depth` / `res` numbers are formatted without exponent notation, non-finite gives 400) and resolves `{notModified: true,
 etag, fileName}` or `{notModified: false, etag, fileName, size, source, layout, dataCodingFormat, depth, pipeTo(w),
 chunks(), bytes(), destroy()}`; the body is consumed ONCE (a second consume rejects / throws), `chunks()` are views on
   one reused buffer, `bytes()` is one exact-size copy; an unread body is dropped by the writer's stall guard after 60 s,
-  so call `destroy()`. Errors reject `CurrentsApiError(status, body)`; an aborted `signal` rejects `AbortError` and
+  so call `destroy()` (consuming after the drop rejects with a plain `Error`). A caller abort ends an unfinished body with an `AbortError` (`S100FileStream.abort`; `pipeS100Stream` never ends the destination on a short file). Errors reject `CurrentsApiError(status, body)`; an aborted `signal` rejects `AbortError` and
   destroys the reader. **Plugin stop**: new calls answer 503 (both adapters; the core re-checks after the writer
   availability await and again in the job); an in-flight generation is not cancelled by stop (no static import in
   index.ts to do it): it finishes, or is aborted when its clients leave. `s111Stats()` exposes queue / pool / counters
