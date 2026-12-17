@@ -169,7 +169,7 @@ export function unionArcs(arcs: ReadonlyArray<{ start: number; width: number }>)
   const uw = floor6(startAt);
   let ue = ceil6(startAt + width);
   // The tolerance is for decimal noise; a real (positive-width) arc narrower than it must not collapse to a point.
-  if (ue <= uw) ue = uw + 1e-6;
+  if (ue <= uw) ue = (Math.round(uw * 1e6) + 1) / 1e6;
   if (ue - uw >= 360 - 1e-9) return { west: -180, east: 180 };
   const west = normalizeLon(uw);
   let east = normalizeLon(ue);

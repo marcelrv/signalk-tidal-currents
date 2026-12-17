@@ -518,7 +518,7 @@ export async function sampleS111Grid(state: ApiState, req: S100SampleRequest, op
     const td: TimeDependence = { timeDependent: false };
     const matches = (claim: ReturnType<typeof claimAt>): boolean =>
       !!claim && claim.layer === layer && claim.source === 'grib' && claim.series === series;
-    /** Label of a fallback-layer instance, decided once from the slot that answered its first written node (as datasetIdOfClaim does). */
+    /** Dataset id of a fallback-layer time step, from the file of the slot that supplies it (as datasetIdOfClaim does). */
     const labelFor = (file: string): string => {
       for (const l of ctx.snapshot)
         if (l.stack && l.type === 'grib2' && l.datasetId !== undefined && l.files?.has(file)) return l.datasetId;
@@ -608,6 +608,8 @@ export async function sampleS111Grid(state: ApiState, req: S100SampleRequest, op
           await turn(false);
         }
       }
+      // Known gap (pre-existing; revisit with subproject 6, /s111): a bracketing step owned by a stacked file whose own plan
+      // has no slot in the window is claimed by that stack, so its group here is empty and dropped.
       const id = layer.datasetId ?? labelFor(slot.file);
       let grp = groups.get(id);
       if (!grp) groups.set(id, (grp = { times: [], speeds: [], directions: [], depths: new Set(), any: false }));
