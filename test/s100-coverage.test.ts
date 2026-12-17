@@ -2192,7 +2192,9 @@ test('openapi: the download SSE responses declare a text/event-stream body', () 
     assert.deepEqual(spec.paths[p].get.responses['200'].content, { 'text/event-stream': { schema: { type: 'string' } } }, p);
 });
 
-test("plugin: a manifest edit that changes an install's file list drops its version until the rank catches up", async () => {
+test("plugin: a manifest edit that changes an install's file list drops its version until the rank catches up", async (t) => {
+  // Date is mocked so the rank's 5 s check window is deterministic, not wall-clock dependent.
+  t.mock.timers.enable({ apis: ['Date'], now: 1_000_000 });
   const dataDir = fs.mkdtempSync(path.join(ROOT, 'plugin-versionpair-'));
   const g = gribDirOf({ 'a.grb2': A(), 'b.grb2': A() });
   for (const f of ['a.grb2', 'b.grb2']) fs.copyFileSync(path.join(g, f), path.join(dataDir, f));
@@ -2220,10 +2222,14 @@ test("plugin: a manifest edit that changes an install's file list drops its vers
   try {
     const before = sourceOf((await get()).body, 'good');
     assert.equal(before.version?.sha256, SHA_A, 'matching install keeps its version');
-    // An external edit: new sha256 and a bigger file set, inside the rank's 5 s check window.
+    // An external edit: new sha256 and a bigger file set, inside the rank's 5 s check window (clock is mocked).
     write(['a.grb2', 'b.grb2'], SHA_B);
     const during = sourceOf((await get()).body, 'good');
     assert.equal(during.version, undefined, 'file list differs from the ranked one: no version');
+    // Past the check interval the rank re-reads the manifest and the new version appears.
+    t.mock.timers.tick(5_000);
+    const after = sourceOf((await get()).body, 'good');
+    assert.equal(after.version?.sha256, SHA_B, 'rank caught up: the new version shows');
   } finally {
     plugin.stop();
   }
