@@ -4,6 +4,7 @@
 /** The generation queue (src/s100Queue.ts). Deferred promises and an injected clock only. */
 
 import { strict as assert } from 'node:assert';
+import { getEventListeners } from 'node:events';
 import { test } from 'node:test';
 
 import { QueueFullError, createGenerationQueue } from '../dist/s100Queue.js';
@@ -110,7 +111,7 @@ test('Retry-After is clamped to 1..60 s', async () => {
   const { q, advance } = setup(1);
   const d = deferred();
   const p = q.run('a', () => d.promise);
-  advance(1);
+  advance(0);
   d.resolve('r');
   await p;
   await tick();
@@ -276,4 +277,174 @@ test('fanOut throwing rejects only that waiter; dispose is still called', async 
   await assert.rejects(p1, /open failed/);
   assert.equal(await p2, 'V');
   assert.deepEqual(disposed, ['V']);
+});
+
+function fakeScheduler() {
+  const timers: { fn: () => void; ms: number; cancelled: boolean; fired: boolean }[] = [];
+  return {
+    timers,
+    schedule: (fn: () => void, ms: number) => {
+      const t = { fn, ms, cancelled: false, fired: false };
+      timers.push(t);
+      return { cancel: () => void (t.cancelled = true) };
+    },
+    pending: () => timers.filter((t) => !t.cancelled && !t.fired),
+    fire: (t: (typeof timers)[number]) => {
+      t.fired = true;
+      t.fn();
+    },
+  };
+}
+
+test('alias after settle or from an abandoned job is ignored', async () => {
+  const { q } = setup();
+  let alias!: (k: string) => void;
+  const p = q.run('a', (ctx) => ((alias = ctx.alias), Promise.resolve('A')));
+  await p;
+  alias('late');
+  assert.equal(q.stats().keys, 0);
+  const p2 = q.run('late', () => Promise.resolve('L'));
+  assert.match(await p2, /^L#/);
+
+  const d = deferred();
+  const ac = new AbortController();
+  const pb = q.run('b', (ctx) => ((alias = ctx.alias), d.promise), { signal: ac.signal });
+  ac.abort();
+  await assert.rejects(pb, { name: 'AbortError' });
+  alias('ghost');
+  assert.equal(q.stats().keys, 0);
+  d.resolve('B');
+  await tick();
+  assert.equal(q.stats().keys, 0);
+});
+
+test('an aborted job that never settles is given up after the grace period', async () => {
+  const sch = fakeScheduler();
+  const errors: unknown[] = [];
+  const disposed: string[] = [];
+  const q = createGenerationQueue<string, string>({
+    fanOut: (v) => v,
+    dispose: (v) => void disposed.push(v),
+    abortGraceMs: 1234,
+    schedule: sch.schedule,
+    onError: (e) => void errors.push(e),
+  });
+  assert.equal(sch.timers.length, 0);
+  const stuck = deferred();
+  const ac = new AbortController();
+  const p1 = q.run('a', () => stuck.promise, { signal: ac.signal });
+  const p2 = q.run('b', () => Promise.resolve('B'));
+  assert.equal(sch.timers.length, 0);
+  ac.abort();
+  await assert.rejects(p1, { name: 'AbortError' });
+  assert.equal(sch.pending().length, 1);
+  assert.equal(sch.timers[0].ms, 1234);
+  sch.fire(sch.timers[0]);
+  assert.equal(await p2, 'B');
+  assert.equal(errors.length, 1);
+  assert.match((errors[0] as Error).message, /did not stop within 1234 ms/);
+  // the late settle touches nothing, a late value is disposed
+  const d3 = deferred();
+  const p3 = q.run('c', () => d3.promise);
+  stuck.resolve('LATE');
+  await tick();
+  assert.deepEqual(disposed, ['B', 'LATE']);
+  assert.deepEqual(q.stats(), { running: true, waiting: 0, keys: 1 });
+  d3.resolve('C');
+  assert.equal(await p3, 'C');
+});
+
+test('the grace timer is cancelled when the job settles first', async () => {
+  const sch = fakeScheduler();
+  const q = createGenerationQueue<string, string>({ fanOut: (v) => v, dispose: () => undefined, schedule: sch.schedule });
+  const d = deferred();
+  const ac = new AbortController();
+  const p = q.run('a', () => d.promise, { signal: ac.signal });
+  ac.abort();
+  await assert.rejects(p, { name: 'AbortError' });
+  d.reject(new Error('aborted'));
+  await tick();
+  assert.equal(sch.pending().length, 0);
+  assert.equal(sch.timers[0].cancelled, true);
+});
+
+test('Retry-After uses only resolved, non-abandoned jobs', async () => {
+  const { q, advance } = setup(1);
+  const d = deferred();
+  const p = q.run('a', () => d.promise);
+  advance(10_000);
+  d.reject(new Error('fast fail'));
+  await assert.rejects(p);
+  // no resolved job yet: still the 5 s default
+  const d2 = deferred();
+  const p2 = q.run('b', () => d2.promise);
+  const p3 = q.run('c', () => deferred().promise);
+  p3.catch(() => undefined);
+  await assert.rejects(
+    q.run('d', () => assert.fail('x')),
+    (e: unknown) => e instanceof QueueFullError && e.retryAfterSec === 5,
+  );
+  advance(3000);
+  d2.resolve('r');
+  await p2;
+  const p4 = q.run('e', () => deferred().promise);
+  p4.catch(() => undefined);
+  await assert.rejects(
+    q.run('f', () => assert.fail('x')),
+    (e: unknown) => e instanceof QueueFullError && e.retryAfterSec === 6,
+  );
+});
+
+test('a reentrant run() from fanOut does not jump the FIFO', async () => {
+  const order: string[] = [];
+  let reentrant: Promise<string> | undefined;
+  const q: ReturnType<typeof createGenerationQueue<string, string>> = createGenerationQueue<string, string>({
+    fanOut: (v) => {
+      if (v === 'A') reentrant = q.run('r', () => (order.push('r'), Promise.resolve('R')));
+      return v;
+    },
+    dispose: () => undefined,
+  });
+  const da = deferred();
+  const pa = q.run('a', () => (order.push('a'), da.promise));
+  const pb = q.run('b', () => (order.push('b'), Promise.resolve('B')));
+  da.resolve('A');
+  await Promise.all([pa, pb, reentrant]);
+  assert.deepEqual(order, ['a', 'b', 'r']);
+});
+
+test('a throwing dispose goes to onError and does not wedge the queue', async () => {
+  const errors: unknown[] = [];
+  const q = createGenerationQueue<string, string>({
+    fanOut: (v) => v,
+    dispose: () => {
+      throw new Error('dispose failed');
+    },
+    onError: (e) => void errors.push(e),
+  });
+  assert.equal(await q.run('a', () => Promise.resolve('A')), 'A');
+  assert.equal(await q.run('b', () => Promise.resolve('B')), 'B');
+  assert.equal(errors.length, 2);
+});
+
+test('abort listeners are removed after resolve and after a sibling aborts', async () => {
+  const { q } = setup();
+  const long = new AbortController();
+  const d = deferred();
+  const p1 = q.run('a', () => d.promise, { signal: long.signal });
+  const sibling = new AbortController();
+  const p2 = q.run('a', () => assert.fail('join'), { signal: sibling.signal });
+  assert.equal(getEventListeners(long.signal, 'abort').length, 1);
+  sibling.abort();
+  await assert.rejects(p2, { name: 'AbortError' });
+  assert.equal(getEventListeners(sibling.signal, 'abort').length, 0);
+  d.resolve('V');
+  await p1;
+  assert.equal(getEventListeners(long.signal, 'abort').length, 0);
+  // rejection path too
+  const d2 = deferred();
+  const p3 = q.run('b', () => d2.promise, { signal: long.signal });
+  d2.reject(new Error('x'));
+  await assert.rejects(p3);
+  assert.equal(getEventListeners(long.signal, 'abort').length, 0);
 });

@@ -225,8 +225,12 @@ stepMs?, source?}, opts)` → `S111Data` with `layout: 'stations'` (4b): one
   `alias`) joins the entry (never counts, `job` not called). Per-waiter abort
   rejects only that waiter; the last one leaving drops a queued entry or aborts the
   running job's signal (its keys are released at once; the slot stays busy until the
-  job settles; a late result is only `dispose`d). `fanOut` runs per waiter on
-  resolve, then `dispose` once. Generic, no timers, no module state.
+  job settles; a late result is only `dispose`d; the job MUST reject promptly on
+  abort: after `abortGraceMs` (30 s) the slot is freed anyway and `onError` is
+  told). `fanOut` runs per waiter on resolve, then `dispose` once (a throwing
+  `dispose` goes to `onError`). Retry-After uses only resolved, non-abandoned jobs.
+  Generic, no module state; no timers while idle: the (unref'd, injectable
+  `schedule`) grace timer exists only between the abort of a running job and its settle.
 - `src/s100Writer.ts` + `src/s100WriterChild.ts` (+ `s100WriterProtocol.ts`:
   message types, file names, segment order; importable without running the
   child) — S-111/S-104 file writer. **Serve with the stream form**:

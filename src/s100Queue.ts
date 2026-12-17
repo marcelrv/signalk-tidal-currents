@@ -4,7 +4,8 @@
 /**
  * Generation queue for /s111: one job at a time, a bounded FIFO behind it, and
  * requests with the same key share one run. Generic (no S-100 imports). No timers
- * and no module state: nothing runs when idle.
+ * and no module state: nothing runs when idle. The only timer is the grace timer between
+ * the abort of a RUNNING job (its last waiter left) and that job settling.
  */
 
 /** The queue is full: answer 503 with `Retry-After: retryAfterSec`. */
@@ -18,7 +19,10 @@ export class QueueFullError extends Error {
 }
 
 export interface JobContext {
-  /** Aborted when the last waiter of the running entry left. The job must then reject. */
+  /**
+   * Aborted when the last waiter of the running entry left. The job MUST then reject promptly:
+   * the slot stays busy until it settles (or `abortGraceMs` passes and the queue gives up on it).
+   */
   signal: AbortSignal;
   /** Also register the running entry under another key (ignored when that key is taken). */
   alias(key: string): void;
@@ -33,7 +37,19 @@ export interface GenerationQueueOptions<T, U> {
   dispose: (value: T) => void;
   /** Clock in ms for Retry-After. Default performance.now. */
   now?: () => number;
+  /** How long an aborted running job may take to settle before its slot is freed anyway. Default 30000. */
+  abortGraceMs?: number;
+  /** Timer for the grace period (unref'd, cancellable). Default setTimeout. */
+  schedule?: (fn: () => void, ms: number) => { cancel(): void };
+  /** Non-fatal problems: a throwing dispose, an aborted job that did not stop in time. */
+  onError?: (err: unknown) => void;
 }
+
+const defaultSchedule = (fn: () => void, ms: number): { cancel(): void } => {
+  const t = setTimeout(fn, ms);
+  t.unref();
+  return { cancel: () => clearTimeout(t) };
+};
 
 export interface GenerationQueue<T, U> {
   run(key: string, job: (ctx: JobContext) => Promise<T>, waiter?: { signal?: AbortSignal }): Promise<U>;
@@ -51,7 +67,11 @@ interface Entry<T, U> {
   waiters: Set<Waiter<U>>;
   job: (ctx: JobContext) => Promise<T>;
   controller: AbortController;
-  running: boolean;
+  /** The job's promise settled. */
+  settled: boolean;
+  /** The grace timer fired: the slot was freed while the job was still pending. */
+  released: boolean;
+  timer?: { cancel(): void };
   /** All waiters left: the entry no longer owns its keys. */
   abandoned: boolean;
 }
@@ -63,6 +83,15 @@ function abortError(): Error {
 export function createGenerationQueue<T, U>(opts: GenerationQueueOptions<T, U>): GenerationQueue<T, U> {
   const maxQueued = opts.maxQueued ?? 4;
   const now = opts.now ?? (() => performance.now());
+  const graceMs = opts.abortGraceMs ?? 30_000;
+  const schedule = opts.schedule ?? defaultSchedule;
+  const onError = (err: unknown): void => {
+    try {
+      opts.onError?.(err);
+    } catch {
+      // ignore
+    }
+  };
   const map = new Map<string, Entry<T, U>>();
   const waiting: Entry<T, U>[] = [];
   let current: Entry<T, U> | undefined;
@@ -86,7 +115,6 @@ export function createGenerationQueue<T, U>(opts: GenerationQueueOptions<T, U>):
 
   const start = (e: Entry<T, U>): void => {
     current = e;
-    e.running = true;
     const t0 = now();
     let p: Promise<T>;
     try {
@@ -94,7 +122,7 @@ export function createGenerationQueue<T, U>(opts: GenerationQueueOptions<T, U>):
         e.job({
           signal: e.controller.signal,
           alias: (k) => {
-            if (e.abandoned || e.keys.has(k) || map.has(k)) return;
+            if (current !== e || e.settled || e.abandoned || e.keys.has(k) || map.has(k)) return;
             e.keys.add(k);
             map.set(k, e);
           },
@@ -105,8 +133,11 @@ export function createGenerationQueue<T, U>(opts: GenerationQueueOptions<T, U>):
     }
     // Bookkeeping first (keys, slot, duration), then the waiters, then the next job: no
     // microtask gap in which stats() or a new request sees the finished entry.
-    const settle = (): Waiter<U>[] => {
-      lastDurationMs = Math.max(0, now() - t0);
+    const settle = (ok: boolean): Waiter<U>[] => {
+      e.settled = true;
+      e.timer?.cancel();
+      if (e.released) return []; // the slot and keys were given up already
+      if (ok && !e.abandoned) lastDurationMs = Math.max(0, now() - t0);
       dropKeys(e);
       current = undefined;
       const ws = [...e.waiters];
@@ -116,7 +147,7 @@ export function createGenerationQueue<T, U>(opts: GenerationQueueOptions<T, U>):
     };
     p.then(
       (value) => {
-        for (const w of settle()) {
+        for (const w of settle(true)) {
           try {
             w.resolve(opts.fanOut(value));
           } catch (err) {
@@ -125,13 +156,13 @@ export function createGenerationQueue<T, U>(opts: GenerationQueueOptions<T, U>):
         }
         try {
           opts.dispose(value);
-        } catch {
-          // a failing dispose must not wedge the queue
+        } catch (err) {
+          onError(err);
         }
         startNext();
       },
       (err) => {
-        for (const w of settle()) w.reject(err);
+        for (const w of settle(false)) w.reject(err);
         startNext();
       },
     );
@@ -143,8 +174,15 @@ export function createGenerationQueue<T, U>(opts: GenerationQueueOptions<T, U>):
     if (e.waiters.size > 0) return;
     e.abandoned = true;
     dropKeys(e);
-    if (e.running) {
+    if (current === e) {
       e.controller.abort();
+      e.timer = schedule(() => {
+        if (e.settled) return;
+        e.released = true;
+        if (current === e) current = undefined;
+        onError(new Error(`aborted generation did not stop within ${graceMs} ms`));
+        startNext();
+      }, graceMs);
     } else {
       const i = waiting.indexOf(e);
       if (i >= 0) waiting.splice(i, 1);
@@ -157,19 +195,20 @@ export function createGenerationQueue<T, U>(opts: GenerationQueueOptions<T, U>):
       if (signal?.aborted) return Promise.reject(abortError());
       let e = map.get(key);
       if (!e) {
-        if (current && waiting.length >= maxQueued) return Promise.reject(new QueueFullError(retryAfter()));
+        if ((current || waiting.length > 0) && waiting.length >= maxQueued) return Promise.reject(new QueueFullError(retryAfter()));
         e = {
           keys: new Set([key]),
           waiters: new Set(),
           job,
           controller: new AbortController(),
-          running: false,
+          settled: false,
+          released: false,
           abandoned: false,
         };
         map.set(key, e);
         const entry = e;
         const w = attach(entry, signal);
-        if (current) waiting.push(entry);
+        if (current || waiting.length > 0) waiting.push(entry);
         else start(entry);
         return w;
       }
