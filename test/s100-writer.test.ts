@@ -42,9 +42,9 @@ function test(name: string, a: { skip?: string | boolean } | TestBody, b?: TestB
   void nodeTest(name, { timeout: TEST_TIMEOUT_MS, ...opts }, fn);
 }
 
-after(() => hooks.reset(), { timeout: 10_000 });
 // The file must exit once its tests are done. If something still holds the event loop (a child, its IPC channel, a
 // timer), fail with what it is instead of hanging. The timer is unref'd, so it never fires when the process exits.
+// Registered BEFORE the reset hook: a failing hook skips the later ones, and a failing reset is exactly this case.
 after(() => {
   setTimeout(() => {
     console.error(
@@ -54,6 +54,7 @@ after(() => {
     process.exit(1);
   }, 15_000).unref();
 });
+after(() => hooks.reset(), { timeout: 10_000 });
 
 const SPEED_TOL = 0.005 + 1e-6;
 const nan = NaN;
