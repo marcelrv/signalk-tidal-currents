@@ -133,7 +133,7 @@ harmonic currents — see `specs/utcef-specification.md` in `router-data`).
   id + manifest version from `ApiState.datasetVersions()` + file size/mtime + the served extent/resolution/depth/
   time; top level hashes the whole body inputs incl. `COVERAGE_SCHEMA`, budget and step cap; no cache, so they
   follow a download, delete or priority change at once; a file replaced outside the manager shows when the loader re-reads it, about every 60 s, and a source ETag may change before the body in that window). The 500 and 503 bodies are fixed messages (causes are
-  logged); `HarmonicsData.loadedFiles` records the HARMONIC/IDX pair so a request never walks the directory. `nodesInBox` uses `gridNodesInBox` (s100Sample.ts, same row/column
+  logged); `HarmonicsData.loadedFiles` records the HARMONIC/IDX pair, so coverage never searches for the harmonic pair; a coverage request may still refresh the dataset rank, which walks the data directory for GRIB/UTCEF files. `nodesInBox` uses `gridNodesInBox` (s100Sample.ts, same row/column
   selection as the plans) and `ranksIn` (stations). Water level is schema
   only: `waterLevelEligibility` is the pure rule (datum vocabulary of
   router-data#45; codes provisional, router-data#29), `buildCoverage` takes
