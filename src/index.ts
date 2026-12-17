@@ -835,7 +835,7 @@ const s100OpenApi = {
           "is not listed), in the user priority order (`rank` is the position), with the dataset's full extent, native resolution, time range and " +
           'steps (ISO 8601 durations), depth, `nodesInBox`, version and ETag. A grid dataset whose slots have different depths is listed once per ' +
           'depth (same `id`, own `depth`, `time` (only the slots of that depth) and `nodesInBox`, filed in the matching `files[]` group): select a depth ' +
-          'with the `depth` parameter of /s111; `depth` is required only when the time window covers slots of more than one depth (a window covering slots of a single depth returns that depth). Only the shallowest complete level per valid time of a file ' +
+          'with the `depth` parameter of /s111; `depth` is required only when the time window, including its bracketing slots (the last at or before start, the first at or after end), holds slots of more than one depth (otherwise that single depth is returned). Only the shallowest complete level per valid time of a file ' +
           'is loaded, so a deeper entry lacks the times at which a shallower level exists (known limitation). ' +
           '`files[]` says how the sources split into files: S-111 by layout (grid, stations) and depth, S-104 by vertical datum; ' +
           'a source that cannot be served (`s104Eligible: false`) is in no file. Data coding format: 2 = regular grid, 1 = fixed stations. ' +
