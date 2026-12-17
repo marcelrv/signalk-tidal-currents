@@ -1730,6 +1730,27 @@ test('coverage: a non-global grid with lon0 359.8 is listed and sampled at its f
   );
 });
 
+test('coverage: a node two non-global grids both hold near the western edge has exactly one owner at each time', async () => {
+  // A (priority, lon0 359.8) and B (lon0 359.5) both store the node at -0.2, lat 0. The claim longitude of a physical
+  // node must not depend on the grid being planned, or both plans claim it.
+  const state = stateOf({
+    grib: { 'a.grb2': series(-0.2, 359.8, 0.1, 5, [0, 1, 2]), 'b.grb2': series(-0.2, 359.5, 0.1, 8, [0, 1, 2]) },
+    stack: [
+      { id: 'A', type: 'grib2', files: ['a.grb2'] },
+      { id: 'B', type: 'grib2', files: ['b.grb2'] },
+    ],
+  });
+  const out = await sampleS111Grid(state, { box: box('-0.21,-0.01,-0.19,0.01'), start: T0, end: T0 + 2 * HOUR });
+  const owners = new Map<number, string[]>();
+  out.instances.forEach((inst, i) => {
+    inst.times.forEach((t, k) => {
+      if (Array.from(out.values[i].speeds[k]).some((sp) => Number.isFinite(sp))) owners.set(t, [...(owners.get(t) ?? []), inst.datasetId]);
+    });
+  });
+  assert.ok(owners.size > 0);
+  for (const [t, who] of owners) assert.deepEqual(who, ['A'], `time ${t}`);
+});
+
 /** Like `masked`, but `uOk` / `vOk` may differ per slot (hour index): a node can have u in one slot and v in another. */
 const maskedPerSlot = (
   hours: number[],
