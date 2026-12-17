@@ -137,10 +137,12 @@ harmonic currents — see `specs/utcef-specification.md` in `router-data`).
   selection as the plans) and `ranksIn` (stations). Water level is schema
   only: `waterLevelEligibility` is the pure rule (datum vocabulary of
   router-data#45; codes provisional, router-data#29), `buildCoverage` takes
-  optional `waterLevelSources`; nothing supplies them yet. The OpenAPI draft
-  (`/coverage`, `/s111`, `/s104`, with Dirk's settled decisions from #19) is the
+  optional `waterLevelSources`; nothing supplies them yet. The S-100 OpenAPI
+  document (`/coverage` and `/s111` implemented, `/s104` still `x-status: draft`, with Dirk's settled decisions from #19) is the
   exported `s100OpenApi` in `index.ts`; `npm run openapi:dump` writes it to
-  `docs/s100-openapi.json`.
+  `docs/s100-openapi.json` (a test pins them equal). The plugin's served spec (`getOpenApi`) carries `/coverage` and `/s111`
+  as independent copies, with the schemas they reference (`coverageComponents`); the `/s111` 413 body is `BudgetError`
+  (`suggestion`, optional `bound`), its 503 queue body `QueueFullError`.
 - `src/s100Sample.ts` — `sampleS111Grid(state, {box, start, end, source?,
 stride?, depth?}, {budget?, yieldMs?, signal?, now?, counters?})` → `S111Data`, GRIB
   only (UTCEF/stations = 4b). Not imported by `index.ts`/`api.ts`, no module

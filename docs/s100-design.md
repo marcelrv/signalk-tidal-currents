@@ -22,7 +22,9 @@ code and that release changed the plan below (in-process interface, one
 coding format per file, native grids, child process, antimeridian, no cost for
 users who do not use S-100). Status: the groundwork (sampler, types,
 writer) is merged in #21; `/coverage` and the `tidalCurrentsS100` handle are
-in #23; `/s111` is next.
+in #23; `GET /s111` and the in-process `s111()` (subproject 6) are implemented
+in this PR, with the measurements in [s100-bench.md](s100-bench.md). `/s104`
+and change events are next.
 
 ## Decisions and rejected options
 
@@ -183,7 +185,9 @@ Order: OpenAPI and the in-process contract first, then `/coverage`, then
    (water level), `lastUpdated`, `etag`. Built from `orderedLayers` /
    `createResolveCtx(…, {bbox})`, so it reflects the priority settings and
    reads only metadata (no sampling).
-4. **`/s111`** in `src/s100Api.ts`. Parameters: `bbox`, `start`, `end`,
+4. **`/s111`** (implemented: `src/s100S111Route.ts`, `s100S111.ts`, `s100Queue.ts`,
+   `s100Pool.ts`, `s100Source.ts`; the notes below are the plan, the deviations are
+   listed under "Implemented as" at the end of this step). Parameters: `bbox`, `start`, `end`,
    `step`, `source=merged|<id>`, `layout=grid|stations`, optional `res`.
    - **File split.** `layout=grid` (default) holds the gridded sources:
      GRIB, and UTCEF datasets with `metadata.grid`. `layout=stations`
@@ -247,7 +251,7 @@ Order: OpenAPI and the in-process contract first, then `/coverage`, then
    - **Concurrency.** One generation at a time, queue of 4, then `503` +
      `Retry-After`. Requests with the same ETag while one is in flight
      share its result.
-   - **ETag.** Hash of: contributing dataset ids + versions/mtimes, the
+   - **ETag** (weak in the code, see "Implemented as"). Hash of: contributing dataset ids + versions/mtimes, the
      priority order and stack, `stationReachKm`, and the normalised query.
      A missing `start` rounds down to the whole UTC hour and a missing
      `end` follows from it, so repeated requests in the same hour get the
@@ -260,6 +264,47 @@ Order: OpenAPI and the in-process contract first, then `/coverage`, then
      rest of the plugin is unaffected. `@dirkwa/s-100` goes in
      `optionalDependencies`. Check h5wasm on armv7 (Cerbo GX); if it
      does not run there, `501` on that platform.
+   - **Implemented as (subproject 6).** Where the plan above and the code differ,
+     the code is the contract (docs/s100-openapi.json):
+     - **ETag is WEAK** (`W/"s111-<hex>"`). HDF5 stamps every object header with a
+       1-second time, so two generations of identical data are not byte-identical
+       (a todo test pins it). A strong ETag would be wrong; a weak one is exactly
+       "same data, bytes may differ" (RFC 9110), and nobody needs `Range` on these
+       files. `If-None-Match` is compared weakly (lists, `*`, optional `W/`). It
+       hashes the data AS LOADED (per-file load signatures, not the live disk), so
+       it never claims a change the loader has not seen yet, plus manifest
+       versions, priority, station reach, plugin and writer versions and the
+       normalised query.
+     - **`404`** for a valid request with no values in the box and window (land
+       only, or the selected source has no data there); nothing is generated.
+     - **`413` `bound`.** `suggestion` (res / end / step) is only offered after a
+       probe run found a value with it. Where the smallest fitting value would hold
+       no value, it is in `bound` instead (same keys): "fits the budget, but the
+       retry answers 404". This replaces the old limitation that the suggested
+       shorter `end` could be empty.
+     - **File name** `S111_tidal-currents_<grid|stations>_<depth>_<source>_<hash8>.h5`:
+       distinct per layout, depth, source, box, res / step and an EXPLICIT window.
+       A defaulted `start` / `end` is left out of the hash, so a client polling
+       without a window gets the same name from hour to hour and the provider
+       replaces the dataset instead of accumulating files. A 304 and a 200 carry
+       the same name (it is computed from the request and the candidate depths
+       before sampling).
+     - **HEAD** runs every check up to the ETag / 304 step and answers the headers
+       of the 200 without generating anything (so no `Content-Length`).
+     - **Queue and abort.** One generation at a time, 4 waiting, same ETag (or an
+       alias, when the data reloaded while waiting) shares one run. A client that
+       leaves only leaves its own slot; the last one aborts the generation, and
+       a job that does not settle within a 30 s grace after the abort frees the
+       slot anyway. `503` carries `Retry-After` and `retryAfterSec`.
+     - **Answer buffer pool** (`s100Pool.ts`). One reused `Float32Array` slab of a
+       FIXED size just above 32 MiB, allocated lazily and dropped after 60 s idle.
+       Why that size: on 64-bit glibc, freeing an mmapped chunk smaller than the
+       32 MiB maximum raises the dynamic mmap threshold, and later allocations of
+       that size then come from the heap and stay in RSS (the ratchet). An
+       allocation above 32 MiB is always mmapped and returned to the OS; the lazy
+       slab only faults the pages `fill(NaN)` touches. Effect is 64-bit glibc
+       specific (32-bit glibc, musl and macOS have no ratchet); measured numbers
+       in s100-bench.md.
 5. **Antimeridian.** The S-100 routes accept `west > east` as a box that
    crosses ±180° (a new `parseBboxWrap`; `/grid` and `/stations` keep
    `parseBbox` and are not changed here). Inside, the box is two boxes,
@@ -403,7 +448,7 @@ numbers refer to "Plugin implementation plan" above.
 | 4a  | Sampling engine, GRIB            | Instances on the source's own nodes, ownership per (node, time), no land nodes, yields between steps, budget and `413`. Output: typed arrays, no HDF5 (step 4).          | Values equal `/vector` at sea nodes; no land values; 72 h GRIB in a 7-day window hands over; antimeridian split; budget.              | 1, 2                   |
 | 4b  | Sampling engine, UTCEF, stations | Each station predicted once per time step; `layout=stations`; UTCEF grids from router-data#29 (step 4).                                                                  | Station values equal `/vector`; counters show no per-value `resolveAt`; Pi timing for the budget.                                     | 4a                     |
 | 5   | Writer integration               | `@dirkwa/s-100` optional, loaded on first use; lazy child process (temp-file data path, streamed result), idle kill after 60 s; `precision`; `501` without writer or on Node < 22.18 (step 4). | Synthetic instances through the child, read back with Dirk's reader; `501` cases; child exits when idle; RSS without requests flat. | the instance type in 3 |
-| 6   | `/s111` endpoint                 | Joins 4 and 5: `s111` (every file with a distinct `fileName` / `Content-Disposition` filename, #19), ETag and `304`, one generation at a time, queue of 4, shared results for the same ETag, `503` when full (step 4).                              | End to end: ETag changes after download, delete or priority change; shared runs; `503`; HTTP and in-process give the same bytes.      | 3, 4a, 5               |
+| 6   | `/s111` endpoint                 | Joins 4 and 5: `s111` (every file with a distinct `fileName` / `Content-Disposition` filename, #19), weak ETag and `304`, `404`, `413` `bound`, HEAD, one generation at a time, queue of 4, shared results for the same ETag, `503` when full, answer buffer pool (step 4). Implemented.                              | End to end: ETag changes after download, delete or priority change; shared runs; `503`; HTTP and in-process give the same bytes.      | 3, 4a, 5               |
 | 7   | Change events                    | `onChange` and SSE from `onDataChanged`; no work without a listener (step 6).                                                                                            | Events after download, delete, priority change; nothing computed without a listener.                                                  | 1, 3                   |
 | 8a  | Water-level GRIB loader          | Own loader for discipline 10 / category 3; `loadGribDir` skips those files without a warning (step 7).                                                                   | Synthetic GRIB tests; current tests unchanged.                                                                                        | none                   |
 | 8b  | Datum from the data              | Vertical datum read from the downloaded files or a sidecar; unknown datum refused (step 7).                                                                              | Fixtures with and without a datum.                                                                                                    | 8a, router-data#27/#28 |
@@ -442,10 +487,12 @@ Order and parallel work:
   clients. (2) Separate grid and station files are fine; the provider keys
   datasets by FILE NAME, so every `/s111` and `/s104` answer must carry a
   distinct file name (`Content-Disposition` filename over HTTP, `fileName` in
-  the in-process answer): a requirement of subproject 6, not implemented
-  yet. (3) Instances with different time steps and FILL at a step are fine in
+  the in-process answer): implemented with `/s111`. (3) Instances with different time steps and FILL at a step are fine in
   his reader. (4) Bounds of a file crossing ±180°: ISO 19115, `west > east`
   within -180..180; `@dirkwa/s-100` 1.4.1 writes that.
+- New with `/s111`, NOT yet agreed with Dirk: the ETag is weak, a request with
+  no values answers `404`, and a `413` can carry `bound` next to `suggestion`.
+  To be announced on #19 together with the `/s111` update.
 
 ## Open points
 
