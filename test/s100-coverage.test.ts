@@ -229,6 +229,11 @@ test('coverage: extent rounding is outward, so a positive-width arc never collap
   assert.deepEqual(unionArcs([{ start: 10.0000006, width: 359.9999996 }]), { west: -180, east: 180 });
   // A normal crossing arc is unchanged.
   assert.deepEqual(unionArcs([{ start: 170, width: 20 }]), { west: 170, east: -170 });
+  // A positive-width arc narrower than the 1e-9 decimal tolerance still gets a positive width and covers the arc.
+  const narrow = unionArcs([{ start: 10, width: 5e-11 }])!;
+  assert.ok(narrow.east > narrow.west && narrow.west <= 10 && narrow.east >= 10 + 5e-11);
+  // An exact point stays a point.
+  assert.deepEqual(unionArcs([{ start: 10, width: 0 }]), { west: 10, east: 10 });
   // One longitude (one station, or several on the same meridian) keeps its single value, 180 on the antimeridian.
   assert.deepEqual(unionArcs([{ start: -180, width: 0 }]), { west: 180, east: 180 });
 });
@@ -612,9 +617,22 @@ test('coverage: water-level sources carry the eligibility fields, ineligible one
   assert.ok(!allFiled.includes('wl-native') && !allFiled.includes('wl-none'));
   // quantity filters sources, files and ranks.
   const onlyLevel = buildCoverage(state, b, { quantity: 'waterLevel', waterLevelSources });
-  assert.deepEqual(ids(onlyLevel)[0], 'wl-msl');
-  assert.equal(onlyLevel.sources[0].rank, 0);
+  assert.deepEqual(ids(onlyLevel), ['wl-msl', 'wl-lat', 'wl-msl2', 'wl-native', 'wl-none']);
+  assert.deepEqual(
+    onlyLevel.sources.map((x) => x.rank),
+    [0, 1, 2, 3, 4],
+  );
   assert.ok(onlyLevel.files.every((f) => f.product === 'S-104'));
+  assert.deepEqual(
+    onlyLevel.files.map((f) => [f.verticalDatum, f.sources]),
+    [
+      [3, ['wl-msl', 'wl-msl2']],
+      [23, ['wl-lat']],
+    ],
+  );
+  // Ineligible entries stay listed in sources but are in no file.
+  const filed = onlyLevel.files.flatMap((f) => f.sources);
+  assert.ok(!filed.includes('wl-native') && !filed.includes('wl-none'));
   const onlyCurrent = buildCoverage(state, b, { quantity: 'current', waterLevelSources });
   assert.deepEqual(ids(onlyCurrent), ['A']);
   assert.notEqual(onlyCurrent.etag, c.etag);
