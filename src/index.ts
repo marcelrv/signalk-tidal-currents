@@ -827,7 +827,8 @@ const s100OpenApi = {
           "is not listed), in the user priority order (`rank` is the position), with the dataset's full extent, native resolution, time range and " +
           'steps (ISO 8601 durations), depth, `nodesInBox`, version and ETag. A grid dataset whose slots have different depths is listed once per ' +
           'depth (same `id`, own `depth`, `time` (only the slots of that depth) and `nodesInBox`, filed in the matching `files[]` group): select a depth ' +
-          'with the `depth` parameter of /s111; the time window alone does not select it. ' +
+          'with the `depth` parameter of /s111; the time window alone does not select it. Only the shallowest complete level per valid time of a file ' +
+          'is loaded, so a deeper entry lacks the times at which a shallower level exists (known limitation). ' +
           '`files[]` says how the sources split into files: S-111 by layout (grid, stations) and depth, S-104 by vertical datum; ' +
           'a source that cannot be served (`s104Eligible: false`) is in no file. Data coding format: 2 = regular grid, 1 = fixed stations. ' +
           'Reflects changes at once (download, delete, priority). The ETag is in the body (`etag`); there is no HTTP ETag or 304 on this route. ' +
@@ -872,7 +873,10 @@ const s100OpenApi = {
           'split at +-180 gives two), each carrying the source id; layout=stations holds the station sources ' +
           '(UTCEF, legacy stations with a flood/ebb axis), one instance per dataset. `/coverage` says which of the two a caller needs. ' +
           'A value is written only where the instance source answers (as /vector decides), else FILL. Speed knots, direction degrees true toward. ' +
-          'One depth per file: a window that spans several depths of a dataset is refused unless `depth` selects one. ' +
+          'One depth per file: the request is refused when more than one depth contributes values to the response (a depth whose values are all shadowed does not count; ' +
+          'the count spans all datasets in the response), unless `depth` selects one. Pass `depth` when two depths would contribute. ' +
+          'Known limitation: a GRIB file with several depth levels loads only the shallowest complete level per valid time, so a deeper level at a time where a ' +
+          'shallower one exists is not served (`/coverage` lists the deeper entry without that time). ' +
           'The answer must carry a file name distinct from every other file of the same box (`Content-Disposition`), because the charts provider keys datasets by file name.',
         parameters: [
           ...S100_FILE_PARAMS,
@@ -890,8 +894,10 @@ const s100OpenApi = {
             schema: { type: 'number', minimum: 0 },
             description:
               'Depth in metres below the surface (0 = surface), optional: select the depth of a /coverage entry (layout=grid). Only the slots of ' +
-              'that depth are used, for the window and its bracketing times. Required to get a dataset whose slots have several depths over a window ' +
-              'that spans them (otherwise refused).',
+              'that depth are used, for the window and its bracketing times. Required (otherwise the request is refused) when more than one depth would ' +
+              'contribute values to the response; a depth whose values are all shadowed does not count, and the count spans all datasets in the response. ' +
+              'Only the levels the loader kept are served: per valid time and grid the shallowest complete level, so a deeper level at a time where a ' +
+              'shallower one exists cannot be selected.',
           },
           {
             name: 'layout',

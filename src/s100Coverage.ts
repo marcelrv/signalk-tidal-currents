@@ -31,6 +31,9 @@
  * A caller selects a depth with the sampler's `depth` parameter (that entry's `depth.depth`, 0 = surface): the
  * sampler then uses only the slots of that depth (windowing and bracketing included). Without `depth` it refuses a
  * window that mixes depths; the time window alone never selects a depth.
+ * Known limitation: the GRIB loader keeps one slot per valid time and grid, the shallowest complete one, so a deeper
+ * level at a time where a shallower complete level exists is dropped at load. `depth=<deeper>` cannot return it, and
+ * the deeper entry here consistently lacks that time. Serving it needs a loader keyed by (time, depth).
  *
  * ETags: per source = id + manifest version + file stats + the data-dependent fields of the entry (extent,
  * resolution, depth, time), so the loaded data and the files on disk both move it; box-independent. The top-level

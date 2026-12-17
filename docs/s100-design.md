@@ -450,6 +450,7 @@ Order and parallel work:
 ## Open points
 
 - Pi follow-up: `ownWinFor` scans every station of a source per range key without yielding (43 ms for 90k stations on the dev box, about 200 ms per build on a Pi); the station sampler inherits it. Yield inside the fill loop if it shows up on the Pi.
+- Multi-depth GRIB files: only the shallowest complete level per valid time (and grid) is loaded; serving deeper levels needs a loader keyed by (time, depth) and a default-depth rule for /vector and /grid. Until then `/coverage` lists a deeper entry without those times and `depth=<deeper>` cannot return them (decided: document, keep the loader).
 - Still open: can the writer be imported without the portrayal code
   (wasmoon, xslt-processor).
 - Re-measure file sizes with the real writer (deflate, no shuffle) and the

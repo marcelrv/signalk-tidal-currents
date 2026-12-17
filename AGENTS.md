@@ -129,7 +129,7 @@ harmonic currents — see `specs/utcef-specification.md` in `router-data`).
   `sampleS111Grid` the stack ids of GRIB datasets and `grib:<file>`; `sampleS111Stations` the stack ids of UTCEF /
   harmonic datasets, `utcef:<file>` and `legacy:harmonic` (`LEGACY_HARMONIC_ID`, s100Types.ts; file = dataset-relative
   path). A GRIB dataset with several depths is listed once PER DEPTH (same id, own depth/time/nodes; select a depth
-  with the sampler's `depth` = the entry's `depth.depth`, the time window never selects it). `files[]` = how they split into S-111 (layout, depth) and S-104 (vertical datum). ETags (per source:
+  with the sampler's `depth` = the entry's `depth.depth`, the time window never selects it; known limitation: the loader keeps only the shallowest complete level per valid time and grid, so a deeper level at such a time is not loaded and the deeper entry lacks that time; the sampler refuses only when more than one depth CONTRIBUTES values to the response, across all datasets). `files[]` = how they split into S-111 (layout, depth) and S-104 (vertical datum). ETags (per source:
   id + manifest version from `ApiState.datasetVersions()` + file size/mtime + the served extent/resolution/depth/
   time; top level hashes the whole body inputs incl. `COVERAGE_SCHEMA`, budget and step cap; no cache, so they
   follow a download, delete or priority change at once). The 500 and 503 bodies are fixed messages (causes are

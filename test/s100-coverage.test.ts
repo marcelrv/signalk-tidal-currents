@@ -1904,3 +1904,25 @@ test('coverage: legacy subordinates whose reference does not resolve are not cou
   assert.equal(sourceOf(c, LEGACY_HARMONIC_ID).nodesInBox, 1);
   await sampleS111Stations(fine, { box: box(around), start: T0, end: T0 + HOUR });
 });
+
+test('coverage: a deeper level at a valid time where a shallower complete one exists is not loaded (known limitation), coverage and sampler agree', async () => {
+  // One file: complete 5 m and 20 m at T, 20 m alone at T2. The loader keeps the shallowest per valid time and grid.
+  const state = stateOf({
+    grib: { 'a.grb2': [...atDepth(A([0]), 5), ...atDepth(A([0, 1]), 20)] },
+    stack: stackOf('a'),
+  });
+  const c = await cover(state, W);
+  const shallow = c.sources.find((s) => s.id === 'A' && s.depth?.depth === 5)!;
+  const deep = c.sources.find((s) => s.id === 'A' && s.depth?.depth === 20)!;
+  assert.deepEqual([shallow.time.start, shallow.time.count], [new Date(T0).toISOString(), 1]);
+  assert.deepEqual(
+    [deep.time.start, deep.time.end, deep.time.count],
+    [new Date(T0 + HOUR).toISOString(), new Date(T0 + HOUR).toISOString(), 1],
+  );
+  const window = { box: box(W), start: T0, end: T0 + HOUR, source: 'A' };
+  const deepOut = await sampleS111Grid(state, { ...window, depth: 20 });
+  assert.deepEqual(deepOut.instances[0].times, [T0 + HOUR], 'the 20 m slot at T was dropped at load: coverage and sampler agree');
+  const shallowOut = await sampleS111Grid(state, { ...window, depth: 5 });
+  assert.deepEqual(shallowOut.instances[0].times, [T0]);
+  assert.equal(deepOut.instances[0].times.length, deep.time.count);
+});
