@@ -16,6 +16,7 @@ import {
 test('eligibility: chart datums pass, model-native and raw never, a missing datum is never defaulted', () => {
   assert.deepEqual(waterLevelEligibility('lat', 'official_grid'), { s100VerticalDatum: 23, s104Eligible: true });
   assert.equal(waterLevelEligibility('msl', 'model_mdt').s104Eligible, true);
+  assert.deepEqual(waterLevelEligibility('msl', 'provider_field'), { s100VerticalDatum: 3, s104Eligible: true });
   assert.equal(waterLevelEligibility('mllw', 'provider_field').s100VerticalDatum, 12);
   assert.equal(waterLevelEligibility('model_native', 'raw').s104Eligible, false);
   assert.equal(waterLevelEligibility('lat', 'raw').s104Eligible, false);
@@ -42,7 +43,8 @@ test('method/datum pairs follow router-data#45', () => {
   assert.ok(datumMethodPairAllowed('msl', 'model_mean'));
   assert.ok(datumMethodPairAllowed('lwd', 'official_grid'));
   assert.ok(datumMethodPairAllowed('lat', 'tide_model_grid'));
-  assert.ok(!datumMethodPairAllowed('msl', 'provider_field'));
+  assert.ok(datumMethodPairAllowed('msl', 'provider_field'));
+  assert.ok(!datumMethodPairAllowed('chs_cd', 'provider_field'));
   assert.ok(!datumMethodPairAllowed('lat', 'raw'));
   assert.ok(!datumMethodPairAllowed('lat', 'toString'), 'prototype keys are not methods');
 });

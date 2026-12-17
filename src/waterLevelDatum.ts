@@ -96,7 +96,7 @@ export const WATER_LEVEL_METHOD_DATUMS: Readonly<Record<string, readonly string[
   raw: ['model_native'],
   model_mdt: ['msl'],
   model_mean: ['msl'],
-  provider_field: ['mllw'],
+  provider_field: ['msl', 'mllw'],
   official_grid: ['msl', 'lat', 'mllw', 'chs_cd', 'igld85', 'lwd'],
   tide_model_grid: ['lat'],
 };

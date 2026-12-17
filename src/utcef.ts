@@ -38,6 +38,27 @@ const RAD2DEG = 180 / Math.PI;
 /** Highest UTCEF schema major version this parser understands (spec §2). */
 export const SUPPORTED_SCHEMA_MAJOR = 1;
 
+/** UTCEF 1.1.0 §5.3 normative `chart_datum` vocabulary -> IHO S-100 vertical datum code. */
+export const UTCEF_CHART_DATUMS: Readonly<Record<string, number>> = {
+  LAT: 23,
+  MLLW: 12,
+  MLW: 5,
+  MLWS: 1,
+  MLLWS: 2,
+  MSL: 3,
+  LOCAL_CD: 24,
+};
+
+/** Optional, non-normative regular-grid descriptor (`metadata.grid`, UTCEF 1.1.0 §4.1). */
+export interface UtcefGridDescriptor {
+  lon0: number;
+  lat0: number;
+  dlon: number;
+  dlat: number;
+  nx: number;
+  ny: number;
+}
+
 export const UTCEF_EXT_RE = /\.utcef(\.gz)?$/i;
 
 interface CurrentConstituent {
@@ -86,6 +107,8 @@ export interface UtcefData {
   citationRequired?: string;
   /** Source organizations/models feeding this dataset (`metadata.data_sources`). */
   dataSources?: UtcefDataSource[];
+  /** Optional regular-grid descriptors by relative filename (`metadata.grid`, UTCEF 1.1.0 §4.1). */
+  grids?: Record<string, UtcefGridDescriptor>;
   currentStations: UtcefCurrentStation[];
   /** Count of parsed height features (retained for future use, not published). */
   heightStationCount: number;
@@ -116,6 +139,7 @@ export function parseUtcef(
   licenseUrl?: string;
   citationRequired?: string;
   dataSources?: UtcefDataSource[];
+  grid?: UtcefGridDescriptor;
   currentStations: UtcefCurrentStation[];
   heightStationCount: number;
   unsupportedFeatureCount: number;
@@ -129,10 +153,42 @@ export function parseUtcef(
 
   const meta = doc?.metadata ?? {};
   const version = String(meta.schema_version ?? '');
-  const major = parseInt(version.split('.')[0], 10);
+  const versionParts = version.split('.');
+  const major = parseInt(versionParts[0], 10);
+  const minor = parseInt(versionParts[1] ?? '0', 10);
   if (Number.isFinite(major) && major > SUPPORTED_SCHEMA_MAJOR) {
     // Reject unsupported MAJOR versions (spec §2) rather than mis-parse.
     throw new Error(`${sourceLabel}: schema_version ${version} major ${major} > supported ${SUPPORTED_SCHEMA_MAJOR}`);
+  }
+  const requireChartDatum = Number.isFinite(major) && (major > 1 || (major === 1 && Number.isFinite(minor) && minor >= 1));
+
+  let grid: UtcefGridDescriptor | undefined;
+  if (meta.grid !== undefined) {
+    const g = meta.grid;
+    if (
+      g &&
+      typeof g === 'object' &&
+      typeof g.lon0 === 'number' &&
+      Number.isFinite(g.lon0) &&
+      typeof g.lat0 === 'number' &&
+      Number.isFinite(g.lat0) &&
+      typeof g.dlon === 'number' &&
+      Number.isFinite(g.dlon) &&
+      g.dlon > 0 &&
+      typeof g.dlat === 'number' &&
+      Number.isFinite(g.dlat) &&
+      g.dlat > 0 &&
+      typeof g.nx === 'number' &&
+      Number.isInteger(g.nx) &&
+      g.nx >= 1 &&
+      typeof g.ny === 'number' &&
+      Number.isInteger(g.ny) &&
+      g.ny >= 1
+    ) {
+      grid = { lon0: g.lon0, lat0: g.lat0, dlon: g.dlon, dlat: g.dlat, nx: g.nx, ny: g.ny };
+    } else {
+      warnings.push(`${sourceLabel}: malformed metadata.grid — ignored`);
+    }
   }
 
   const features: any[] = Array.isArray(doc?.dataset?.features) ? doc.dataset.features : [];
@@ -153,6 +209,12 @@ export function parseUtcef(
     const name = String(props.station_name ?? id);
 
     if (method === 'harmonic_constituents_heights') {
+      if (requireChartDatum) {
+        const datum = props.chart_datum;
+        if (typeof datum !== 'string' || !Object.prototype.hasOwnProperty.call(UTCEF_CHART_DATUMS, datum)) {
+          warnings.push(`${sourceLabel}: height station "${id || name}" has missing or unknown chart_datum "${String(datum ?? '')}" in UTCEF ${version}`);
+        }
+      }
       heightStationCount++;
       continue;
     }
@@ -261,6 +323,7 @@ export function parseUtcef(
     licenseUrl: meta.license_url,
     citationRequired: meta.citation_required,
     dataSources,
+    grid,
     currentStations,
     heightStationCount,
     unsupportedFeatureCount,
@@ -400,6 +463,7 @@ export function loadUtcefDir(dir: string, cache?: UtcefFileCache): UtcefData | n
   let licenseUrl: string | undefined;
   let citationRequired: string | undefined;
   let dataSources: UtcefDataSource[] | undefined;
+  let grids: Record<string, UtcefGridDescriptor> | undefined;
   let heightStationCount = 0;
   let unsupportedFeatureCount = 0;
 
@@ -449,7 +513,13 @@ export function loadUtcefDir(dir: string, cache?: UtcefFileCache): UtcefData | n
       currentStations.push(st);
       added++;
     }
-    if (added > 0 || parsed.heightStationCount > 0) files.push(name);
+    if (added > 0 || parsed.heightStationCount > 0) {
+      files.push(name);
+      if (parsed.grid) {
+        if (!grids) grids = {};
+        grids[name] = parsed.grid;
+      }
+    }
   }
   // Deleted files must not pin their parsed stations in memory forever.
   if (cache) {
@@ -465,6 +535,7 @@ export function loadUtcefDir(dir: string, cache?: UtcefFileCache): UtcefData | n
     licenseUrl,
     citationRequired,
     dataSources,
+    ...(grids ? { grids } : {}),
     currentStations,
     heightStationCount,
     unsupportedFeatureCount,
