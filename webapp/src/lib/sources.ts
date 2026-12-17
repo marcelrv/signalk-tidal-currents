@@ -1,5 +1,6 @@
 import { CatalogSource, DatasetEntry, GeoJsonGeometry, StorageStats, isTemplateFile } from '../api/types';
 import { bboxAreaSqDeg, geometryBbox } from './geo';
+import { isKnownSourceType, isWaterLevelType } from './waterLevel';
 
 export type DisplayStatus = 'active' | 'update-available' | 'not-installed' | 'error';
 
@@ -77,9 +78,27 @@ export function rowsForSources(sources: CatalogSource[]): SourceRow[] {
   return sources.flatMap(rowsForSource);
 }
 
+/** Download selector for a row: a water-level file is one forecast file per region, so only `region_id` is sent. */
+export function downloadSelector(
+  source: CatalogSource,
+  regionId?: string,
+  fileType?: 'forecast' | 'nowcast',
+  variant?: string,
+): { region_id?: string; type?: 'forecast' | 'nowcast'; variant?: string } | undefined {
+  if (!regionId) return undefined;
+  return isWaterLevelType(source.type) ? { region_id: regionId } : { region_id: regionId, type: fileType, variant };
+}
+
 /** `sourceId` + `regionId` (+ `fileType`, + `variant`) together, for keying per-download-job state — a source can have several downloads in flight at once, each needing its own key. */
-export function downloadKeyFor(sourceId: string, regionId?: string, fileType?: 'forecast' | 'nowcast', variant?: string): string {
-  if (!regionId) return sourceId;
+export function downloadKeyFor(
+  sourceId: string,
+  regionId?: string,
+  fileType?: 'forecast' | 'nowcast',
+  variant?: string,
+  filename?: string,
+): string {
+  // A per-file install (a datum grid) has no region: the file name tells the grids of one source apart.
+  if (!regionId) return filename ? `${sourceId}#${filename}` : sourceId;
   const base = fileType ? `${sourceId}:${regionId}:${fileType}` : `${sourceId}:${regionId}`;
   return variant ? `${base}:${variant}` : base;
 }
@@ -163,7 +182,9 @@ export interface SourceFilters {
 }
 
 export function matchesFilters(source: CatalogSource, filters: SourceFilters): boolean {
-  if (filters.types.size > 0 && !filters.types.has(source.type)) return false;
+  // Unknown types (a newer catalog schema) are never shown. Water level is its own pill and NOT part of "All" (no type selected).
+  if (!isKnownSourceType(source.type)) return false;
+  if (filters.types.size === 0 ? isWaterLevelType(source.type) : !filters.types.has(source.type)) return false;
   if (filters.tags.size > 0 && ![...filters.tags].every((t) => source.tags.includes(t))) return false;
   if (filters.query.trim()) {
     const q = filters.query.trim().toLowerCase();

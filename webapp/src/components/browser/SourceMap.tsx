@@ -19,6 +19,7 @@ import {
 } from '../../lib/sources';
 import { geometryBbox, pointInGeometry } from '../../lib/geo';
 import { STATUS_LABELS } from '../shared/StatusBadge';
+import { TYPE_BADGE as TYPE_LABEL } from '../../lib/waterLevel';
 import { RegionInspector } from './RegionInspector';
 
 // Deliberately opaque, like the backend's GeoJsonGeometry type (catalogTypes.ts)
@@ -32,8 +33,8 @@ const TYPE_COLOR_KEY: Record<CatalogSourceType, keyof ThemePalette> = {
   harmonic: 'typeHarmonic',
   grib2: 'typeGrib2',
   utcef: 'typeUtcef',
+  'grib2-waterlevel': 'typeWaterLevel',
 };
-const TYPE_LABEL: Record<CatalogSourceType, string> = { utcef: 'UTCEF', grib2: 'GRIB2', harmonic: 'Harmonic' };
 
 /** Color by TYPE (so the 3 catalog types are always visually distinguishable); STATUS is conveyed via opacity/dash/weight on top, with 'error' overriding the color entirely since a broken dataset is more urgent than its type. */
 function styleForRow(row: SourceRow, status: DisplayStatus, colors: ThemePalette) {

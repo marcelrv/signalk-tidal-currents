@@ -61,7 +61,8 @@ export interface AppState {
   datasets: DatasetEntry[];
   datasetsLoading: boolean;
   fetchDatasets: () => Promise<void>;
-  deleteDataset: (id: string) => Promise<void>;
+  /** Resolves to the ids the backend removed along with it (a water-level companion, an unused grid). */
+  deleteDataset: (id: string) => Promise<string[]>;
   setAutoUpdate: (id: string, enabled: boolean) => Promise<void>;
 
   storage: StorageStats | null;
@@ -71,6 +72,12 @@ export interface AppState {
   autoDownload: AutoDownloadSettings | null;
   fetchAutoDownload: () => Promise<void>;
   setAutoDownload: (intervalHours: AutoDownloadInterval) => Promise<void>;
+  /** Water-level companion downloads on/off (PUT with only that field). */
+  setIncludeWaterLevel: (includeWaterLevel: boolean) => Promise<void>;
+
+  /** Brief message about side effects (e.g. other installs a delete removed); cleared by a timer or `setNotice(null)`. */
+  notice: string | null;
+  setNotice: (notice: string | null) => void;
 
   cleanupCandidates: CleanupCandidate[];
   cleanupVesselPosition: { lat: number; lon: number } | null;
@@ -94,6 +101,7 @@ export interface AppState {
   startDownload: (
     sourceId: string,
     selector?: { region_id?: string; type?: 'forecast' | 'nowcast'; variant?: string; filename?: string },
+    options?: { refresh?: boolean },
   ) => Promise<string>;
   pollDownload: (id: string) => Promise<void>;
   /** Pure setter shared by the SSE hook and the polling fallback — one place that writes job state into the store. */
@@ -146,6 +154,7 @@ export const useAppStore = create<AppState>((set, get) => {
     }
   }
 
+  let noticeTimer: ReturnType<typeof setTimeout> | null = null;
   let accessRetry: ReturnType<typeof setTimeout> | null = null;
   // fetchAccess can overlap (write() refusal, window focus, retry timer):
   // only the most recently STARTED call may set access.
@@ -258,15 +267,32 @@ export const useAppStore = create<AppState>((set, get) => {
       // Refresh on failure too: a failed delete usually means the list was
       // stale, and keeping the stale row invites retrying the same delete.
       const refresh = () => Promise.all([get().fetchDatasets(), get().fetchStorage(), get().fetchPriority()]);
+      const namesBefore = new Map(get().datasets.map((d) => [d.id, d.name]));
+      let removed: string[] | undefined;
+      let failed: string[] | undefined;
       try {
-        await write(() => api.deleteDataset(id));
+        const res = await write(() => api.deleteDataset(id));
+        removed = res.removed;
+        failed = res.failed;
       } catch (e) {
         // The DELETE error is what the dialog must show — a failing refresh
         // must not replace it.
         await refresh().catch(() => undefined);
         throw e;
       }
-      await refresh();
+      // The notice is published whatever the refresh does: the files are gone either way. A refresh
+      // error still reaches the caller, separately.
+      try {
+        await refresh();
+      } finally {
+        // A water-level companion or an unused datum grid can go with it: say so.
+        const names = (ids: string[]) => ids.map((r) => namesBefore.get(r) ?? r).join(', ');
+        const parts: string[] = [];
+        if (removed && removed.length > 0) parts.push(`Also removed: ${names(removed)}`);
+        if (failed && failed.length > 0) parts.push(`Could not remove: ${names(failed)}`);
+        if (parts.length > 0) get().setNotice(parts.join('. '));
+      }
+      return removed ?? [];
     },
     setAutoUpdate: async (id, enabled) => {
       await write(() => api.setAutoUpdate(id, enabled));
@@ -285,8 +311,19 @@ export const useAppStore = create<AppState>((set, get) => {
       if (autoDownload) set({ autoDownload });
     },
     setAutoDownload: async (intervalHours) => {
-      const autoDownload = await write(() => api.setAutoDownload(intervalHours));
+      const autoDownload = await write(() => api.setAutoDownload({ intervalHours }));
       set({ autoDownload });
+    },
+    setIncludeWaterLevel: async (includeWaterLevel) => {
+      const autoDownload = await write(() => api.setAutoDownload({ includeWaterLevel }));
+      set({ autoDownload });
+    },
+
+    notice: null,
+    setNotice: (notice) => {
+      if (noticeTimer) clearTimeout(noticeTimer);
+      noticeTimer = notice ? setTimeout(() => set({ notice: null }), 8000) : null;
+      set({ notice });
     },
 
     cleanupCandidates: [],
@@ -317,9 +354,9 @@ export const useAppStore = create<AppState>((set, get) => {
 
     downloads: {},
     jobIdBySource: {},
-    startDownload: async (sourceId, selector) => {
-      const job = await write(() => api.startDownload(sourceId, selector));
-      const key = downloadKeyFor(sourceId, selector?.region_id, selector?.type, selector?.variant);
+    startDownload: async (sourceId, selector, options) => {
+      const job = await write(() => api.startDownload(sourceId, selector, options));
+      const key = downloadKeyFor(sourceId, selector?.region_id, selector?.type, selector?.variant, selector?.filename);
       set((s) => ({
         downloads: { ...s.downloads, [job.id]: job },
         jobIdBySource: { ...s.jobIdBySource, [key]: job.id },

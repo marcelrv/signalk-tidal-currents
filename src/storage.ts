@@ -75,6 +75,71 @@ export async function statStorage(dataDir: string): Promise<StorageStats> {
   return { path: dataDir, totalBytes, freeBytes, usedByPluginBytes };
 }
 
+/** Never start a download that would push disk usage past this fraction (the webapp's own Update-All banner warns at the same level). */
+export const DISK_FULL_THRESHOLD = 0.9;
+
+export interface DiskGate {
+  /** True when `bytes` more still fit under the threshold, counting every byte reserved by running jobs. Does not reserve. Always true when the disk size is unknown. */
+  fits(bytes: number): boolean;
+  /** Reserves `bytes` for a job that was started (call only after `start()` succeeded); released when the job ends. */
+  hold(jobId: string, bytes: number): void;
+}
+
+/**
+ * ONE disk budget per plugin instance, shared by every path that starts
+ * downloads on its own (sweep, one-off catch-up, follow-ups after a finished
+ * download), so two of them cannot both spend the same free space. A job's
+ * bytes stay reserved until it ends (`downloads.onAnyDone`), after which its
+ * files are on disk and the next scan sees them. Reservations are counted on
+ * top of a fresh scan, which is conservative for a job that already wrote part
+ * of its file. Nothing runs until `open()` is called.
+ */
+export interface DiskBudget {
+  /** Reserves `bytes` for a job right after it was started, without a scan (a manual download: reserved, never refused). Released when the job ends. */
+  reserve(jobId: string, bytes: number): void;
+  /** One storage scan; the returned gate checks against that scan plus the live reservations. */
+  open(): Promise<DiskGate>;
+}
+
+export function createDiskBudget(
+  dataDir: string,
+  downloads?: { onAnyDone(listener: (job: { id: string }) => void): () => void },
+): DiskBudget {
+  const held = new Map<string, number>();
+  // Bytes of jobs that ended: a gate opened BEFORE they ended has a scan that
+  // does not contain their files yet, so it keeps counting them (see `open`).
+  let releasedTotal = 0;
+  downloads?.onAnyDone((job) => {
+    releasedTotal += held.get(job.id) ?? 0;
+    held.delete(job.id);
+  });
+  const heldBytes = () => {
+    let sum = 0;
+    for (const b of held.values()) sum += b;
+    return sum;
+  };
+  return {
+    reserve(jobId, bytes) {
+      held.set(jobId, bytes);
+    },
+    async open() {
+      // Taken before the scan: a job that ends while it runs may or may not be in it, so count it (conservative).
+      const releasedAtOpen = releasedTotal;
+      const storage = await statStorage(dataDir);
+      const baseUsed = storage.totalBytes !== null && storage.freeBytes !== null ? storage.totalBytes - storage.freeBytes : null;
+      return {
+        fits(bytes) {
+          if (storage.totalBytes === null || baseUsed === null) return true;
+          return (baseUsed + heldBytes() + (releasedTotal - releasedAtOpen) + bytes) / storage.totalBytes <= DISK_FULL_THRESHOLD;
+        },
+        hold(jobId, bytes) {
+          held.set(jobId, bytes);
+        },
+      };
+    },
+  };
+}
+
 export interface CleanupCandidate {
   id: string;
   catalogSourceId: string | null;

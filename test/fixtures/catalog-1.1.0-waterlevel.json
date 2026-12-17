@@ -1,0 +1,591 @@
+{
+  "catalog_schema_version": "1.1.0",
+  "version": 1,
+  "generated": "2026-07-03T10:30:00Z",
+  "source_count": 3,
+  "sources": [
+    {
+      "id": "cur-grib",
+      "source": "synthetic",
+      "type": "grib2",
+      "name": "Synthetic currents",
+      "description": "synthetic",
+      "contributor": "test",
+      "url": "https://example.invalid",
+      "tags": [],
+      "region": {
+        "name": "Synthetic",
+        "bounding_box": {
+          "min_lat": 0,
+          "min_lon": 0,
+          "max_lat": 5,
+          "max_lon": 3
+        },
+        "boundary_geometry": {
+          "type": "Polygon",
+          "coordinates": [
+            [
+              [
+                0,
+                0
+              ],
+              [
+                3,
+                0
+              ],
+              [
+                3,
+                5
+              ],
+              [
+                0,
+                5
+              ],
+              [
+                0,
+                0
+              ]
+            ]
+          ]
+        }
+      },
+      "update_check": {
+        "method": "expiry",
+        "last_checked": "2026-07-03T10:30:00Z",
+        "max_age_hours": 48,
+        "latest_cycle": "2026-07-03T00:00:00Z"
+      },
+      "files": [
+        {
+          "region_id": "A",
+          "name": "Region A",
+          "description": "synthetic",
+          "boundary_geometry": {
+            "type": "Polygon",
+            "coordinates": [
+              [
+                [
+                  0,
+                  0
+                ],
+                [
+                  1,
+                  0
+                ],
+                [
+                  1,
+                  5
+                ],
+                [
+                  0,
+                  5
+                ],
+                [
+                  0,
+                  0
+                ]
+              ]
+            ]
+          },
+          "type": "forecast",
+          "url_template": "https://example.invalid/cur/{YYYYMMDD}/{HH}/A_f{hour:03d}.grb2",
+          "forecast_hours": [
+            0,
+            3
+          ],
+          "cycle_hours": [
+            "00",
+            "12"
+          ]
+        },
+        {
+          "region_id": "A",
+          "name": "Region A",
+          "description": "synthetic",
+          "boundary_geometry": {
+            "type": "Polygon",
+            "coordinates": [
+              [
+                [
+                  0,
+                  0
+                ],
+                [
+                  1,
+                  0
+                ],
+                [
+                  1,
+                  5
+                ],
+                [
+                  0,
+                  5
+                ],
+                [
+                  0,
+                  0
+                ]
+              ]
+            ]
+          },
+          "type": "nowcast",
+          "url_template": "https://example.invalid/cur/{YYYYMMDD}/{HH}/A_f{hour:03d}.grb2",
+          "forecast_hours": [
+            0,
+            3
+          ],
+          "cycle_hours": [
+            "00",
+            "12"
+          ]
+        },
+        {
+          "region_id": "B",
+          "name": "Region B",
+          "description": "synthetic",
+          "boundary_geometry": {
+            "type": "Polygon",
+            "coordinates": [
+              [
+                [
+                  0,
+                  0
+                ],
+                [
+                  1,
+                  0
+                ],
+                [
+                  1,
+                  5
+                ],
+                [
+                  0,
+                  5
+                ],
+                [
+                  0,
+                  0
+                ]
+              ]
+            ]
+          },
+          "type": "forecast",
+          "url_template": "https://example.invalid/cur/{YYYYMMDD}/{HH}/B_f{hour:03d}.grb2",
+          "forecast_hours": [
+            0,
+            3
+          ],
+          "cycle_hours": [
+            "00",
+            "12"
+          ]
+        },
+        {
+          "region_id": "C",
+          "name": "Region C",
+          "description": "synthetic",
+          "boundary_geometry": {
+            "type": "Polygon",
+            "coordinates": [
+              [
+                [
+                  0,
+                  0
+                ],
+                [
+                  1,
+                  0
+                ],
+                [
+                  1,
+                  5
+                ],
+                [
+                  0,
+                  5
+                ],
+                [
+                  0,
+                  0
+                ]
+              ]
+            ]
+          },
+          "type": "forecast",
+          "url_template": "https://example.invalid/cur/{YYYYMMDD}/{HH}/C_f{hour:03d}.grb2",
+          "forecast_hours": [
+            0,
+            3
+          ],
+          "cycle_hours": [
+            "00",
+            "12"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "cur-wl",
+      "source": "synthetic",
+      "type": "grib2-waterlevel",
+      "name": "Synthetic water level",
+      "description": "synthetic",
+      "contributor": "test",
+      "url": "https://example.invalid",
+      "tags": [],
+      "region": {
+        "name": "Synthetic",
+        "bounding_box": {
+          "min_lat": 0,
+          "min_lon": 0,
+          "max_lat": 5,
+          "max_lon": 3
+        },
+        "boundary_geometry": {
+          "type": "Polygon",
+          "coordinates": [
+            [
+              [
+                0,
+                0
+              ],
+              [
+                3,
+                0
+              ],
+              [
+                3,
+                5
+              ],
+              [
+                0,
+                5
+              ],
+              [
+                0,
+                0
+              ]
+            ]
+          ]
+        }
+      },
+      "update_check": {
+        "method": "expiry",
+        "last_checked": "2026-07-03T10:30:00Z",
+        "max_age_hours": 48,
+        "latest_cycle": "2026-07-03T00:00:00Z"
+      },
+      "quantity": "water_level",
+      "units": "m",
+      "currents_source_id": "cur-grib",
+      "files": [
+        {
+          "region_id": "A",
+          "name": "Region A",
+          "description": "synthetic",
+          "boundary_geometry": {
+            "type": "Polygon",
+            "coordinates": [
+              [
+                [
+                  0,
+                  0
+                ],
+                [
+                  1,
+                  0
+                ],
+                [
+                  1,
+                  5
+                ],
+                [
+                  0,
+                  5
+                ],
+                [
+                  0,
+                  0
+                ]
+              ]
+            ]
+          },
+          "type": "forecast",
+          "url_template": "https://example.invalid/wl/{YYYYMMDD}/{HH}/A_wl_lat.grb2",
+          "forecast_hours": [
+            0,
+            3
+          ],
+          "cycle_hours": [
+            "00",
+            "12"
+          ],
+          "currents_region_id": "A",
+          "vertical_datum": "lat",
+          "datum_method": "official_grid"
+        },
+        {
+          "region_id": "B",
+          "name": "Region B",
+          "description": "synthetic",
+          "boundary_geometry": {
+            "type": "Polygon",
+            "coordinates": [
+              [
+                [
+                  0,
+                  0
+                ],
+                [
+                  1,
+                  0
+                ],
+                [
+                  1,
+                  5
+                ],
+                [
+                  0,
+                  5
+                ],
+                [
+                  0,
+                  0
+                ]
+              ]
+            ]
+          },
+          "type": "forecast",
+          "url_template": "https://example.invalid/wl/{YYYYMMDD}/{HH}/B_wl_native.grb2",
+          "forecast_hours": [
+            0,
+            3
+          ],
+          "cycle_hours": [
+            "00",
+            "12"
+          ],
+          "currents_region_id": "B",
+          "vertical_datum": "model_native",
+          "datum_method": "raw",
+          "datum_conversions": [
+            {
+              "to_datum": "lat",
+              "source_id": "sep-grids",
+              "region_id": "B"
+            }
+          ]
+        },
+        {
+          "region_id": "C",
+          "name": "Region C",
+          "description": "synthetic",
+          "boundary_geometry": {
+            "type": "Polygon",
+            "coordinates": [
+              [
+                [
+                  0,
+                  0
+                ],
+                [
+                  1,
+                  0
+                ],
+                [
+                  1,
+                  5
+                ],
+                [
+                  0,
+                  5
+                ],
+                [
+                  0,
+                  0
+                ]
+              ]
+            ]
+          },
+          "type": "forecast",
+          "url_template": "https://example.invalid/wl/{YYYYMMDD}/{HH}/C_wl_native.grb2",
+          "forecast_hours": [
+            0,
+            3
+          ],
+          "cycle_hours": [
+            "00",
+            "12"
+          ],
+          "currents_region_id": "C",
+          "vertical_datum": "model_native",
+          "datum_method": "raw"
+        },
+        {
+          "region_id": "D",
+          "name": "Region D",
+          "description": "synthetic",
+          "boundary_geometry": {
+            "type": "Polygon",
+            "coordinates": [
+              [
+                [
+                  0,
+                  0
+                ],
+                [
+                  1,
+                  0
+                ],
+                [
+                  1,
+                  5
+                ],
+                [
+                  0,
+                  5
+                ],
+                [
+                  0,
+                  0
+                ]
+              ]
+            ]
+          },
+          "type": "forecast",
+          "url_template": "https://example.invalid/wl/{YYYYMMDD}/{HH}/other_wl_lat.grb2",
+          "forecast_hours": [
+            0,
+            3
+          ],
+          "cycle_hours": [
+            "00",
+            "12"
+          ],
+          "currents_region_id": "D",
+          "vertical_datum": "lat",
+          "datum_method": "official_grid"
+        },
+        {
+          "region_id": "E",
+          "name": "Region E",
+          "description": "synthetic",
+          "boundary_geometry": {
+            "type": "Polygon",
+            "coordinates": [
+              [
+                [
+                  0,
+                  0
+                ],
+                [
+                  1,
+                  0
+                ],
+                [
+                  1,
+                  5
+                ],
+                [
+                  0,
+                  5
+                ],
+                [
+                  0,
+                  0
+                ]
+              ]
+            ]
+          },
+          "type": "forecast",
+          "url_template": "https://example.invalid/wl/{YYYYMMDD}/{HH}/E_wl_lat.grb2",
+          "forecast_hours": [
+            0,
+            3
+          ],
+          "cycle_hours": [
+            "00",
+            "12"
+          ],
+          "currents_region_id": "E"
+        }
+      ]
+    },
+    {
+      "id": "sep-grids",
+      "source": "synthetic",
+      "type": "grib2-datum-separation",
+      "name": "Synthetic separation grids",
+      "description": "synthetic",
+      "contributor": "test",
+      "url": "https://example.invalid",
+      "tags": [],
+      "region": {
+        "name": "Synthetic",
+        "bounding_box": {
+          "min_lat": 0,
+          "min_lon": 0,
+          "max_lat": 5,
+          "max_lon": 3
+        },
+        "boundary_geometry": {
+          "type": "Polygon",
+          "coordinates": [
+            [
+              [
+                0,
+                0
+              ],
+              [
+                3,
+                0
+              ],
+              [
+                3,
+                5
+              ],
+              [
+                0,
+                5
+              ],
+              [
+                0,
+                0
+              ]
+            ]
+          ]
+        }
+      },
+      "update_check": {
+        "method": "sha256",
+        "last_checked": "2026-07-03T10:30:00Z"
+      },
+      "quantity": "datum_separation",
+      "units": "m",
+      "files": [
+        {
+          "filename": "B_native_to_lat.grb2",
+          "url": "https://example.invalid/sep/B_native_to_lat.grb2",
+          "sha256": "b000000000000000000000000000000000000000000000000000000000000000",
+          "size_bytes": 2048,
+          "region_id": "B",
+          "from_datum": "model_native",
+          "to_datum": "lat",
+          "datum_method": "official_grid"
+        },
+        {
+          "filename": "Z_native_to_lat.grb2",
+          "url": "https://example.invalid/sep/Z_native_to_lat.grb2",
+          "sha256": "z000000000000000000000000000000000000000000000000000000000000000",
+          "size_bytes": 2048,
+          "region_id": "Z",
+          "from_datum": "model_native",
+          "to_datum": "lat",
+          "datum_method": "official_grid"
+        }
+      ]
+    }
+  ]
+}

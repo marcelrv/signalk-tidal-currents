@@ -758,3 +758,25 @@ test('a type-160 current with a missing or negative depth is skipped, depth 0 an
   assert.deepEqual(files, ['zero.grb2:0']);
   assert.ok(data.warnings.some((w) => /missing\.grb2/.test(w)) && data.warnings.some((w) => /negative\.grb2/.test(w)));
 });
+
+test('loadGribDir and createGribSource never walk waterlevel/: a water-level file there is not parsed, listed or counted in the signature', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sk-tc-wlskip-'));
+  fs.writeFileSync(path.join(dir, 'currents.grb2'), encodeGrib2File([gridField(2, 0, 1.0), gridField(3, 0, 0.0)]));
+  fs.mkdirSync(path.join(dir, 'waterlevel', 'A'), { recursive: true });
+  // Garbage: parsing it would add a warning and list it, so any walk of waterlevel/ shows.
+  fs.writeFileSync(path.join(dir, 'waterlevel', 'A', 'A_wl_lat.grb2'), 'not a grib file');
+  const data = loadGribDir(dir)!;
+  assert.deepEqual(data.files, ['currents.grb2']);
+  assert.deepEqual(data.warnings, []);
+
+  const src = createGribSource(dir, 0);
+  assert.deepEqual(src.get()!.files, ['currents.grb2']);
+  // A change under waterlevel/ must not even trigger a reload (same data object back).
+  const before = src.get();
+  fs.writeFileSync(path.join(dir, 'waterlevel', 'A', 'A_wl_lat.grb2'), 'changed and longer');
+  assert.equal(src.get(), before);
+  // A top-level folder that merely CONTAINS the name deeper down is still walked.
+  fs.mkdirSync(path.join(dir, 'grib', 'waterlevel'), { recursive: true });
+  fs.writeFileSync(path.join(dir, 'grib', 'waterlevel', 'x.grb2'), encodeGrib2File([gridField(2, 0, 1.0), gridField(3, 0, 0.0)]));
+  assert.ok(src.get()!.files.includes('grib/waterlevel/x.grb2'));
+});

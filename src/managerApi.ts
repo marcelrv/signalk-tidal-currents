@@ -13,18 +13,20 @@ import * as fs from 'fs';
 import * as path from 'path';
 
 import { ApiState } from './api.js';
-import { AutoDownloadController, isValidInterval } from './autoDownload.js';
-import { CatalogClient } from './catalog.js';
-import { CatalogSourceType } from './catalogTypes.js';
+import { AutoDownloadController, AutoDownloadInterval, isValidInterval } from './autoDownload.js';
+import { CatalogClient, CatalogState } from './catalog.js';
+import { CatalogDocument, CatalogFile, CatalogSource, CatalogSourceType, isTemplateFile } from './catalogTypes.js';
 import { computeInstallStatus } from './datasetStatus.js';
-import { DownloadEngine, DownloadJob, FileSelector } from './downloads.js';
-import { readManifest, removeInstall, upsertInstall, writeManifestAtomic } from './manifest.js';
+import { DownloadEngine, DownloadJob, FileSelector, selectInstall } from './downloads.js';
+import { InstallOrigin, currentsInstalls, readManifest, removeInstall, upsertInstall, writeManifestAtomic } from './manifest.js';
 import { DEFAULT_PRIORITY, SourceType, isValidDatasetStack, isValidPriorityOrder, resolveDatasetStack } from './priority.js';
-import { StorageStats, cleanupCandidates, statStorage } from './storage.js';
+import { DiskBudget, StorageStats, cleanupCandidates, statStorage } from './storage.js';
 import { listDataFilesRecursive } from './utcef.js';
+import { CompanionEligibility, catalogFileOf, companionEligibility, planCascade, waterLevelUsesGrid } from './waterLevelCompanions.js';
+import { WATERLEVEL_DIR } from './waterLevelDatum.js';
 
 /** Orphan-scan classification tag — same three labels the download engine's own subfolder convention uses, kept only for the `orphan:<tag>:<path>` id shape and the UI's type icon; not used to resolve a path (there's only one configured directory now). */
-export type OrphanTag = 'harmonic' | 'grib' | 'utcef';
+export type OrphanTag = 'harmonic' | 'grib' | 'utcef' | 'waterlevel';
 
 interface MReq {
   params: Record<string, string>;
@@ -93,6 +95,8 @@ export interface ManagerState {
   getVesselPosition(): { lat: number; lon: number } | null;
   /** Auto-download schedule (issue #1) — the single interval setting plus the last sweep's outcome. */
   autoDownload: AutoDownloadController;
+  /** One disk budget for every automatic download start (sweep, catch-up, follow-ups); set by the plugin next to the engine. */
+  diskBudget?: DiskBudget;
   /**
    * Called after a dataset's files were removed here. The plugin drops its
    * GRIB/UTCEF reload throttles and the memoized dataset rank, and reloads (or
@@ -133,6 +137,16 @@ interface DatasetEntry {
   maxAgeHours?: number;
   /** Included in auto-download (false = opted out) — always false for orphans, which aren't manifest-tracked so there's nothing to re-download against. */
   autoUpdate: boolean;
+  /** Who owns the install (manifest installs only; absent in the manifest = the user's own). */
+  origin?: InstallOrigin;
+  /** Water-level installs: install ids of the separation grids they use. */
+  datumDeps?: string[];
+  /** Per-file installs (a datum grid): the catalog file, which a refresh re-selects. */
+  filename?: string;
+  /** Datum grids: a water-level install still needs it (listed in its datumDeps, or the catalog resolves it there). Same rule as the delete refusal. */
+  inUse?: boolean;
+  /** Water-level installs: the currents source and region the catalog links this file to. */
+  companionOf?: { sourceId: string; regionId: string };
   contributor?: string;
   sourceUrl?: string;
   // UTCEF-only attribution surface (PRD §5.7) — parsed from the file's own metadata, see utcef.ts.
@@ -140,6 +154,52 @@ interface DatasetEntry {
   licenseUrl?: string;
   citationRequired?: string;
   copyright?: string;
+}
+
+/** What the webapp sees of a water-level file: the verdict, never the grid ids. */
+function publicS104(e: CompanionEligibility) {
+  return {
+    eligible: e.eligible,
+    datum: e.datum,
+    method: e.method,
+    s100VerticalDatum: e.s100VerticalDatum,
+    ...(e.via ? { via: { toDatum: e.via.toDatum } } : {}),
+    ...(e.reason !== undefined ? { reason: e.reason } : {}),
+  };
+}
+
+const catalogViews = new WeakMap<CatalogDocument, CatalogDocument>();
+
+/**
+ * The catalog as `GET /catalog` serves it: separation sources are an
+ * implementation detail of the planner and are removed (and with them the
+ * `datum_conversions` that name them), and every water-level file carries its
+ * `s104` verdict. A catalog without those two types is returned as it is.
+ * Memoized per document: a document never changes after validation.
+ */
+function catalogView(state: CatalogState): CatalogState {
+  const doc = state.document;
+  if (!doc || !doc.sources.some((s) => s.type === 'grib2-waterlevel' || s.type === 'grib2-datum-separation')) return state;
+  let view = catalogViews.get(doc);
+  if (!view) {
+    const sources = doc.sources
+      .filter((s) => s.type !== 'grib2-datum-separation')
+      .map((s) =>
+        s.type !== 'grib2-waterlevel'
+          ? s
+          : {
+              ...s,
+              files: s.files.map((f) => {
+                if (!isTemplateFile(f)) return f;
+                const { datum_conversions: _hidden, ...rest } = f;
+                return { ...rest, s104: publicS104(companionEligibility(s, f, doc)) } as CatalogFile;
+              }),
+            },
+      );
+    view = { ...doc, sources, source_count: sources.length };
+    catalogViews.set(doc, view);
+  }
+  return { ...state, document: view };
 }
 
 function installedDatasets(mgr: ManagerState): DatasetEntry[] {
@@ -168,9 +228,21 @@ function installedDatasets(mgr: ManagerState): DatasetEntry[] {
       status,
       ...expiry,
       autoUpdate: install.autoUpdate !== false,
+      origin: install.origin ?? 'user',
       contributor: source?.contributor,
       sourceUrl: source?.url,
     };
+    if (install.datumDeps) entry.datumDeps = install.datumDeps;
+    if (install.filename) entry.filename = install.filename;
+    if (install.type === 'grib2-datum-separation') {
+      entry.inUse = manifest.installs.some((u) => u.type === 'grib2-waterlevel' && waterLevelUsesGrid(u, install.id, catalogDoc));
+    }
+    if (install.type === 'grib2-waterlevel' && catalogDoc) {
+      const link = catalogFileOf(catalogDoc, install);
+      if (link?.source.currents_source_id && link.file.currents_region_id) {
+        entry.companionOf = { sourceId: link.source.currents_source_id, regionId: link.file.currents_region_id };
+      }
+    }
     if (install.type === 'utcef' && utcefData) {
       entry.license = utcefData.license;
       entry.licenseUrl = utcefData.licenseUrl;
@@ -181,6 +253,16 @@ function installedDatasets(mgr: ManagerState): DatasetEntry[] {
   });
 }
 
+/** True while a queued/active job belongs to a water-level or datum-separation source. */
+function waterLevelJobInFlight(mgr: ManagerState): boolean {
+  const sources = mgr.catalog.get().document?.sources ?? [];
+  return mgr.downloads.list().some((j) => {
+    if (j.state !== 'queued' && j.state !== 'active') return false;
+    const type = j.sourceType ?? sources.find((s) => s.id === j.catalogSourceId)?.type;
+    return type === 'grib2-waterlevel' || type === 'grib2-datum-separation';
+  });
+}
+
 /**
  * Legacy/manually-dropped files not tracked by the manifest (e.g. the
  * auto-downloaded OpenCPN pair). All three patterns scan the SAME single
@@ -188,6 +270,115 @@ function installedDatasets(mgr: ManagerState): DatasetEntry[] {
  * anymore, and a manually-dropped file works from any subpath, not just the
  * download engine's own `harmonic`/`grib`/`utcef` convention.
  */
+/**
+ * Why a `orphan:waterlevel:` delete must not go ahead, or null. The UI list can
+ * be stale: the path may have become an installed file, a job may be writing
+ * it, and it must be a GRIB file (never a `.part` of a running job). The real
+ * location is compared too, so a symlink inside waterlevel/ cannot reach out.
+ */
+function waterLevelOrphanRefusal(mgr: ManagerState, filename: string, target: string): { status: number; error: string } | null {
+  if (!/\.(grb2|grib2|grb|grib)$/i.test(filename)) return { status: 409, error: 'refused: not a GRIB file' };
+  const installs = readManifest(mgr.manifestPath).installs;
+  if (installs.some((i) => i.files.includes(filename))) {
+    return { status: 409, error: 'refused: this file is an installed dataset now, delete it from the installed list' };
+  }
+  if (waterLevelJobInFlight(mgr)) return { status: 409, error: 'refused: a water-level download is running, try again when it is done' };
+  const topDir = filename.split('/')[0] ?? WATERLEVEL_DIR;
+  const wlDir = path.join(mgr.dataDir, topDir);
+  try {
+    const wl = fs.realpathSync(wlDir);
+    const root = fs.realpathSync(mgr.dataDir);
+    const parent = fs.realpathSync(path.dirname(target));
+    if (!isWithinManagedDir(parent, wl) || !isWithinManagedDir(wl, root)) {
+      return { status: 400, error: 'refused: path outside the water-level directory' };
+    }
+  } catch (e) {
+    // A missing folder or parent: nothing to delete, the idempotent path answers ok. Anything else cannot be verified.
+    // On Windows, realpathSync under a regular file (e.g. waterlevel/notes.grb2/sub) throws ENOENT rather than ENOTDIR,
+    // so walk up to the deepest existing ancestor to distinguish a missing directory from a non-directory/symlink ancestor.
+    if ((e as NodeJS.ErrnoException).code !== 'ENOENT') {
+      return { status: 409, error: 'refused: could not verify the location of this file' };
+    }
+    let cur = path.dirname(target);
+    const resolvedRoot = path.resolve(mgr.dataDir);
+    while (cur !== resolvedRoot && cur !== path.dirname(cur)) {
+      try {
+        const st = fs.lstatSync(cur);
+        if (!st.isDirectory()) {
+          return { status: 409, error: 'refused: could not verify the location of this file' };
+        }
+        const wl = fs.realpathSync(wlDir);
+        const root = fs.realpathSync(mgr.dataDir);
+        const realCur = fs.realpathSync(cur);
+        if (!isWithinManagedDir(realCur, wl) || !isWithinManagedDir(wl, root)) {
+          return { status: 400, error: 'refused: path outside the water-level directory' };
+        }
+        break;
+      } catch (ancErr) {
+        if ((ancErr as NodeJS.ErrnoException).code !== 'ENOENT') {
+          return { status: 409, error: 'refused: could not verify the location of this file' };
+        }
+        cur = path.dirname(cur);
+      }
+    }
+    return null;
+  }
+  // The same file under another spelling (a case-folding file system, a link) is the tracked one: compare identity.
+  let identity: fs.Stats;
+  try {
+    identity = fs.statSync(target);
+  } catch {
+    return null; // not there: nothing to protect
+  }
+  for (const i of installs) {
+    for (const f of i.files) {
+      try {
+        const st = fs.statSync(path.join(mgr.dataDir, f));
+        if (st.ino === identity.ino && st.dev === identity.dev) {
+          return { status: 409, error: 'refused: this file is an installed dataset now, delete it from the installed list' };
+        }
+      } catch {
+        /* a tracked file that is gone cannot be this one */
+      }
+    }
+  }
+  return null;
+}
+
+/** Deletes one tracked file; null = gone (a missing file or folder counts), else an error code. The real parent must stay inside the real type folder (first path segment: grib/, waterlevel/, ...), the rule downloads write by. That folder may itself be a link to other storage; a nested link leading out of it is refused. */
+function unlinkManaged(dataDir: string, target: string): string | null {
+  try {
+    const typeDir = path.relative(dataDir, target).split(path.sep)[0];
+    const parent = fs.realpathSync(path.dirname(target));
+    const root = fs.realpathSync(path.join(dataDir, typeDir));
+    if (parent !== root && !parent.startsWith(root + path.sep)) return 'EOUTSIDE';
+    fs.unlinkSync(target);
+    return null;
+  } catch (e) {
+    const code = (e as NodeJS.ErrnoException).code;
+    return code === 'ENOENT' ? null : (code ?? 'error');
+  }
+}
+
+/** Size to reserve for a manual download, from the same selection the engine makes: the catalog size of its static files; for a template the previous install's size, else the linked currents install's, else 0. */
+function manualReserveBytes(mgr: ManagerState, source: CatalogSource, selector: FileSelector): number {
+  const picked = selectInstall(source, selector);
+  if (!picked.template) {
+    return picked.statics.reduce((sum, f) => sum + (Number.isFinite(f.size_bytes) ? f.size_bytes : 0), 0);
+  }
+  const installs = readManifest(mgr.manifestPath).installs;
+  const previous = installs.find((i) => i.id === picked.installId);
+  if (previous) return previous.size_bytes;
+  if (source.type === 'grib2-waterlevel') {
+    return (
+      installs.find(
+        (i) => i.type === 'grib2' && i.catalogSourceId === source.currents_source_id && i.regionId === picked.template!.currents_region_id,
+      )?.size_bytes ?? 0
+    );
+  }
+  return 0;
+}
+
 function orphanDatasets(mgr: ManagerState): DatasetEntry[] {
   const manifest = readManifest(mgr.manifestPath);
   const referenced = new Set(manifest.installs.flatMap((i) => i.files));
@@ -196,7 +387,8 @@ function orphanDatasets(mgr: ManagerState): DatasetEntry[] {
   const scan = (tag: OrphanTag, pattern: RegExp, type: CatalogSourceType) => {
     let names: string[];
     try {
-      names = listDataFilesRecursive(mgr.dataDir, pattern);
+      // The GRIB (currents) pattern never lists `waterlevel/`: those files are not currents orphans.
+      names = listDataFilesRecursive(mgr.dataDir, pattern, 4, tag === 'grib' ? [WATERLEVEL_DIR] : []);
     } catch {
       return;
     }
@@ -224,6 +416,48 @@ function orphanDatasets(mgr: ManagerState): DatasetEntry[] {
   scan('harmonic', /^HARMONIC(\.IDX)?$|^HARMONICS_NO_US(\.IDX)?$/i, 'harmonic');
   scan('grib', /\.(grb2|grib2|grb|grib)$/i, 'grib2');
   scan('utcef', /\.utcef(\.gz)?$/i, 'utcef');
+
+  // Water-level files nothing tracks (a failed delete, a copy by hand). Not
+  // part of the currents scan above, and matches the same case-insensitive
+  // top-level folder rule as listDataFilesRecursive so a hand-created
+  // `WaterLevel/` folder on a case-sensitive FS does not vanish. While a
+  // water-level or grid job runs, its finished files are on disk before the
+  // manifest names them, so nothing is listed then.
+  let wlDirs: string[] = [];
+  try {
+    wlDirs = fs
+      .readdirSync(mgr.dataDir, { withFileTypes: true })
+      .filter((e) => e.isDirectory() && e.name.toLowerCase() === WATERLEVEL_DIR)
+      .map((e) => e.name);
+  } catch {
+    wlDirs = [];
+  }
+  if (wlDirs.length > 0 && !waterLevelJobInFlight(mgr)) {
+    for (const dirName of wlDirs) {
+      const wlDir = path.join(mgr.dataDir, dirName);
+      for (const rel of listDataFilesRecursive(wlDir, /\.(grb2|grib2|grb|grib)$/i)) {
+        const f = `${dirName}/${rel}`;
+        if (referenced.has(f)) continue;
+        let sizeBytes: number;
+        try {
+          sizeBytes = fs.statSync(path.join(mgr.dataDir, f)).size;
+        } catch {
+          continue;
+        }
+        results.push({
+          id: `orphan:waterlevel:${f}`,
+          catalogSourceId: null,
+          type: rel.toLowerCase().startsWith('datum/') ? 'grib2-datum-separation' : 'grib2-waterlevel',
+          name: f,
+          files: [f],
+          sizeBytes,
+          downloadedAt: null,
+          status: 'active',
+          autoUpdate: false,
+        });
+      }
+    }
+  }
   return results;
 }
 
@@ -369,7 +603,7 @@ export function registerManagerRoutes(
   };
 
   reads.get('/catalog', (req, res) => {
-    const state = mgr.catalog.get();
+    const state = catalogView(mgr.catalog.get());
     if (isAdminRequest(req)) {
       res.json(state);
       return;
@@ -382,8 +616,9 @@ export function registerManagerRoutes(
   router.post('/catalog/refresh', (_req, res) => {
     mgr.catalog
       .refresh()
-      .then((state) => {
+      .then((refreshed) => {
         invalidatePublic(); // dataset names/status derive from the catalog document
+        const state = catalogView(refreshed);
         if (state.error) {
           res.status(502).json(state);
           return;
@@ -410,23 +645,83 @@ export function registerManagerRoutes(
         res.status(400).json({ error: 'refused: install references a path outside the managed directory' });
         return;
       }
-      for (const t of targets) {
-        try {
-          fs.unlinkSync(t);
-        } catch {
-          /* already gone */
+      // A grid a remaining water-level install still needs is not deleted on its own (delete that water level first).
+      if (install.type === 'grib2-datum-separation') {
+        const doc0 = mgr.catalog.get().document;
+        const user = manifest.installs.find((u) => u.type === 'grib2-waterlevel' && waterLevelUsesGrid(u, install.id, doc0));
+        if (user) {
+          res.status(409).json({ error: `refused: ${user.id} still needs this datum grid, remove that water level first` });
+          return;
         }
       }
-      writeManifestAtomic(mgr.manifestPath, removeInstall(manifest, id));
+      // The decline is saved BEFORE anything is removed: a failed save must not leave a deleted
+      // companion that the next sweep quietly reinstalls.
+      const cascade = planCascade(manifest, id, mgr.catalog.get().document);
+      const alreadyDeclined = new Set(mgr.autoDownload.waterLevel().declined);
+      const newlyDeclined: string[] = [];
+      for (const declinedId of cascade.decline) {
+        if (!mgr.autoDownload.decline(declinedId)) {
+          for (const d of newlyDeclined) mgr.autoDownload.undecline(d);
+          res.status(503).json({ error: 'could not save the removal choice, nothing was deleted; try again' });
+          return;
+        }
+        if (!alreadyDeclined.has(declinedId)) newlyDeclined.push(declinedId);
+      }
+      // A missing file or folder = already gone = deleted. Anything else leaves a file behind. The REAL
+      // parent must be inside the managed directory, so a symlinked folder cannot lead a delete out of it.
+      const unlinkAll = (files: string[]): string | null => {
+        for (const t of files) {
+          const failure = unlinkManaged(mgr.dataDir, t);
+          if (failure) return failure;
+        }
+        return null;
+      };
+      const mainFailure = unlinkAll(targets);
+      if (mainFailure) {
+        // Keep the install tracked: untracking it would hide the files that are still there.
+        for (const d of newlyDeclined) mgr.autoDownload.undecline(d);
+        mgr.onDataChanged?.();
+        invalidatePublic();
+        res.status(500).json({ error: `could not delete ${install.id}: ${mainFailure}` });
+        return;
+      }
+      // What else goes with it (a region's companion water level, grids nobody
+      // uses any more) is decided on the manifest as it was, before the removal.
+      let next = removeInstall(manifest, id);
+      const removed: string[] = [];
+      const failed: string[] = [];
+      const doc = mgr.catalog.get().document;
+      // Water levels first, grids after: a grid is judged against the installs that
+      // REMAIN (a water level that would not go keeps the grid it lists, or resolves
+      // to in today's catalog).
+      const extras = cascade.remove.flatMap((extraId) => manifest.installs.filter((i) => i.id === extraId));
+      const ordered = [
+        ...extras.filter((e) => e.type !== 'grib2-datum-separation'),
+        ...extras.filter((e) => e.type === 'grib2-datum-separation'),
+      ];
+      for (const extra of ordered) {
+        if (extra.type === 'grib2-datum-separation') {
+          const inUse = next.installs.some((u) => u.type === 'grib2-waterlevel' && waterLevelUsesGrid(u, extra.id, doc));
+          if (inUse) continue;
+        }
+        const extraTargets = extra.files.map((f) => path.join(mgr.dataDir, f)).filter((t) => isWithinManagedDir(t, mgr.dataDir));
+        if (extraTargets.length !== extra.files.length || unlinkAll(extraTargets)) {
+          failed.push(extra.id); // never delete outside the managed directory; or a file would not go: keep it tracked
+          continue;
+        }
+        next = removeInstall(next, extra.id);
+        removed.push(extra.id);
+      }
+      writeManifestAtomic(mgr.manifestPath, next);
       mgr.onDataChanged?.();
       invalidatePublic();
-      res.json({ ok: true });
+      res.json({ ok: true, ...(removed.length > 0 ? { removed } : {}), ...(failed.length > 0 ? { failed } : {}) });
       return;
     }
 
-    const orphanMatch = /^orphan:(harmonic|grib|utcef):(.+)$/.exec(id);
+    const orphanMatch = /^orphan:(harmonic|grib|utcef|waterlevel):(.+)$/.exec(id);
     if (orphanMatch) {
-      const [, , filename] = orphanMatch; // tag is no longer needed to resolve a path — one shared Data Directory now
+      const [, tag, filename] = orphanMatch; // one shared Data Directory: the tag only matters for water level, which is confined to waterlevel/
       // The filename comes from the URL param. Forward-slash subpaths are
       // legitimate (catalog downloads land in subdirs, and the orphan scan
       // reports them that way) — but reject backslashes, parent traversal,
@@ -436,10 +731,32 @@ export function registerManagerRoutes(
         res.status(400).json({ error: 'refused: invalid filename' });
         return;
       }
+      // Only the canonical spelling is accepted: `waterlevel/./datum/g.grb2` or `a//b` must not slip past the checks below.
+      if (path.posix.normalize(filename) !== filename) {
+        res.status(400).json({ error: 'refused: non-canonical filename' });
+        return;
+      }
       const target = path.join(mgr.dataDir, filename);
+      // What a path is decides the rules, not the tag: anything under waterlevel/ is water-level data
+      // (the in-flight, installed and symlink safeguards apply), and a water-level tag never reaches other data.
+      // Case-insensitive: on a case-folding file system `Waterlevel/` is the same folder.
+      const underWaterLevel = filename.toLowerCase().startsWith(`${WATERLEVEL_DIR}/`);
+      if (underWaterLevel !== (tag === 'waterlevel')) {
+        res.status(400).json({
+          error: underWaterLevel ? 'refused: tag does not match a water-level path' : 'refused: path outside the water-level directory',
+        });
+        return;
+      }
       if (!isWithinManagedDir(target, mgr.dataDir)) {
         res.status(400).json({ error: 'refused: path outside the managed directory' });
         return;
+      }
+      if (underWaterLevel) {
+        const refused = waterLevelOrphanRefusal(mgr, filename, target);
+        if (refused) {
+          res.status(refused.status).json({ error: refused.error });
+          return;
+        }
       }
       // Idempotent: a file already removed outside the plugin (the list the
       // UI shows can predate that) has reached the requested state — answer
@@ -495,13 +812,28 @@ export function registerManagerRoutes(
   });
 
   router.put('/settings/auto-download', (req, res) => {
-    const body = (req.body ?? {}) as { intervalHours?: unknown };
-    if (!isValidInterval(body.intervalHours)) {
+    const body = (req.body ?? {}) as { intervalHours?: unknown; includeWaterLevel?: unknown };
+    // At least one of the two; each is validated on its own.
+    if (body.intervalHours === undefined && body.includeWaterLevel === undefined) {
+      res.status(400).json({ error: 'intervalHours or includeWaterLevel is required' });
+      return;
+    }
+    if (body.intervalHours !== undefined && !isValidInterval(body.intervalHours)) {
       res.status(400).json({ error: `intervalHours must be one of ${JSON.stringify(mgr.autoDownload.status().choices)}` });
       return;
     }
+    if (body.includeWaterLevel !== undefined && typeof body.includeWaterLevel !== 'boolean') {
+      res.status(400).json({ error: 'includeWaterLevel must be a boolean' });
+      return;
+    }
     try {
-      const status = mgr.autoDownload.setInterval(body.intervalHours);
+      const status =
+        body.includeWaterLevel === undefined
+          ? mgr.autoDownload.setInterval(body.intervalHours as AutoDownloadInterval)
+          : mgr.autoDownload.update({
+              intervalHours: body.intervalHours as AutoDownloadInterval | undefined,
+              includeWaterLevel: body.includeWaterLevel,
+            });
       invalidatePublic();
       res.json(status);
     } catch (e) {
@@ -519,7 +851,14 @@ export function registerManagerRoutes(
     const parsed = parseFloat(String(req.query.maxDistanceNm));
     const maxDistanceNm = Number.isFinite(parsed) && parsed >= 0 ? parsed : 50; // plausible day-sail/cruising default, tunable via the query param
     const vesselPosition = mgr.getVesselPosition();
-    const candidates = cleanupCandidates(readManifest(mgr.manifestPath), mgr.catalog.get().document, vesselPosition, maxDistanceNm);
+    const manifest = readManifest(mgr.manifestPath);
+    const doc = mgr.catalog.get().document;
+    // A grid a water-level install still needs is never offered (deleting it would break that water level).
+    const candidates = cleanupCandidates(manifest, doc, vesselPosition, maxDistanceNm).filter(
+      (c) =>
+        c.type !== 'grib2-datum-separation' ||
+        !manifest.installs.some((u) => u.type === 'grib2-waterlevel' && waterLevelUsesGrid(u, c.id, doc)),
+    );
     res.json({ vesselPosition, maxDistanceNm, candidates });
   });
 
@@ -530,6 +869,7 @@ export function registerManagerRoutes(
       type?: 'forecast' | 'nowcast';
       variant?: string;
       filename?: string;
+      refresh?: unknown;
     };
     if (!body.sourceId) {
       res.status(400).json({ error: 'sourceId is required' });
@@ -537,7 +877,29 @@ export function registerManagerRoutes(
     }
     const selector: FileSelector = { region_id: body.region_id, type: body.type, variant: body.variant, filename: body.filename };
     try {
-      const job = mgr.downloads.start(body.sourceId, selector);
+      const source = mgr.catalog.get().document?.sources.find((s) => s.id === body.sourceId);
+      // `refresh: true` = an Update of something installed: it keeps the
+      // install's origin and never brings back a declined companion.
+      const refresh = body.refresh === true;
+      // Datum grids are never installed by hand: they come with a water-level file and are only refreshed.
+      if (mgr.catalog.get().document?.sources.find((s) => s.id === body.sourceId)?.type === 'grib2-datum-separation') {
+        if (!refresh) {
+          res.status(400).json({ error: 'datum-separation grids are installed with their water-level file; only a refresh is accepted' });
+          return;
+        }
+      }
+      // A refresh needs the install it refreshes (any type): otherwise it would be discarded after downloading, or overwrite a file copied there by hand.
+      if (refresh && source) {
+        const target = selectInstall(source, selector).installId;
+        if (!readManifest(mgr.manifestPath).installs.some((i) => i.id === target)) {
+          res.status(404).json({ error: `nothing to refresh: ${target} is not installed` });
+          return;
+        }
+      }
+      const job = mgr.downloads.start(body.sourceId, selector, refresh ? { refresh: true } : { origin: 'user' });
+      // A decline is cleared when this job succeeds (onDownloadDone), not now: a failed download must not lose it.
+      // The bytes are reserved on the shared budget (never refused: a manual download is the user's call).
+      if (source) mgr.diskBudget?.reserve(job.id, manualReserveBytes(mgr, source, selector));
       res.json(job);
     } catch (e) {
       res.status(404).json({ error: e instanceof Error ? e.message : String(e) });
@@ -671,7 +1033,8 @@ export function registerManagerRoutes(
   // `datasets` is the RESOLVED full stack (persisted order first, then any
   // unranked installs appended in type-order) so the webapp can render the
   // whole Phase 3 priority stack directly without re-deriving the merge.
-  const resolvedStack = () => resolveDatasetStack(mgr.getDatasetStack(), mgr.getPriority(), readManifest(mgr.manifestPath).installs);
+  const resolvedStack = () =>
+    resolveDatasetStack(mgr.getDatasetStack(), mgr.getPriority(), currentsInstalls(readManifest(mgr.manifestPath).installs));
 
   const priorityRead = sharedRead(() => ({
     order: mgr.getPriority(),

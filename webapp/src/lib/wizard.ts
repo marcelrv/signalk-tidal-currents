@@ -2,7 +2,7 @@ import { bboxAreaSqDeg, geometryBbox, pointInGeometry } from './geo';
 import { SourceRow } from './sources';
 
 /** Fallback tie-break when two candidates have the same (or both unknown) size — mirrors the backend's DEFAULT_PRIORITY. */
-const TYPE_ORDER: Record<SourceRow['source']['type'], number> = { grib2: 0, utcef: 1, harmonic: 2 };
+const TYPE_ORDER: Record<SourceRow['source']['type'], number> = { grib2: 0, utcef: 1, harmonic: 2, 'grib2-waterlevel': 3 };
 
 /**
  * Rows covering a position, ranked by ascending total download size (PRD

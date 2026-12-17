@@ -8,6 +8,7 @@ import { DeleteDatasetButton } from '../shared/DeleteDatasetButton';
 import { StorageGauge } from '../storage/StorageGauge';
 import { SmartCleanupPanel } from '../storage/SmartCleanupPanel';
 import { PriorityStack } from '../priority/PriorityStack';
+import { WaterLevelSection } from '../priority/WaterLevelSection';
 import { PriorityList } from '../priority/PriorityList';
 import { AutoDownloadSection } from './AutoDownloadSection';
 
@@ -32,7 +33,7 @@ export function ManageSheet({ onClose }: { onClose: () => void }) {
     void fetchPriority(); // never rejects (catches internally)
   }, [fetchPriority]); // zustand actions are stable, so this still runs once
 
-  const orphans = useMemo(() => datasets.filter((d) => d.id.startsWith('orphan:')), [datasets]);
+  const orphans = useMemo(() => datasets.filter((d) => d.id.startsWith('orphan:') && !d.id.startsWith('orphan:waterlevel:')), [datasets]);
 
   return (
     <Modal title="Storage & data" onClose={onClose}>
@@ -77,6 +78,8 @@ export function ManageSheet({ onClose }: { onClose: () => void }) {
           <h3 className="text-sm font-semibold">Data priority</h3>
           <PriorityStack onSelected={onClose} />
         </section>
+
+        <WaterLevelSection onSelected={onClose} />
 
         <details className="group">
           <summary className="flex min-h-11 cursor-pointer list-none items-center gap-2 text-sm font-semibold [&::-webkit-details-marker]:hidden">

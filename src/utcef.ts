@@ -335,8 +335,10 @@ function readUtcefFile(full: string): string {
  * same relative path, so provenance (`station.file`) matches it exactly.
  * Forward slashes even on Windows: the manifest uses them, and path.join
  * handles them fine when resolving back to an absolute path.
+ * `skipTopDirs` names top-level directories that are not walked at all (the
+ * GRIB currents walks pass `waterlevel`, see waterLevelDatum.ts).
  */
-export function listDataFilesRecursive(dir: string, match: RegExp, maxDepth = 4): string[] {
+export function listDataFilesRecursive(dir: string, match: RegExp, maxDepth = 4, skipTopDirs: readonly string[] = []): string[] {
   const out: string[] = [];
   const walk = (rel: string, depth: number) => {
     let entries: fs.Dirent[];
@@ -348,7 +350,8 @@ export function listDataFilesRecursive(dir: string, match: RegExp, maxDepth = 4)
     for (const e of entries) {
       const relPath = rel === '' ? e.name : `${rel}/${e.name}`;
       if (e.isDirectory()) {
-        if (depth < maxDepth) walk(relPath, depth + 1);
+        if (depth < maxDepth && !(rel === '' && skipTopDirs.some((d) => d.toLowerCase() === e.name.toLowerCase())))
+          walk(relPath, depth + 1);
       } else if (match.test(e.name)) {
         out.push(relPath);
       }

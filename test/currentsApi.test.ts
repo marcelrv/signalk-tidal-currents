@@ -290,7 +290,7 @@ test('plugin: deleting the harmonic files through the manager clears state.data 
   }
 });
 
-test('plugin: a download finishing after stop() does not touch the stopped plugin', async () => {
+test('plugin: a download in flight at stop() is cancelled and commits nothing', async () => {
   const dataDir = fs.mkdtempSync(path.join(ROOT, 'plugin-'));
   for (const f of ['HARMONIC', 'HARMONIC.IDX']) fs.copyFileSync(path.join(FIXTURES, f), path.join(dataDir, f));
   const content = http.createServer((_req, res) => {
@@ -355,9 +355,11 @@ test('plugin: a download finishing after stop() does not touch the stopped plugi
     const after = statusCalls.length;
     await new Promise((r) => setTimeout(r, 600)); // the job completes (after stop)
     const files = fs.readdirSync(dataDir, { recursive: true }).map(String);
+    assert.ok(!files.some((f) => f.includes('late.utcef')), `nothing was written (${files.join(', ')})`);
+    const manifestFile = path.join(dataDir, 'install-manifest.json');
     assert.ok(
-      files.some((f) => f.endsWith('late.utcef')),
-      `premise: the download did finish (${files.join(', ')})`,
+      !fs.existsSync(manifestFile) || JSON.parse(fs.readFileSync(manifestFile, 'utf8')).installs.length === 0,
+      'no install committed',
     );
     assert.deepEqual(statusCalls.slice(after), [], 'no status update on a stopped plugin');
   } finally {

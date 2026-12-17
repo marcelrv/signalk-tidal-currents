@@ -16,6 +16,7 @@ import { StorageGauge } from './components/storage/StorageGauge';
 import { UpdateAllBanner } from './components/updates/UpdateAllBanner';
 import { useGlobalDownloadEvents } from './hooks/useGlobalDownloadEvents';
 import { timeAgo } from './lib/format';
+import { matchesFilters } from './lib/sources';
 
 const THEME_CYCLE: Theme[] = ['day', 'dark', 'red'];
 const THEME_ICON: Record<Theme, IconName> = { day: 'sun', dark: 'moon', red: 'nightMode' };
@@ -46,6 +47,9 @@ export function App() {
   const fetchAutoDownload = useAppStore((s) => s.fetchAutoDownload);
   const fetchVesselPosition = useAppStore((s) => s.fetchVesselPosition);
   const view = useAppStore((s) => s.view);
+  const filterTypes = useAppStore((s) => s.filters.types);
+  const notice = useAppStore((s) => s.notice);
+  const setNotice = useAppStore((s) => s.setNotice);
   const openWizard = useAppStore((s) => s.openWizard);
   const manageOpen = useAppStore((s) => s.manageOpen);
   const setManageOpen = useAppStore((s) => s.setManageOpen);
@@ -77,9 +81,12 @@ export function App() {
 
   const availableTags = useMemo(() => {
     const tags = new Set<string>();
-    for (const s of catalog?.document?.sources ?? []) for (const t of s.tags) tags.add(t);
+    // Same type rule as the list: water-level tags only while its pill is on.
+    for (const s of catalog?.document?.sources ?? []) {
+      if (matchesFilters(s, { types: filterTypes, query: '', tags: new Set() })) for (const t of s.tags) tags.add(t);
+    }
     return [...tags].sort();
-  }, [catalog]);
+  }, [catalog, filterTypes]);
 
   const nextTheme = THEME_CYCLE[(THEME_CYCLE.indexOf(theme) + 1) % THEME_CYCLE.length];
 
@@ -189,6 +196,22 @@ export function App() {
         </div>
       </footer>
 
+      {notice && (
+        <div
+          role="status"
+          className="fixed inset-x-3 bottom-16 z-50 mx-auto flex max-w-md items-center gap-2 rounded-xl border border-border bg-surface px-3 py-2 text-xs shadow-lg"
+        >
+          <span className="min-w-0 flex-1">{notice}</span>
+          <button
+            type="button"
+            onClick={() => setNotice(null)}
+            aria-label="Dismiss"
+            className="min-h-9 shrink-0 px-2 font-medium text-accent"
+          >
+            OK
+          </button>
+        </div>
+      )}
       <FirstRunWizard />
       <SourceDetailModal />
       {manageOpen && <ManageSheet onClose={() => setManageOpen(false)} />}

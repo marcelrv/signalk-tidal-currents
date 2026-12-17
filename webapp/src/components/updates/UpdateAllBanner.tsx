@@ -2,6 +2,7 @@ import { useMemo, useState } from 'react';
 
 import { useAppStore } from '../../store/useAppStore';
 import {
+  downloadSelector,
   estimatedSizeBytes,
   hasUnknownSizeRisk,
   rowForDataset,
@@ -10,6 +11,7 @@ import {
   wouldExceedDiskThreshold,
 } from '../../lib/sources';
 import { formatBytes } from '../../lib/format';
+import { isSeparationDataset } from '../../lib/waterLevel';
 import { Modal } from '../shared/Modal';
 
 /**
@@ -25,15 +27,21 @@ export function UpdateAllBanner() {
   const startDownload = useAppStore((s) => s.startDownload);
   const [confirmingOverfull, setConfirmingOverfull] = useState(false);
   const [starting, setStarting] = useState(false);
+  const downloads = useAppStore((s) => s.downloads);
   const [error, setError] = useState<string | null>(null);
+  // Jobs started here, with the name to show: a datum grid has no row of its own, so its failure is reported here.
+  const [started, setStarted] = useState<Array<{ id: string; name: string }>>([]);
 
   const updatable = useMemo(() => {
     const sources = catalog?.document?.sources ?? [];
     const rows = rowsForSources(sources);
-    return datasets
-      .filter((d) => d.status === 'update-available' && d.catalogSourceId)
-      .map((d) => ({ dataset: d, source: sources.find((s) => s.id === d.catalogSourceId), row: rowForDataset(rows, d) }))
-      .filter((u) => u.source);
+    return (
+      datasets
+        .filter((d) => d.status === 'update-available' && d.catalogSourceId)
+        .map((d) => ({ dataset: d, source: sources.find((s) => s.id === d.catalogSourceId), row: rowForDataset(rows, d) }))
+        // A datum grid is not in /catalog (the server hides those sources) but is refreshed like the rest.
+        .filter((u) => u.source || isSeparationDataset(u.dataset))
+    );
   }, [catalog, datasets]);
 
   if (updatable.length === 0) return null;
@@ -46,7 +54,7 @@ export function UpdateAllBanner() {
   let knownTotal = 0;
   let unknownCount = 0;
   for (const { dataset, source, row } of updatable) {
-    const size = row ? estimatedSizeBytes(row, dataset) : dataset.sizeBytes > 0 ? dataset.sizeBytes : totalSizeBytes(source!);
+    const size = row ? estimatedSizeBytes(row, dataset) : dataset.sizeBytes > 0 || !source ? dataset.sizeBytes : totalSizeBytes(source);
     if (size === null) unknownCount++;
     else knownTotal += size;
   }
@@ -59,11 +67,20 @@ export function UpdateAllBanner() {
       // selector) must not hide that the rest still started, and must not
       // silently vanish the way a bare try/finally with no catch would.
       const results = await Promise.allSettled(
-        updatable.map(({ dataset }) =>
+        updatable.map(({ dataset, source }) =>
           startDownload(
             dataset.catalogSourceId!,
-            dataset.regionId ? { region_id: dataset.regionId, type: dataset.fileType, variant: dataset.variant } : undefined,
+            // A grid is re-selected by its file name (it has no region/type of its own).
+            source ? downloadSelector(source, dataset.regionId, dataset.fileType, dataset.variant) : { filename: dataset.filename },
+            { refresh: true },
           ),
+        ),
+      );
+      setStarted(
+        results.flatMap((r, i) =>
+          r.status === 'fulfilled'
+            ? [{ id: r.value, name: updatable[i].row?.name ?? updatable[i].source?.name ?? updatable[i].dataset.name }]
+            : [],
         ),
       );
       const failures = results.filter((r): r is PromiseRejectedResult => r.status === 'rejected');
@@ -92,6 +109,10 @@ export function UpdateAllBanner() {
 
   // "~" because forecast re-downloads are estimated from the prior cycle's
   // size — the new cycle's bytes aren't known until fetched.
+  const jobErrors = started.flatMap(({ id, name }) => {
+    const job = downloads[id];
+    return job?.state === 'error' ? [`${name}: ${job.error ?? 'download failed'}`] : [];
+  });
   const sizeLabel = `~${formatBytes(knownTotal)}${unknownCount > 0 ? ` + ${unknownCount} unknown` : ''}`;
 
   return (
@@ -105,10 +126,14 @@ export function UpdateAllBanner() {
         </summary>
         <ul className="mb-2 mt-1 list-inside list-disc text-xs text-muted">
           {updatable.map(({ dataset, source, row }) => {
-            const size = row ? estimatedSizeBytes(row, dataset) : dataset.sizeBytes > 0 ? dataset.sizeBytes : totalSizeBytes(source!);
+            const size = row
+              ? estimatedSizeBytes(row, dataset)
+              : dataset.sizeBytes > 0 || !source
+                ? dataset.sizeBytes
+                : totalSizeBytes(source);
             return (
               <li key={dataset.id}>
-                {row?.name ?? source!.name}
+                {row?.name ?? source?.name ?? dataset.name}
                 {size !== null ? ` — ${formatBytes(size)}` : ' — size varies (forecast cycle)'}
               </li>
             );
@@ -129,6 +154,11 @@ export function UpdateAllBanner() {
             {error}
           </span>
         )}
+        {jobErrors.length > 0 && (
+          <span role="alert" className="max-w-[16rem] text-right text-xs text-danger">
+            {jobErrors.join('; ')}
+          </span>
+        )}
       </div>
       {confirmingOverfull && (
         <Modal title="Disk almost full" onClose={() => setConfirmingOverfull(false)}>
@@ -140,7 +170,7 @@ export function UpdateAllBanner() {
           </p>
           <ul className="mb-4 list-inside list-disc text-xs text-muted">
             {updatable.map(({ dataset, source, row }) => (
-              <li key={dataset.id}>{row?.name ?? source!.name}</li>
+              <li key={dataset.id}>{row?.name ?? source?.name ?? dataset.name}</li>
             ))}
           </ul>
           <div className="flex justify-end gap-2">

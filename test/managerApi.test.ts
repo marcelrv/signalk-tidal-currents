@@ -15,11 +15,12 @@ import {
   ManagerRouterLike,
   ManagerState,
 } from '../dist/managerApi.js';
-import { writeManifestAtomic, upsertInstall, InstallManifest } from '../dist/manifest.js';
+import { writeManifestAtomic, upsertInstall, readManifest, InstallManifest } from '../dist/manifest.js';
 import { DEFAULT_PRIORITY } from '../dist/priority.js';
 import { CatalogClient, CatalogState } from '../dist/catalog.js';
-import { CatalogDocument, CatalogSource } from '../dist/catalogTypes.js';
+import { CatalogDocument, CatalogSource, validateCatalogDocument } from '../dist/catalogTypes.js';
 import { DownloadEngine, DownloadJob } from '../dist/downloads.js';
+import { fakeCatalog as fakeWaterLevelCatalog, rawCatalogFixture, waterLevelCatalog } from './waterlevel-fixture.js';
 
 interface FakeRes {
   statusCode: number;
@@ -128,10 +129,24 @@ function baseMgr(overrides: Partial<ManagerState> = {}): { mgr: ManagerState; da
     apiState: { data: null, error: null },
     getVesselPosition: () => null,
     autoDownload: {
-      status: () => ({ intervalHours: 0, lastSweep: null, choices: [0, 1, 6, 12, 24], nextCheckAt: null, running: false }),
+      status: () => ({
+        intervalHours: 0,
+        lastSweep: null,
+        includeWaterLevel: false,
+        declined: [],
+        choices: [0, 1, 6, 12, 24],
+        nextCheckAt: null,
+        running: false,
+      }),
       setInterval: () => {
         throw new Error('not used');
       },
+      update: () => {
+        throw new Error('not used');
+      },
+      waterLevel: () => ({ includeWaterLevel: false, declined: [] }),
+      decline: () => true,
+      undecline: () => true,
       tick: async () => {},
       stop: () => {},
     },
@@ -573,7 +588,15 @@ test('PUT /settings/auto-download validates the interval and forwards a valid on
     ...mgr.autoDownload,
     setInterval: (h) => {
       set.push(h);
-      return { intervalHours: h, lastSweep: null, choices: [0, 1, 6, 12, 24], nextCheckAt: null, running: true };
+      return {
+        intervalHours: h,
+        lastSweep: null,
+        includeWaterLevel: false,
+        declined: [],
+        choices: [0, 1, 6, 12, 24],
+        nextCheckAt: null,
+        running: true,
+      };
     },
   };
   const { router, call } = makeHarness();
@@ -585,6 +608,65 @@ test('PUT /settings/auto-download validates the interval and forwards a valid on
   assert.equal(ok.statusCode, 200);
   assert.equal((ok.body as any).intervalHours, 6);
   assert.deepEqual(set, [6]);
+});
+
+test('GET /settings/auto-download carries includeWaterLevel and declined', async () => {
+  const { mgr } = baseMgr();
+  const original = mgr.autoDownload;
+  mgr.autoDownload = { ...original, status: () => ({ ...original.status(), includeWaterLevel: true, declined: ['a:b:forecast'] }) };
+  const { router, call } = makeHarness();
+  registerManagerRoutes(router, mgr);
+  const res = await call('GET', '/settings/auto-download', { skPrincipal: { permissions: 'readonly' } });
+  assert.equal((res.body as any).includeWaterLevel, true);
+  assert.deepEqual((res.body as any).declined, ['a:b:forecast']);
+});
+
+test('PUT /settings/auto-download: includeWaterLevel and/or intervalHours, at least one, each validated', async () => {
+  const updates: unknown[] = [];
+  const { mgr } = baseMgr();
+  const status = (extra: object) => ({
+    intervalHours: 0 as const,
+    lastSweep: null,
+    includeWaterLevel: false,
+    declined: [],
+    choices: [0, 1, 6, 12, 24] as const,
+    nextCheckAt: null,
+    running: false,
+    ...extra,
+  });
+  mgr.autoDownload = {
+    ...mgr.autoDownload,
+    setInterval: (h) => {
+      updates.push({ intervalHours: h });
+      return status({ intervalHours: h });
+    },
+    update: (change) => {
+      updates.push(change);
+      return status({ ...change });
+    },
+  };
+  const { router, call } = makeHarness();
+  registerManagerRoutes(router, mgr);
+  for (const bad of [
+    {},
+    { includeWaterLevel: 'yes' },
+    { includeWaterLevel: 1 },
+    { includeWaterLevel: null },
+    { intervalHours: 3, includeWaterLevel: true },
+    { includeWaterLevel: true, intervalHours: '6' },
+  ]) {
+    assert.equal((await call('PUT', '/settings/auto-download', { body: bad })).statusCode, 400, JSON.stringify(bad));
+  }
+  assert.deepEqual(updates, []);
+  const on = await call('PUT', '/settings/auto-download', { body: { includeWaterLevel: true } });
+  assert.equal(on.statusCode, 200);
+  assert.equal((on.body as any).includeWaterLevel, true);
+  const both = await call('PUT', '/settings/auto-download', { body: { includeWaterLevel: false, intervalHours: 6 } });
+  assert.equal((both.body as any).intervalHours, 6);
+  assert.deepEqual(updates, [
+    { intervalHours: undefined, includeWaterLevel: true },
+    { intervalHours: 6, includeWaterLevel: false },
+  ]);
 });
 
 test('PUT /settings/auto-download returns 503 before the plugin has started', async () => {
@@ -999,4 +1081,684 @@ test('SSE /downloads/:id/events on a terminal job closes at once and frees its p
     assert.equal(status, 200);
     assert.ok(ended, 'stream ended after the snapshot');
   }
+});
+
+test('a GRIB file under waterlevel/ is never a currents orphan, and /priority has no water-level entries', async () => {
+  const { mgr, dataDir, manifestPath } = baseMgr();
+  fs.mkdirSync(path.join(dataDir, 'waterlevel', 'A'), { recursive: true });
+  fs.mkdirSync(path.join(dataDir, 'waterlevel', 'datum'), { recursive: true });
+  fs.writeFileSync(path.join(dataDir, 'waterlevel', 'A', 'a.grb2'), 'x');
+  fs.writeFileSync(path.join(dataDir, 'grib', 'cur.grb2'), 'x');
+  let manifest: InstallManifest = { manifest_version: 1, installs: [] };
+  const base = { catalogSourceId: 's', size_bytes: 1, downloaded_at: new Date().toISOString() };
+  manifest = upsertInstall(manifest, { ...base, id: 'cur', type: 'grib2', files: ['grib/cur.grb2'] });
+  manifest = upsertInstall(manifest, { ...base, id: 'wl', type: 'grib2-waterlevel', files: ['waterlevel/A/b.grb2'] });
+  manifest = upsertInstall(manifest, { ...base, id: 'sep', type: 'grib2-datum-separation', files: ['waterlevel/datum/s.grb2'] });
+  writeManifestAtomic(manifestPath, manifest);
+  const { router, call } = makeHarness();
+  registerManagerRoutes(router, mgr);
+
+  const datasets = (await call('GET', '/datasets')).body as any[];
+  // Never a currents (grib) orphan; the stray file is a water-level orphan of its own kind.
+  assert.deepEqual(datasets.filter((d) => d.id.startsWith('orphan:grib:')).length, 0, JSON.stringify(datasets));
+  assert.deepEqual(
+    datasets.filter((d) => d.id.startsWith('orphan:')).map((d) => d.id),
+    ['orphan:waterlevel:waterlevel/A/a.grb2'],
+  );
+  // They are still listed as installs (Smart Cleanup / the UI need them).
+  assert.deepEqual(
+    datasets
+      .filter((d) => !d.id.startsWith('orphan:'))
+      .map((d) => d.id)
+      .sort(),
+    ['cur', 'sep', 'wl'],
+  );
+
+  const priority = await call('GET', '/priority');
+  assert.deepEqual((priority.body as any).datasets, ['cur']);
+  // A stale persisted id of a water-level install is dropped too.
+  const put = await call('PUT', '/priority', { body: { datasets: ['wl', 'cur'] } });
+  assert.deepEqual((put.body as any).datasets, ['cur']);
+});
+
+// ── water-level companions: DELETE cascade, declined, manual download ──
+
+function wlHarness(installs: Array<Record<string, unknown>>) {
+  const { mgr, dataDir, manifestPath } = baseMgr({ catalog: fakeWaterLevelCatalog(waterLevelCatalog()) });
+  const declined: string[] = [];
+  const undeclined: string[] = [];
+  const original = mgr.autoDownload;
+  mgr.autoDownload = { ...original, decline: (id) => (declined.push(id), true), undecline: (id) => (undeclined.push(id), true) };
+  let manifest: InstallManifest = { manifest_version: 1, installs: [] };
+  for (const i of installs) {
+    const files = i.files as string[];
+    for (const f of files) {
+      fs.mkdirSync(path.dirname(path.join(dataDir, f)), { recursive: true });
+      fs.writeFileSync(path.join(dataDir, f), 'x');
+    }
+    manifest = upsertInstall(manifest, { catalogSourceId: 's', size_bytes: 1, downloaded_at: new Date().toISOString(), ...i } as any);
+  }
+  writeManifestAtomic(manifestPath, manifest);
+  const { router, call } = makeHarness();
+  registerManagerRoutes(router, mgr);
+  return { mgr, dataDir, manifestPath, call, declined, undeclined };
+}
+
+const curI = (region: string, type = 'forecast') => ({
+  id: `cur-grib:${region}:${type}`,
+  catalogSourceId: 'cur-grib',
+  type: 'grib2',
+  files: [`grib/${region}/${type}.grb2`],
+  regionId: region,
+  fileType: type,
+});
+const wlI = (region: string, extra: Record<string, unknown> = {}) => ({
+  id: `cur-wl:${region}:forecast`,
+  catalogSourceId: 'cur-wl',
+  type: 'grib2-waterlevel',
+  files: [`waterlevel/${region}/f.grb2`],
+  regionId: region,
+  fileType: 'forecast',
+  ...extra,
+});
+const gridI = (extra: Record<string, unknown> = {}) => ({
+  id: 'sep-grids:B_native_to_lat.grb2',
+  catalogSourceId: 'sep-grids',
+  type: 'grib2-datum-separation',
+  files: ['waterlevel/datum/B_native_to_lat.grb2'],
+  filename: 'B_native_to_lat.grb2',
+  ...extra,
+});
+
+test('DELETE the last currents install of a region removes its companion water level and the grid nobody lists, never a user water level', async () => {
+  const h = wlHarness([
+    curI('B'),
+    wlI('B', { origin: 'companion', datumDeps: ['sep-grids:B_native_to_lat.grb2'] }),
+    gridI({ origin: 'dependency' }),
+    curI('A'),
+    wlI('A'),
+  ]);
+  const res = await h.call('DELETE', '/datasets/:id', { params: { id: 'cur-grib:B:forecast' } });
+  assert.equal(res.statusCode, 200);
+  assert.deepEqual(res.body, { ok: true, removed: ['cur-wl:B:forecast', 'sep-grids:B_native_to_lat.grb2'] });
+  assert.deepEqual(
+    readManifest(h.manifestPath).installs.map((i) => i.id),
+    ['cur-grib:A:forecast', 'cur-wl:A:forecast'],
+  );
+  assert.ok(!fs.existsSync(path.join(h.dataDir, 'waterlevel/B/f.grb2')));
+  assert.ok(!fs.existsSync(path.join(h.dataDir, 'waterlevel/datum/B_native_to_lat.grb2')));
+  assert.deepEqual(h.declined, [], 'a cascade removal is not a decline');
+
+  // A's water level is the user's own: it survives its currents region.
+  const a = await h.call('DELETE', '/datasets/:id', { params: { id: 'cur-grib:A:forecast' } });
+  assert.deepEqual(a.body, { ok: true });
+  assert.ok(readManifest(h.manifestPath).installs.some((i) => i.id === 'cur-wl:A:forecast'));
+});
+
+test('DELETE: a shared grid goes only with the last reference; the nowcast of a region keeps the companion while the forecast stays', async () => {
+  const h = wlHarness([
+    curI('A'),
+    curI('A', 'nowcast'),
+    wlI('A', { origin: 'companion' }),
+    wlI('B', { origin: 'companion', datumDeps: ['sep-grids:B_native_to_lat.grb2'] }),
+    wlI('B2', { id: 'cur-wl:B2:forecast', files: ['waterlevel/B2/f.grb2'], datumDeps: ['sep-grids:B_native_to_lat.grb2'] }),
+    gridI({ origin: 'dependency' }),
+  ]);
+  assert.deepEqual((await h.call('DELETE', '/datasets/:id', { params: { id: 'cur-grib:A:nowcast' } })).body, { ok: true });
+  assert.ok(
+    readManifest(h.manifestPath).installs.some((i) => i.id === 'cur-wl:A:forecast'),
+    'companion kept',
+  );
+  // Deleting one of the two water-level installs keeps the grid for the other.
+  assert.deepEqual((await h.call('DELETE', '/datasets/:id', { params: { id: 'cur-wl:B2:forecast' } })).body, { ok: true });
+  assert.ok(readManifest(h.manifestPath).installs.some((i) => i.id === 'sep-grids:B_native_to_lat.grb2'));
+  // The last reference goes (by hand: the companion is declined, and its grid removed with it).
+  const last = await h.call('DELETE', '/datasets/:id', { params: { id: 'cur-wl:B:forecast' } });
+  assert.deepEqual(last.body, { ok: true, removed: ['sep-grids:B_native_to_lat.grb2'] });
+  assert.deepEqual(h.declined, ['cur-wl:B:forecast']);
+});
+
+test('DELETE a companion water level by hand adds it to declined; a user water level is declined while its currents region is installed, not otherwise', async () => {
+  const h = wlHarness([curI('A'), wlI('A', { origin: 'companion' }), wlI('B')]);
+  await h.call('DELETE', '/datasets/:id', { params: { id: 'cur-wl:A:forecast' } });
+  await h.call('DELETE', '/datasets/:id', { params: { id: 'cur-wl:B:forecast' } });
+  assert.deepEqual(h.declined, ['cur-wl:A:forecast'], 'B has no currents install: nothing would bring it back');
+  const u = wlHarness([curI('A'), wlI('A')]);
+  await u.call('DELETE', '/datasets/:id', { params: { id: 'cur-wl:A:forecast' } });
+  assert.deepEqual(u.declined, ['cur-wl:A:forecast'], 'a hand-installed water level is not reinstalled as a companion');
+});
+
+test('POST /downloads is a user download (origin user) and leaves the decline to the completion handler', async () => {
+  const started: Array<[string, unknown, unknown]> = [];
+  const h = wlHarness([]);
+  h.mgr.downloads = {
+    ...h.mgr.downloads,
+    start: (sourceId, selector, options) => {
+      started.push([sourceId, selector, options]);
+      return { id: 'j', catalogSourceId: sourceId, state: 'queued', bytes: 0, totalBytes: null };
+    },
+  };
+  const res = await h.call('POST', '/downloads', { body: { sourceId: 'cur-wl', region_id: 'A' } });
+  assert.equal(res.statusCode, 200);
+  assert.deepEqual(started[0][2], { origin: 'user' });
+  assert.deepEqual(h.undeclined, [], 'cleared when the job succeeds (onDownloadDone), not when it starts');
+});
+
+// ── /catalog filtering and /datasets ownership fields ──
+
+test('GET /catalog removes separation sources and their conversions, and annotates every water-level file with s104 (no grid ids)', async () => {
+  const { mgr } = baseMgr({ catalog: fakeWaterLevelCatalog(waterLevelCatalog()) });
+  const { router, call } = makeHarness();
+  registerManagerRoutes(router, mgr);
+  for (const principal of [undefined, { permissions: 'readonly' }]) {
+    const res = await call('GET', '/catalog', { skPrincipal: principal });
+    const doc = (res.body as any).document;
+    assert.deepEqual(
+      doc.sources.map((s: any) => s.id),
+      ['cur-grib', 'cur-wl'],
+    );
+    assert.equal(doc.source_count, 2);
+    const files = doc.sources[1].files;
+    assert.deepEqual(files[0].s104, { eligible: true, datum: 'lat', method: 'official_grid', s100VerticalDatum: 23 });
+    assert.deepEqual(files[1].s104, {
+      eligible: true,
+      datum: 'model_native',
+      method: 'raw',
+      s100VerticalDatum: 23,
+      via: { toDatum: 'lat' },
+    });
+    assert.equal(files[2].s104.eligible, false);
+    assert.match(files[2].s104.reason, /model-native/);
+    assert.ok(!JSON.stringify(res.body).includes('sep-grids'), 'no grid id leaks');
+    // The currents source is served untouched.
+    assert.deepEqual(doc.sources[0], waterLevelCatalog().sources[0]);
+  }
+  // The validated document itself is not modified.
+  assert.ok(mgr.catalog.get().document!.sources.some((s) => s.type === 'grib2-datum-separation'));
+  assert.equal((mgr.catalog.get().document!.sources[1].files[0] as any).s104, undefined);
+});
+
+test('GET /catalog of a schema 1.0 catalog is served exactly as before', async () => {
+  const doc = validateCatalogDocument(rawCatalogFixture('catalog-1.0.0-currents.json')).document;
+  const { mgr } = baseMgr({ catalog: fakeWaterLevelCatalog(doc) });
+  const { router, call } = makeHarness();
+  registerManagerRoutes(router, mgr);
+  const res = await call('GET', '/catalog', {});
+  assert.deepEqual((res.body as any).document, doc);
+});
+
+test('GET /datasets carries origin, datumDeps and companionOf for water-level installs', async () => {
+  const h = wlHarness([
+    curI('B'),
+    wlI('B', { origin: 'companion', datumDeps: ['sep-grids:B_native_to_lat.grb2'] }),
+    gridI({ origin: 'dependency' }),
+    wlI('Q'),
+  ]);
+  const res = await h.call('GET', '/datasets', {});
+  const byId = Object.fromEntries((res.body as any[]).map((d) => [d.id, d]));
+  assert.equal(byId['cur-grib:B:forecast'].origin, 'user');
+  assert.equal(byId['cur-grib:B:forecast'].companionOf, undefined);
+  assert.equal(byId['cur-wl:B:forecast'].origin, 'companion');
+  assert.deepEqual(byId['cur-wl:B:forecast'].datumDeps, ['sep-grids:B_native_to_lat.grb2']);
+  assert.deepEqual(byId['cur-wl:B:forecast'].companionOf, { sourceId: 'cur-grib', regionId: 'B' });
+  assert.equal(byId['cur-wl:B:forecast'].type, 'grib2-waterlevel');
+  assert.equal(byId['sep-grids:B_native_to_lat.grb2'].origin, 'dependency');
+  assert.equal(byId['sep-grids:B_native_to_lat.grb2'].type, 'grib2-datum-separation');
+  assert.equal(byId['cur-wl:Q:forecast'].companionOf, undefined, 'the catalog has no such file: no link is invented');
+  assert.equal(byId['cur-wl:Q:forecast'].origin, 'user');
+});
+
+test('POST /downloads with refresh:true is a refresh: no origin change and a declined water level stays declined', async () => {
+  const started: Array<[string, unknown, unknown]> = [];
+  const h = wlHarness([wlI('A')]);
+  h.mgr.downloads = {
+    ...h.mgr.downloads,
+    start: (sourceId, selector, options) => {
+      started.push([sourceId, selector, options]);
+      return { id: 'j', catalogSourceId: sourceId, state: 'queued', bytes: 0, totalBytes: null };
+    },
+  };
+  const res = await h.call('POST', '/downloads', { body: { sourceId: 'cur-wl', region_id: 'A', refresh: true } });
+  assert.equal(res.statusCode, 200);
+  assert.deepEqual(started[0][2], { refresh: true });
+  assert.deepEqual(h.undeclined, []);
+  // Anything but the boolean true is a plain install.
+  await h.call('POST', '/downloads', { body: { sourceId: 'cur-wl', region_id: 'A', refresh: 'yes' } });
+  assert.deepEqual(started[1][2], { origin: 'user' });
+});
+
+test('DELETE: a file that cannot be removed keeps its install tracked and answers 500; an already missing file counts as deleted', async () => {
+  const h = wlHarness([curI('A'), curI('B')]);
+  // A directory where the file should be: unlink fails with something other than ENOENT.
+  fs.rmSync(path.join(h.dataDir, 'grib/A/forecast.grb2'));
+  fs.mkdirSync(path.join(h.dataDir, 'grib/A/forecast.grb2'));
+  const bad = await h.call('DELETE', '/datasets/:id', { params: { id: 'cur-grib:A:forecast' } });
+  assert.equal(bad.statusCode, 500);
+  assert.ok(readManifest(h.manifestPath).installs.some((i) => i.id === 'cur-grib:A:forecast'));
+  fs.rmSync(path.join(h.dataDir, 'grib/B/forecast.grb2')); // already gone
+  const gone = await h.call('DELETE', '/datasets/:id', { params: { id: 'cur-grib:B:forecast' } });
+  assert.equal(gone.statusCode, 200);
+  assert.ok(!readManifest(h.manifestPath).installs.some((i) => i.id === 'cur-grib:B:forecast'));
+});
+
+test('DELETE cascade: a companion whose file will not go stays tracked, is reported as failed, and its grid is kept', async () => {
+  const h = wlHarness([
+    curI('B'),
+    wlI('B', { origin: 'companion', datumDeps: ['sep-grids:B_native_to_lat.grb2'] }),
+    gridI({ origin: 'dependency' }),
+  ]);
+  fs.rmSync(path.join(h.dataDir, 'waterlevel/B/f.grb2'));
+  fs.mkdirSync(path.join(h.dataDir, 'waterlevel/B/f.grb2'));
+  const res = await h.call('DELETE', '/datasets/:id', { params: { id: 'cur-grib:B:forecast' } });
+  assert.equal(res.statusCode, 200);
+  assert.deepEqual(res.body, { ok: true, failed: ['cur-wl:B:forecast'] });
+  assert.deepEqual(
+    readManifest(h.manifestPath).installs.map((i) => i.id),
+    ['cur-wl:B:forecast', 'sep-grids:B_native_to_lat.grb2'],
+  );
+});
+
+test('DELETE cascade: a grid the retained companion resolves to through the catalog (no recorded datumDeps) is kept too', async () => {
+  const h = wlHarness([curI('B'), wlI('B', { origin: 'companion' }), gridI({ origin: 'dependency' })]);
+  fs.rmSync(path.join(h.dataDir, 'waterlevel/B/f.grb2'));
+  fs.mkdirSync(path.join(h.dataDir, 'waterlevel/B/f.grb2'));
+  const res = await h.call('DELETE', '/datasets/:id', { params: { id: 'cur-grib:B:forecast' } });
+  assert.deepEqual(res.body, { ok: true, failed: ['cur-wl:B:forecast'] });
+  assert.ok(readManifest(h.manifestPath).installs.some((i) => i.id === 'sep-grids:B_native_to_lat.grb2'));
+});
+
+// ── orphans under waterlevel/, grid refresh ──
+
+test('orphans under waterlevel/ are listed (grids as datum separation), tracked files and .part files are not, and they stay out of the priority stack', async () => {
+  const h = wlHarness([wlI('A')]);
+  const put = (rel: string) => {
+    fs.mkdirSync(path.dirname(path.join(h.dataDir, rel)), { recursive: true });
+    fs.writeFileSync(path.join(h.dataDir, rel), 'x');
+  };
+  put('waterlevel/B/stray.grb2');
+  put('waterlevel/datum/stray_grid.grb2');
+  put('waterlevel/B/job.grb2.part');
+  const datasets = ((await h.call('GET', '/datasets', {})).body as any[]).filter((d) => d.id.startsWith('orphan:'));
+  assert.deepEqual(datasets.map((d) => [d.id, d.type]).sort(), [
+    ['orphan:waterlevel:waterlevel/B/stray.grb2', 'grib2-waterlevel'],
+    ['orphan:waterlevel:waterlevel/datum/stray_grid.grb2', 'grib2-datum-separation'],
+  ]);
+  const priority = await h.call('GET', '/priority');
+  assert.ok(!(priority.body as any).datasets.some((d: string) => d.startsWith('orphan:')));
+});
+
+test('no orphan scan of waterlevel/ when the folder is absent, and none while a water-level job is running', async () => {
+  const none = wlHarness([curI('A')]);
+  let lists = 0;
+  const realList = none.mgr.downloads.list;
+  none.mgr.downloads.list = () => {
+    lists++;
+    return realList();
+  };
+  await none.call('GET', '/datasets', {});
+  assert.equal(lists, 0, 'folder absent: not even the job list is read');
+
+  const busy = wlHarness([]);
+  fs.mkdirSync(path.join(busy.dataDir, 'waterlevel/B'), { recursive: true });
+  fs.writeFileSync(path.join(busy.dataDir, 'waterlevel/B/half.grb2'), 'x');
+  busy.mgr.downloads.list = () => [{ id: 'j', catalogSourceId: 'cur-wl', state: 'active', bytes: 0, totalBytes: null }];
+  const res = (await busy.call('GET', '/datasets', {})).body as any[];
+  assert.deepEqual(
+    res.filter((d) => d.id.startsWith('orphan:')),
+    [],
+  );
+});
+
+test('DELETE an orphan under waterlevel/ removes the file; traversal, absolute and backslash paths and paths outside waterlevel/ are refused', async () => {
+  const h = wlHarness([]);
+  fs.mkdirSync(path.join(h.dataDir, 'waterlevel/B'), { recursive: true });
+  fs.writeFileSync(path.join(h.dataDir, 'waterlevel/B/stray.grb2'), 'x');
+  fs.writeFileSync(path.join(h.dataDir, 'grib/cur.grb2'), 'x');
+  for (const bad of ['../grib/x.grb2', '/etc/passwd', 'waterlevel\\B\\x.grb2', 'waterlevel/../grib/cur.grb2', 'grib/cur.grb2']) {
+    const r = await h.call('DELETE', '/datasets/:id', { params: { id: `orphan:waterlevel:${bad}` } });
+    assert.equal(r.statusCode, 400, bad);
+  }
+  assert.ok(fs.existsSync(path.join(h.dataDir, 'grib/cur.grb2')));
+  const ok = await h.call('DELETE', '/datasets/:id', { params: { id: 'orphan:waterlevel:waterlevel/B/stray.grb2' } });
+  assert.equal(ok.statusCode, 200);
+  assert.ok(!fs.existsSync(path.join(h.dataDir, 'waterlevel/B/stray.grb2')));
+});
+
+test('POST /downloads for a separation grid is refresh-only; /datasets carries the grid filename', async () => {
+  const started: Array<[string, unknown, unknown]> = [];
+  const h = wlHarness([gridI({ origin: 'dependency' })]);
+  h.mgr.downloads = {
+    ...h.mgr.downloads,
+    start: (sourceId, selector, options) => {
+      started.push([sourceId, selector, options]);
+      return { id: 'j', catalogSourceId: sourceId, state: 'queued', bytes: 0, totalBytes: null };
+    },
+  };
+  const plain = await h.call('POST', '/downloads', { body: { sourceId: 'sep-grids', filename: 'B_native_to_lat.grb2' } });
+  assert.equal(plain.statusCode, 400);
+  assert.deepEqual(started, []);
+  const refresh = await h.call('POST', '/downloads', { body: { sourceId: 'sep-grids', filename: 'B_native_to_lat.grb2', refresh: true } });
+  assert.equal(refresh.statusCode, 200);
+  assert.deepEqual(started[0][1], { region_id: undefined, type: undefined, variant: undefined, filename: 'B_native_to_lat.grb2' });
+  assert.deepEqual(started[0][2], { refresh: true });
+  const ds = ((await h.call('GET', '/datasets', {})).body as any[]).find((d) => d.id === 'sep-grids:B_native_to_lat.grb2');
+  assert.equal(ds.filename, 'B_native_to_lat.grb2');
+});
+
+test('orphan listing is empty while a grid job runs, even when its source has left the catalog (type recorded on the job)', async () => {
+  const h = wlHarness([]);
+  fs.mkdirSync(path.join(h.dataDir, 'waterlevel/datum'), { recursive: true });
+  fs.writeFileSync(path.join(h.dataDir, 'waterlevel/datum/half.grb2'), 'x');
+  h.mgr.downloads.list = () => [
+    { id: 'j', catalogSourceId: 'sep-grids', state: 'active', bytes: 0, totalBytes: null, sourceType: 'grib2-datum-separation' },
+  ];
+  assert.deepEqual(
+    ((await h.call('GET', '/datasets', {})).body as any[]).filter((d) => d.id.startsWith('orphan:')),
+    [],
+  );
+  h.mgr.catalog = fakeWaterLevelCatalog({ ...waterLevelCatalog(), sources: [] });
+  assert.deepEqual(
+    ((await h.call('GET', '/datasets', {})).body as any[]).filter((d) => d.id.startsWith('orphan:')),
+    [],
+    'source gone from the catalog',
+  );
+  h.mgr.downloads.list = () => [];
+  assert.equal(((await h.call('GET', '/datasets', {})).body as any[]).filter((d) => d.id.startsWith('orphan:')).length, 1);
+});
+
+test('DELETE orphan:waterlevel refuses (409) an installed file, a non-GRIB file and a running water-level job; a symlinked folder is refused', async () => {
+  const h = wlHarness([gridI({ origin: 'dependency' })]);
+  const del = (p: string) => h.call('DELETE', '/datasets/:id', { params: { id: `orphan:waterlevel:${p}` } });
+  // Stale UI: the path became an installed grid.
+  assert.equal((await del('waterlevel/datum/B_native_to_lat.grb2')).statusCode, 409);
+  assert.ok(fs.existsSync(path.join(h.dataDir, 'waterlevel/datum/B_native_to_lat.grb2')));
+  // .part of a running job and any other non-GRIB file.
+  fs.writeFileSync(path.join(h.dataDir, 'waterlevel/datum/x.grb2.part'), 'x');
+  fs.writeFileSync(path.join(h.dataDir, 'waterlevel/notes.txt'), 'x');
+  assert.equal((await del('waterlevel/datum/x.grb2.part')).statusCode, 409);
+  assert.equal((await del('waterlevel/notes.txt')).statusCode, 409);
+  assert.ok(fs.existsSync(path.join(h.dataDir, 'waterlevel/datum/x.grb2.part')));
+  // A job is writing there.
+  fs.writeFileSync(path.join(h.dataDir, 'waterlevel/stray.grb2'), 'x');
+  h.mgr.downloads.list = () => [
+    { id: 'j', catalogSourceId: 'cur-wl', state: 'queued', bytes: 0, totalBytes: null, sourceType: 'grib2-waterlevel' },
+  ];
+  assert.equal((await del('waterlevel/stray.grb2')).statusCode, 409);
+  h.mgr.downloads.list = () => [];
+  assert.equal((await del('waterlevel/stray.grb2')).statusCode, 200);
+
+  // A symlinked subfolder pointing out of waterlevel/ is refused (skipped where symlinks cannot be made).
+  const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'signalk-tidal-outside-'));
+  fs.writeFileSync(path.join(outside, 'victim.grb2'), 'x');
+  try {
+    fs.symlinkSync(outside, path.join(h.dataDir, 'waterlevel/link'), 'dir');
+  } catch {
+    return;
+  }
+  const r = await del('waterlevel/link/victim.grb2');
+  assert.equal(r.statusCode, 400);
+  assert.ok(fs.existsSync(path.join(outside, 'victim.grb2')));
+});
+
+test('POST /downloads refresh of a datum grid that is not installed is a 404 (it must not overwrite a hand-copied file)', async () => {
+  const h = wlHarness([]);
+  const res = await h.call('POST', '/downloads', { body: { sourceId: 'sep-grids', filename: 'B_native_to_lat.grb2', refresh: true } });
+  assert.equal(res.statusCode, 404);
+});
+
+test('files under waterlevel/datum/ are datum grids, the rest is water level', async () => {
+  const h = wlHarness([]);
+  fs.mkdirSync(path.join(h.dataDir, 'waterlevel/datum/src'), { recursive: true });
+  fs.mkdirSync(path.join(h.dataDir, 'waterlevel/regionA'), { recursive: true });
+  fs.writeFileSync(path.join(h.dataDir, 'waterlevel/datum/g.grb2'), 'x');
+  fs.writeFileSync(path.join(h.dataDir, 'waterlevel/datum/src/h.grb2'), 'x');
+  fs.writeFileSync(path.join(h.dataDir, 'waterlevel/regionA/n.grb2'), 'x');
+  const types = Object.fromEntries(((await h.call('GET', '/datasets', {})).body as any[]).map((d) => [d.name, d.type]));
+  assert.equal(types['waterlevel/datum/g.grb2'], 'grib2-datum-separation');
+  assert.equal(types['waterlevel/datum/src/h.grb2'], 'grib2-datum-separation', 'the per-source layout');
+  assert.equal(types['waterlevel/regionA/n.grb2'], 'grib2-waterlevel');
+});
+
+test('DELETE of a datum grid a remaining water level still needs is refused (409) and nothing is touched; unused it goes', async () => {
+  const h = wlHarness([wlI('B', { origin: 'companion' }), gridI({ origin: 'dependency' })]);
+  const grid = path.join(h.dataDir, 'waterlevel/datum/B_native_to_lat.grb2');
+  const res = await h.call('DELETE', '/datasets/:id', { params: { id: 'sep-grids:B_native_to_lat.grb2' } });
+  assert.equal(res.statusCode, 409);
+  assert.match((res.body as any).error, /cur-wl:B:forecast/);
+  assert.ok(fs.existsSync(grid));
+  assert.equal(readManifest(h.manifestPath).installs.length, 2);
+  // Once the water level is gone the grid is free.
+  assert.equal((await h.call('DELETE', '/datasets/:id', { params: { id: 'cur-wl:B:forecast' } })).statusCode, 200);
+  const free = wlHarness([gridI({ origin: 'dependency' })]);
+  assert.equal((await free.call('DELETE', '/datasets/:id', { params: { id: 'sep-grids:B_native_to_lat.grb2' } })).statusCode, 200);
+});
+
+test('Smart Cleanup does not offer a grid a water-level install still needs', async () => {
+  const h = wlHarness([
+    wlI('B', { origin: 'companion' }),
+    gridI({ origin: 'dependency' }),
+    {
+      ...gridI(),
+      id: 'sep-grids:Z_native_to_lat.grb2',
+      filename: 'Z_native_to_lat.grb2',
+      files: ['waterlevel/datum/Z_native_to_lat.grb2'],
+    },
+  ]);
+  h.mgr.getVesselPosition = () => ({ lat: -80, lon: 100 });
+  const res = await h.call('GET', '/cleanup-candidates', {});
+  const ids = ((res.body as any).candidates as Array<{ id: string }>).map((c) => c.id);
+  assert.ok(ids.includes('cur-wl:B:forecast'));
+  assert.ok(ids.includes('sep-grids:Z_native_to_lat.grb2'), 'an unused grid is offered');
+  assert.ok(!ids.includes('sep-grids:B_native_to_lat.grb2'), 'the grid cur-wl:B needs is not');
+});
+
+test('DELETE of a companion saves the decline FIRST: a failed save answers 503 and deletes nothing', async () => {
+  const h = wlHarness([curI('A'), wlI('A', { origin: 'companion' })]);
+  const order: string[] = [];
+  const target = path.join(h.dataDir, 'waterlevel/A/f.grb2');
+  h.mgr.autoDownload = {
+    ...h.mgr.autoDownload,
+    decline: () => (order.push(fs.existsSync(target) ? 'declined-before-delete' : 'declined-after-delete'), false),
+  };
+  const res = await h.call('DELETE', '/datasets/:id', { params: { id: 'cur-wl:A:forecast' } });
+  assert.equal(res.statusCode, 503);
+  assert.deepEqual(order, ['declined-before-delete']);
+  assert.ok(fs.existsSync(target));
+  assert.ok(readManifest(h.manifestPath).installs.some((i) => i.id === 'cur-wl:A:forecast'));
+
+  const ok = wlHarness([curI('A'), wlI('A', { origin: 'companion' })]);
+  const seen: boolean[] = [];
+  const okTarget = path.join(ok.dataDir, 'waterlevel/A/f.grb2');
+  ok.mgr.autoDownload = { ...ok.mgr.autoDownload, decline: () => (seen.push(fs.existsSync(okTarget)), true) };
+  assert.equal((await ok.call('DELETE', '/datasets/:id', { params: { id: 'cur-wl:A:forecast' } })).statusCode, 200);
+  assert.deepEqual(seen, [true], 'saved while the file was still there');
+});
+
+test('DELETE orphan: a non-canonical path is refused, and a path under waterlevel/ gets the water-level safeguards whatever the tag', async () => {
+  const h = wlHarness([gridI({ origin: 'dependency' })]);
+  fs.writeFileSync(path.join(h.dataDir, 'waterlevel/stray.grb2'), 'x');
+  const del = (id: string) => h.call('DELETE', '/datasets/:id', { params: { id } });
+  for (const bad of [
+    'orphan:waterlevel:waterlevel/./stray.grb2',
+    'orphan:waterlevel:waterlevel//stray.grb2',
+    'orphan:waterlevel:waterlevel/datum/../stray.grb2',
+  ]) {
+    assert.equal((await del(bad)).statusCode, 400, bad);
+  }
+  assert.equal((await del('orphan:grib:waterlevel/stray.grb2')).statusCode, 400, 'mismatched tag');
+  assert.equal((await del('orphan:harmonic:waterlevel/stray.grb2')).statusCode, 400);
+  assert.equal((await del('orphan:waterlevel:grib/x.grb2')).statusCode, 400, 'a water-level tag stays inside waterlevel/');
+  assert.ok(fs.existsSync(path.join(h.dataDir, 'waterlevel/stray.grb2')));
+  assert.equal((await del('orphan:waterlevel:waterlevel/stray.grb2')).statusCode, 200);
+});
+
+test('POST /downloads reserves the estimated size on the shared budget (static: catalog size; template: previous or linked currents install), without refusing', async () => {
+  const h = wlHarness([curI('A', 'forecast'), wlI('B')]);
+  (h.mgr.catalog.get().document!.sources.find((s) => s.id === 'cur-grib')!.files[0] as any).size_bytes = 5;
+  const reserved: Array<[string, number]> = [];
+  h.mgr.diskBudget = { reserve: (id, b) => void reserved.push([id, b]), open: async () => ({ fits: () => false, hold: () => {} }) };
+  let n = 0;
+  h.mgr.downloads = {
+    ...h.mgr.downloads,
+    start: (sourceId) => ({ id: `j${++n}`, catalogSourceId: sourceId, state: 'queued', bytes: 0, totalBytes: null }),
+  };
+  // Template with a previous install: its size. The wlI fixture installs have size 1.
+  assert.equal((await h.call('POST', '/downloads', { body: { sourceId: 'cur-wl', region_id: 'B' } })).statusCode, 200);
+  // Water level of A: not installed, so the size of its currents install (size 1).
+  assert.equal((await h.call('POST', '/downloads', { body: { sourceId: 'cur-wl', region_id: 'A' } })).statusCode, 200);
+  // A static separation grid (refresh): the catalog size, 2048.
+  assert.equal(
+    (await h.call('POST', '/downloads', { body: { sourceId: 'sep-grids', filename: 'B_native_to_lat.grb2', refresh: true } })).statusCode,
+    404,
+    'not installed: refused as before, nothing reserved',
+  );
+  assert.deepEqual(reserved, [
+    ['j1', 1],
+    ['j2', 1],
+  ]);
+});
+
+test('a plugin that is not started cannot save a decline, so a delete that needs one answers 503', async () => {
+  const { AUTO_DOWNLOAD_NOT_STARTED } = await import('../dist/index.js');
+  assert.equal(AUTO_DOWNLOAD_NOT_STARTED.decline('x'), false);
+  const h = wlHarness([curI('A'), wlI('A', { origin: 'companion' })]);
+  h.mgr.autoDownload = AUTO_DOWNLOAD_NOT_STARTED;
+  const res = await h.call('DELETE', '/datasets/:id', { params: { id: 'cur-wl:A:forecast' } });
+  assert.equal(res.statusCode, 503);
+  assert.ok(fs.existsSync(path.join(h.dataDir, 'waterlevel/A/f.grb2')));
+});
+
+test('GET /datasets marks a datum grid inUse by the same rule as the delete refusal', async () => {
+  const h = wlHarness([
+    wlI('B'),
+    gridI({ origin: 'dependency' }),
+    {
+      ...gridI(),
+      id: 'sep-grids:Z_native_to_lat.grb2',
+      filename: 'Z_native_to_lat.grb2',
+      files: ['waterlevel/datum/Z_native_to_lat.grb2'],
+    },
+  ]);
+  const list = (await h.call('GET', '/datasets', {})).body as any[];
+  assert.equal(list.find((d) => d.id === 'sep-grids:B_native_to_lat.grb2').inUse, true, 'resolved through the catalog');
+  assert.equal(list.find((d) => d.id === 'sep-grids:Z_native_to_lat.grb2').inUse, false);
+  assert.equal(list.find((d) => d.id === 'cur-wl:B:forecast').inUse, undefined);
+});
+
+test('orphan paths: Waterlevel/ gets the water-level rules; the tracked file is protected by identity, not by spelling; an unverifiable parent is refused', async () => {
+  const h = wlHarness([gridI({ origin: 'dependency' })]);
+  const del = (id: string) => h.call('DELETE', '/datasets/:id', { params: { id } });
+  assert.equal((await del('orphan:grib:Waterlevel/x.grb2')).statusCode, 400);
+  assert.equal((await del('orphan:harmonic:WATERLEVEL/x.grb2')).statusCode, 400);
+  const tracked = path.join(h.dataDir, 'waterlevel/datum/B_native_to_lat.grb2');
+  // An alias (hard link) of the tracked file stays protected.
+  let linked = true;
+  try {
+    fs.linkSync(tracked, path.join(h.dataDir, 'waterlevel/alias.grb2'));
+  } catch {
+    linked = false; // no hard links here: the alias check is skipped, the rest still runs
+  }
+  if (linked) {
+    assert.equal((await del('orphan:waterlevel:waterlevel/alias.grb2')).statusCode, 409);
+    assert.ok(fs.existsSync(path.join(h.dataDir, 'waterlevel/alias.grb2')));
+  }
+  // A distinct file that only differs in case is an ordinary orphan on a case-sensitive file system.
+  const lowerPath = path.join(h.dataDir, 'waterlevel/datum/b_native_to_lat.grb2');
+  fs.writeFileSync(lowerPath, 'distinct');
+  if (fs.readFileSync(tracked, 'utf8') !== 'distinct') {
+    assert.equal((await del('orphan:waterlevel:waterlevel/datum/b_native_to_lat.grb2')).statusCode, 200);
+    assert.ok(fs.existsSync(tracked));
+  }
+  // The parent cannot be resolved for a reason other than "missing": refused, not guessed.
+  fs.writeFileSync(path.join(h.dataDir, 'waterlevel/notes.grb2'), 'x');
+  assert.equal((await del('orphan:waterlevel:waterlevel/notes.grb2/sub/x.grb2')).statusCode, 409);
+});
+
+test('DELETE: a symlinked folder cannot lead a tracked delete out of the data dir; a missing folder counts as deleted', async () => {
+  const h = wlHarness([curI('A')]);
+  const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'signalk-tidal-outside-'));
+  fs.writeFileSync(path.join(outside, 'victim.grb2'), 'x');
+  fs.rmSync(path.join(h.dataDir, 'grib/A'), { recursive: true });
+  try {
+    fs.symlinkSync(outside, path.join(h.dataDir, 'grib/A'), 'dir');
+    fs.writeFileSync(path.join(outside, 'forecast.grb2'), 'x');
+  } catch {
+    return;
+  }
+  const res = await h.call('DELETE', '/datasets/:id', { params: { id: 'cur-grib:A:forecast' } });
+  assert.equal(res.statusCode, 500);
+  assert.ok(fs.existsSync(path.join(outside, 'forecast.grb2')));
+  assert.equal(readManifest(h.manifestPath).installs.length, 1, 'still tracked');
+  fs.unlinkSync(path.join(h.dataDir, 'grib/A'));
+  assert.equal((await h.call('DELETE', '/datasets/:id', { params: { id: 'cur-grib:A:forecast' } })).statusCode, 200);
+});
+
+test("POST /downloads refresh of anything not installed is a 404 (all types), by the engine's own selection; an installed one starts", async () => {
+  const started: unknown[] = [];
+  const h = wlHarness([curI('A'), gridI({ origin: 'dependency' })]);
+  h.mgr.downloads = {
+    ...h.mgr.downloads,
+    start: (sourceId, selector, options) => {
+      started.push([sourceId, selector, options]);
+      return { id: `j${started.length}`, catalogSourceId: sourceId, state: 'queued', bytes: 0, totalBytes: null };
+    },
+  };
+  const post = (body: Record<string, unknown>) => h.call('POST', '/downloads', { body: { refresh: true, ...body } });
+  assert.equal((await post({ sourceId: 'cur-wl', region_id: 'A' })).statusCode, 404, 'water level not installed');
+  assert.equal((await post({ sourceId: 'cur-grib', region_id: 'B', type: 'forecast' })).statusCode, 404, 'currents region not installed');
+  assert.equal(started.length, 0);
+  assert.equal((await post({ sourceId: 'cur-grib', region_id: 'A', type: 'forecast' })).statusCode, 200);
+  assert.equal((await post({ sourceId: 'sep-grids', filename: 'B_native_to_lat.grb2' })).statusCode, 200);
+  assert.equal(started.length, 2);
+});
+
+test('a per-file separation refresh reserves only its own grid', async () => {
+  const h = wlHarness([gridI({ origin: 'dependency' })]);
+  const reserved: Array<[string, number]> = [];
+  h.mgr.diskBudget = { reserve: (id, b) => void reserved.push([id, b]), open: async () => ({ fits: () => true, hold: () => {} }) };
+  h.mgr.downloads = {
+    ...h.mgr.downloads,
+    start: (sourceId) => ({ id: 'j1', catalogSourceId: sourceId, state: 'queued', bytes: 0, totalBytes: null }),
+  };
+  await h.call('POST', '/downloads', { body: { sourceId: 'sep-grids', filename: 'B_native_to_lat.grb2', refresh: true } });
+  assert.deepEqual(reserved, [['j1', 2048]]);
+});
+
+test('mixed-case WaterLevel/ orphan directory is visible in /datasets and deletable via DELETE', async () => {
+  const h = wlHarness([]);
+  fs.mkdirSync(path.join(h.dataDir, 'WaterLevel'), { recursive: true });
+  fs.writeFileSync(path.join(h.dataDir, 'WaterLevel/stray.grb2'), 'x');
+  const ds = ((await h.call('GET', '/datasets', {})).body as any[]).filter((d) => d.id.startsWith('orphan:waterlevel:'));
+  assert.equal(ds.length, 1);
+  assert.equal(ds[0].id, 'orphan:waterlevel:WaterLevel/stray.grb2');
+  assert.equal((await h.call('DELETE', '/datasets/:id', { params: { id: ds[0].id } })).statusCode, 200);
+  assert.ok(!fs.existsSync(path.join(h.dataDir, 'WaterLevel/stray.grb2')));
+});
+
+test('DELETE works when a type folder is itself a symlink to other storage (currents and water level); a nested link out of it is refused', async () => {
+  const h = wlHarness([curI('A'), wlI('A')]);
+  const storage = fs.mkdtempSync(path.join(os.tmpdir(), 'signalk-tidal-usb-'));
+  try {
+    for (const dir of ['grib', 'waterlevel']) {
+      fs.cpSync(path.join(h.dataDir, dir), path.join(storage, dir), { recursive: true });
+      fs.rmSync(path.join(h.dataDir, dir), { recursive: true });
+      fs.symlinkSync(path.join(storage, dir), path.join(h.dataDir, dir), 'dir');
+    }
+  } catch {
+    return; // no symlinks here
+  }
+  assert.equal((await h.call('DELETE', '/datasets/:id', { params: { id: 'cur-wl:A:forecast' } })).statusCode, 200);
+  assert.equal((await h.call('DELETE', '/datasets/:id', { params: { id: 'cur-grib:A:forecast' } })).statusCode, 200);
+  assert.ok(!fs.existsSync(path.join(storage, 'waterlevel/A/f.grb2')));
+  assert.ok(!fs.existsSync(path.join(storage, 'grib/A/forecast.grb2')));
+  assert.deepEqual(readManifest(h.manifestPath).installs, []);
+
+  // A link INSIDE the type folder that leads out of it is still refused and keeps the install tracked.
+  const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'signalk-tidal-outside-'));
+  fs.writeFileSync(path.join(outside, 'forecast.grb2'), 'x');
+  const nested = wlHarness([curI('B')]);
+  fs.rmSync(path.join(nested.dataDir, 'grib/B'), { recursive: true });
+  fs.symlinkSync(outside, path.join(nested.dataDir, 'grib/B'), 'dir');
+  assert.equal((await nested.call('DELETE', '/datasets/:id', { params: { id: 'cur-grib:B:forecast' } })).statusCode, 500);
+  assert.ok(fs.existsSync(path.join(outside, 'forecast.grb2')));
 });

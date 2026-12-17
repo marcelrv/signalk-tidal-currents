@@ -2,12 +2,11 @@ import { useMemo, useState } from 'react';
 
 import { useAppStore, useReadOnly } from '../../store/useAppStore';
 import { DatasetEntry } from '../../api/types';
+import { isCurrentsType, TYPE_BADGE } from '../../lib/waterLevel';
 import { datasetCoverageAreaSqDeg, rowForDataset, rowsForSources } from '../../lib/sources';
 import { formatBytes } from '../../lib/format';
 import { Icon } from '../shared/Icon';
 import { DeleteDatasetButton } from '../shared/DeleteDatasetButton';
-
-const TYPE_BADGE: Record<DatasetEntry['type'], string> = { utcef: 'UTCEF', grib2: 'GRIB2', harmonic: 'Harmonic' };
 
 /**
  * Per-dataset priority stack (PRD §5.3 Phase 3): every installed dataset as
@@ -34,7 +33,8 @@ export function PriorityStack({ onSelected }: { onSelected?: () => void }) {
   // that appeared since the last /priority fetch are appended so the list
   // always shows every manifest-tracked dataset exactly once.
   const stack = useMemo(() => {
-    const manifestDatasets = datasets.filter((d) => !d.id.startsWith('orphan:'));
+    // Currents only: water level and its datum grids have their own section.
+    const manifestDatasets = datasets.filter((d) => !d.id.startsWith('orphan:') && isCurrentsType(d.type));
     const byId = new Map(manifestDatasets.map((d) => [d.id, d]));
     const ordered: DatasetEntry[] = [];
     for (const id of priorityDatasets) {

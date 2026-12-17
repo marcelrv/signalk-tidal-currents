@@ -28,11 +28,13 @@ import { registerRoutes, resolveVector, resolvedStationName, ApiState, RouterLik
 import { CURRENTS_API_PROPERTY, createCurrentsApi } from './currentsApi.js';
 import { AUTO_DOWNLOAD_CHOICES, AutoDownloadController, createAutoDownloadScheduler } from './autoDownload.js';
 import { createCatalogClient } from './catalog.js';
-import { createDownloadEngine } from './downloads.js';
+import { DownloadEngine, cancelAllJobs, createDownloadEngine } from './downloads.js';
 import { GRIB_EXT_RE, createGribSource, gribSlotCount } from './gribcurrents.js';
 import { HarmonicsData, findHarmonicFiles, loadHarmonicsDir } from './harmonics.js';
 import { ManagerReadRouterLike, ManagerRouterLike, ManagerState, registerManagerRoutes } from './managerApi.js';
-import { readManifest } from './manifest.js';
+import { currentsInstalls, readManifest } from './manifest.js';
+import { createDiskBudget } from './storage.js';
+import { installStillNeeded, onDownloadDone, startPlannedCompanions } from './waterLevelCompanions.js';
 import {
   DEFAULT_PRIORITY,
   DatasetRankEntry,
@@ -43,6 +45,7 @@ import {
   savePriorityOverrideAtomic,
 } from './priority.js';
 import { UTCEF_EXT_RE, createUtcefSource, listDataFilesRecursive } from './utcef.js';
+import { WATERLEVEL_DIR } from './waterLevelDatum.js';
 
 const PLUGIN_ID = 'signalk-tidal-currents';
 const DEG2RAD = Math.PI / 180;
@@ -99,10 +102,25 @@ function readVesselPosition(app: any): { lat: number; lon: number } | null {
 
 /** Stand-in for `ManagerState.autoDownload` before start() / after stop(), so a request then can't kick off a sweep against a stopped engine. */
 const AUTO_DOWNLOAD_NOT_STARTED: AutoDownloadController = {
-  status: () => ({ intervalHours: 0, lastSweep: null, choices: AUTO_DOWNLOAD_CHOICES, nextCheckAt: null, running: false }),
+  status: () => ({
+    intervalHours: 0,
+    lastSweep: null,
+    includeWaterLevel: false,
+    declined: [],
+    choices: AUTO_DOWNLOAD_CHOICES,
+    nextCheckAt: null,
+    running: false,
+  }),
   setInterval: () => {
     throw new Error('plugin not started');
   },
+  update: () => {
+    throw new Error('plugin not started');
+  },
+  waterLevel: () => ({ includeWaterLevel: false, declined: [] }),
+  // Nothing can be saved while stopped: a delete that must decline then answers 503 instead of deleting.
+  decline: () => false,
+  undecline: () => false,
   tick: async () => {},
   stop: () => {},
 };
@@ -112,6 +130,7 @@ function pluginConstructor(app: any) {
   let catalogRefreshTimer: ReturnType<typeof setInterval> | null = null;
   let autoDownload: AutoDownloadController | null = null;
   let unsubscribeAnyDone: (() => void) | null = null;
+  let activeEngine: DownloadEngine | null = null;
   const state: ApiState = { data: null, error: 'not started' };
   let mountedV2 = false;
   let deltaPublished = false;
@@ -300,9 +319,13 @@ function pluginConstructor(app: any) {
         manifestPath,
         catalog: catalogClient,
         catalogUrl: config.catalogUrl && config.catalogUrl.trim() !== '' ? config.catalogUrl : DEFAULT_CATALOG_URL,
+        // A water-level job that outlived what it was for must not leave an install behind.
+        keepInstall: (install, manifest) => installStillNeeded(manifest, catalogClient.get().document, install),
       });
       mgr.catalog = catalogClient;
       mgr.downloads = downloadEngine;
+      activeEngine = downloadEngine;
+      mgr.diskBudget = createDiskBudget(dataDir, downloadEngine);
       mgr.manifestPath = manifestPath;
 
       mgr.dataDir = dataDir;
@@ -335,13 +358,14 @@ function pluginConstructor(app: any) {
           } catch {
             // no manifest yet — keep the sentinel stamp
           }
-          const gribFiles = listDataFilesRecursive(dataDir, GRIB_EXT_RE);
+          const gribFiles = listDataFilesRecursive(dataDir, GRIB_EXT_RE, 4, [WATERLEVEL_DIR]);
           const utcefFiles = listDataFilesRecursive(dataDir, UTCEF_EXT_RE);
           stamp += `|${gribFiles.join(',')}|${utcefFiles.join(',')}|${currentDatasets.join(',')}|${currentPriority.join(',')}`;
           if (stamp !== rankStamp) {
             rankStamp = stamp;
-            const installs = readManifest(manifestPath).installs;
-            const referenced = new Set(installs.flatMap((i) => i.files));
+            const allInstalls = readManifest(manifestPath).installs;
+            const referenced = new Set(allInstalls.flatMap((i) => i.files));
+            const installs = currentsInstalls(allInstalls);
             const orphans = [
               ...gribFiles.filter((f) => !referenced.has(f)).map((f) => ({ id: `orphan:grib:${f}`, type: 'grib2' as const, files: [f] })),
               ...utcefFiles.filter((f) => !referenced.has(f)).map((f) => ({ id: `orphan:utcef:${f}`, type: 'utcef' as const, files: [f] })),
@@ -378,6 +402,14 @@ function pluginConstructor(app: any) {
       unsubscribeAnyDone = downloadEngine.onAnyDone((job) => {
         if (job.state !== 'done') return;
         onDataChanged();
+        // Water-level companions (8d): reads one boolean and the job's type
+        // when the switch is off, nothing else.
+        onDownloadDone(
+          mgr,
+          job,
+          () => mgr.autoDownload.waterLevel(),
+          (id) => mgr.autoDownload.undecline(id),
+        ).catch((e) => console.warn(`[${PLUGIN_ID}] water-level follow-up failed: ${e}`));
       });
       mgr.onDataChanged = onDataChanged;
 
@@ -423,7 +455,10 @@ function pluginConstructor(app: any) {
       // scheduler checks every few minutes whether a sweep is due, plus once
       // shortly after start().
       autoDownload?.stop();
-      autoDownload = createAutoDownloadScheduler(mgr, { log: (msg) => console.log(`[${PLUGIN_ID}] ${msg}`) });
+      autoDownload = createAutoDownloadScheduler(mgr, {
+        log: (msg) => console.log(`[${PLUGIN_ID}] ${msg}`),
+        catchUp: (declined, stillOn) => startPlannedCompanions(mgr, declined, stillOn).then(() => undefined),
+      });
       mgr.autoDownload = autoDownload;
 
       const updateStatus = () => {
@@ -569,6 +604,10 @@ function pluginConstructor(app: any) {
       running = false;
       unsubscribeAnyDone?.();
       unsubscribeAnyDone = null;
+      // The old engine must not keep running: a job finishing after a restart would commit without the
+      // completion handler (datumDeps, grid request, undecline) that was just removed.
+      if (activeEngine) cancelAllJobs(activeEngine);
+      activeEngine = null;
       // A manager delete after stop must not refresh the status over 'Stopped'.
       mgr.onDataChanged = undefined;
       if (timer) {
@@ -793,5 +832,5 @@ const openApiSpec = {
 
 // Both named and default exports — Signal K's importOrRequire() uses
 // module.default for ESM plugins.
-export { pluginConstructor };
+export { pluginConstructor, AUTO_DOWNLOAD_NOT_STARTED };
 export default pluginConstructor;

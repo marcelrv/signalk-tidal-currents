@@ -19,8 +19,9 @@ import * as path from 'path';
 import { Client as FtpClient } from 'basic-ftp';
 
 import { CatalogClient } from './catalog.js';
+import { WATERLEVEL_DIR } from './waterLevelDatum.js';
 import { CatalogFile, CatalogSource, CatalogSourceType, StaticCatalogFile, TemplateCatalogFile, isTemplateFile } from './catalogTypes.js';
-import { ManifestInstall, readManifest, upsertInstall, writeManifestAtomic } from './manifest.js';
+import { InstallManifest, InstallOrigin, ManifestInstall, readManifest, upsertInstall, writeManifestAtomic } from './manifest.js';
 
 /**
  * A re-download (manual or auto-download) replaces the install entry with the
@@ -30,7 +31,32 @@ import { ManifestInstall, readManifest, upsertInstall, writeManifestAtomic } fro
  */
 function keepAutoUpdateChoice(installs: ManifestInstall[], install: ManifestInstall): ManifestInstall {
   const previous = installs.find((i) => i.id === install.id);
-  return previous?.autoUpdate === undefined ? install : { ...install, autoUpdate: previous.autoUpdate };
+  if (!previous) return install;
+  const kept: ManifestInstall = { ...install };
+  if (previous.autoUpdate !== undefined) kept.autoUpdate = previous.autoUpdate;
+  // Ownership and the grids a water-level install uses are not properties of
+  // the downloaded file either. The origin is NOT demoted here: an install
+  // the user owns (no origin) stays theirs when an automatic job refreshes
+  // it, see `resolveOrigin`.
+  if (previous.datumDeps !== undefined) kept.datumDeps = previous.datumDeps;
+  return kept;
+}
+
+/**
+ * Origin a finished job records. `requested` is what the caller asked for:
+ * undefined = a refresh (sweep) that keeps whatever is there, 'user' = a manual
+ * download (promotes a companion/dependency to the user's own), else the
+ * origin of an automatically started job. An install the user already owns is
+ * never turned into a companion/dependency by an automatic job. 'user' is
+ * stored as an absent field, so manifests of users who never opt in stay as
+ * they are.
+ */
+function resolveOrigin(previous: ManifestInstall | undefined, requested: InstallOrigin | undefined): InstallOrigin | undefined {
+  const previousOrigin = previous?.origin;
+  if (requested === undefined) return previousOrigin;
+  if (requested === 'user') return undefined;
+  if (previous && previousOrigin === undefined) return undefined;
+  return requested;
 }
 
 export type DownloadJobState = 'queued' | 'active' | 'done' | 'error';
@@ -46,6 +72,12 @@ export interface DownloadJob {
   startedAt?: string;
   finishedAt?: string;
   resultInstallId?: string;
+  /** Who asked: 'user' = a deliberate install (POST /downloads), 'companion'/'dependency' = the water-level planner; undefined = a refresh or an unspecified caller. */
+  origin?: InstallOrigin;
+  /** True for a refresh of an existing install: if that install is gone when the job ends, the result is discarded instead of becoming a new one. */
+  refresh?: boolean;
+  /** Type of the catalog source when the job was queued (it may leave the catalog while the job runs). */
+  sourceType?: CatalogSourceType;
 }
 
 export interface FileSelector {
@@ -54,6 +86,7 @@ export interface FileSelector {
   type?: 'forecast' | 'nowcast';
   /** Disambiguates when region_id + type alone still resolve to more than one file (e.g. BSH's separate +24h/+48h/+72h forecast-day files, all type "forecast" under the same region_id). */
   variant?: string;
+  /** Static files: the one file to install (per-file install for `grib2-datum-separation`, see `runJob`). */
   filename?: string;
 }
 
@@ -64,10 +97,25 @@ export interface DownloadEngineOptions {
   catalog: CatalogClient;
   /** Used to derive a fallback base URL when a static file entry omits `url` (observed real-world catalog gap). */
   catalogUrl: string;
+  /**
+   * Asked before a NEW companion/dependency install is recorded (one with no
+   * previous install of the same id). False = the thing it was downloaded for
+   * is gone (its region or water-level install was deleted while the job ran):
+   * the files are removed and nothing is recorded.
+   */
+  keepInstall?: (install: ManifestInstall, manifest: InstallManifest) => boolean;
 }
 
 export interface DownloadEngine {
-  start(sourceId: string, fileSelector?: FileSelector): DownloadJob;
+  /**
+   * `options.origin`: who asked. Omitted = keep the install's origin (a first
+   * install then counts as the user's own); 'user' = a manual download;
+   * 'companion' / 'dependency' = started by the water-level planner.
+   * `options.refresh`: a re-download of an existing install (sweep, Update):
+   * keeps origin and `declined`, and is discarded if the install was deleted
+   * meanwhile.
+   */
+  start(sourceId: string, fileSelector?: FileSelector, options?: { origin?: InstallOrigin; refresh?: boolean }): DownloadJob;
   get(id: string): DownloadJob | undefined;
   list(): DownloadJob[];
   cancel(id: string): void;
@@ -108,6 +156,10 @@ const PROGRESS_EMIT_THROTTLE_MS = 200;
  */
 function subdirForType(type: CatalogSourceType): string {
   if (type === 'grib2') return 'grib';
+  // Water level never goes under grib/: the currents loader would decode it.
+  // Template files get `waterlevel/<region>/` like grib/ does, separation grids `waterlevel/datum/`.
+  if (type === 'grib2-waterlevel') return WATERLEVEL_DIR;
+  if (type === 'grib2-datum-separation') return `${WATERLEVEL_DIR}/datum`;
   if (type === 'utcef') return 'utcef';
   return 'harmonic';
 }
@@ -219,6 +271,17 @@ function fillTemplate(template: string, ymd: string, hh: string, forecastHour: n
     .replace(/\{hour:03d\}/g, pad3(forecastHour));
 }
 
+/** Folder name for one separation source: readable, and collision-resistant (distinct ids that sanitize alike stay apart). */
+export function separationDirName(sourceId: string): string {
+  const readable = sourceId.replace(/[^A-Za-z0-9._-]+/g, '-').replace(/^\.+$/, '_');
+  return `${readable}-${crypto.createHash('sha256').update(sourceId).digest('hex').slice(0, 8)}`;
+}
+
+/** A separation grid's `filename` becomes a path under waterlevel/datum/: no traversal, no absolute or backslash path. */
+function assertSafeFilename(name: string | undefined): void {
+  if (!name || name.includes('\\') || name.startsWith('/') || name.split('/').includes('..')) throw new Error(`invalid filename "${name}"`);
+}
+
 /**
  * Validates a selector eagerly (before queueing) against what `runJob` will
  * actually do. A multi-file STATIC source (e.g. a HARMONIC + .IDX pair) is
@@ -235,6 +298,12 @@ function fillTemplate(template: string, ymd: string, hh: string, forecastHour: n
  */
 function pickFile(source: CatalogSource, selector?: FileSelector): CatalogFile {
   const templateFiles = source.files.filter(isTemplateFile);
+  if (source.type === 'grib2-datum-separation') {
+    // One grid per region: always installed per file, never as a bundle.
+    const name = selector?.filename;
+    if (!name) throw new Error(`source "${source.id}" holds one grid per region — a filename selector is required`);
+    assertSafeFilename(name);
+  }
   if (selector?.filename) {
     const f = source.files.find((f) => !isTemplateFile(f) && f.filename === selector.filename);
     if (!f) throw new Error(`no file named "${selector.filename}" in source "${source.id}"`);
@@ -272,25 +341,153 @@ function pickFile(source: CatalogSource, selector?: FileSelector): CatalogFile {
   return templateFiles[0] ?? source.files[0];
 }
 
+/** Install id of a template file (the engine's own rule). */
+export function templateInstallId(sourceId: string, file: { region_id: string; type: string; variant?: string }): string {
+  return `${sourceId}:${file.region_id}:${file.type}${file.variant ? `:${file.variant}` : ''}`;
+}
+
+/** What a download of `selector` installs, by the engine's own rules: ordinary static sources are one bundle of all their files, a separation source one grid, a template source one region file. Throws like `start` does for a selector that selects nothing or too much. */
+export function selectInstall(
+  source: CatalogSource,
+  selector?: FileSelector,
+): { installId: string; statics: StaticCatalogFile[]; template?: TemplateCatalogFile } {
+  const file = pickFile(source, selector);
+  if (isTemplateFile(file)) return { installId: templateInstallId(source.id, file), statics: [], template: file };
+  if (source.type === 'grib2-datum-separation') return { installId: `${source.id}:${file.filename}`, statics: [file] };
+  return { installId: source.id, statics: source.files.filter((f): f is StaticCatalogFile => !isTemplateFile(f)) };
+}
+
 /** True iff two selectors could refer to the same file — a field left unset on either side is a wildcard for that field, so a bare `undefined` selector (no region_id at all) overlaps every selector of the same source. Exported so tests can exercise `hasInFlight`-equivalent matching without duplicating the semantics. */
 export function selectorsOverlap(a: FileSelector | undefined, b: FileSelector | undefined): boolean {
   if (a?.region_id !== undefined && b?.region_id !== undefined && a.region_id !== b.region_id) return false;
   if (a?.type !== undefined && b?.type !== undefined && a.type !== b.type) return false;
   if (a?.variant !== undefined && b?.variant !== undefined && a.variant !== b.variant) return false;
+  if (a?.filename !== undefined && b?.filename !== undefined && a.filename !== b.filename) return false;
   return true;
 }
 
-async function writeChunk(stream: fs.WriteStream, chunk: Uint8Array): Promise<void> {
+async function writeChunk(stream: fs.WriteStream, chunk: Uint8Array, getErr: () => Error | null): Promise<void> {
+  const err = getErr();
+  if (err) throw err;
   if (stream.write(chunk)) return;
-  await new Promise<void>((resolve) => stream.once('drain', () => resolve()));
+  await new Promise<void>((resolve, reject) => {
+    const onDrain = () => {
+      stream.off('error', onError);
+      resolve();
+    };
+    const onError = (e: Error) => {
+      stream.off('drain', onDrain);
+      reject(e);
+    };
+    stream.once('drain', onDrain);
+    stream.once('error', onError);
+  });
 }
 
-/** Streams one FTP URL into `<target>.part`, then hashes and renames it into place on success. */
+async function finishWriteStream(stream: fs.WriteStream, getErr: () => Error | null): Promise<void> {
+  const err = getErr();
+  if (err) throw err;
+  await new Promise<void>((resolve, reject) => {
+    const onFinish = () => {
+      stream.off('error', onError);
+      resolve();
+    };
+    const onError = (e: Error) => {
+      stream.off('finish', onFinish);
+      reject(e);
+    };
+    stream.once('finish', onFinish);
+    stream.once('error', onError);
+    stream.end();
+  });
+}
+
+/** A staged `.part` that fails its catalog hash is removed BEFORE it can replace an existing good file. */
+function rejectHashMismatch(partPath: string, url: string, expected: string | undefined, actual: string): void {
+  if (!expected || expected === actual) return;
+  try {
+    fs.unlinkSync(partPath);
+  } catch {
+    /* best effort */
+  }
+  throw new Error(`sha256 mismatch for ${url}: expected ${expected}, got ${actual}`);
+}
+
+/**
+ * Resolves `relName` under the data dir and refuses unless it stays inside
+ * `subdir` (catalog-supplied ids and filenames must not steer a write elsewhere).
+ * The folders are then created and the REAL parent is checked against the real
+ * `subdir`, so a symlink inside the tree cannot carry the write out of it (the
+ * data root itself may be a symlink: both sides are resolved).
+ */
+function prepareTarget(dataDir: string, subdir: string, relName: string): string {
+  const root = path.resolve(dataDir, subdir);
+  const target = path.resolve(dataDir, relName);
+  if (target === root || !target.startsWith(root + path.sep)) {
+    throw new Error(`refusing to write "${relName}": outside ${subdir}/`);
+  }
+  fs.mkdirSync(root, { recursive: true });
+  fs.mkdirSync(path.dirname(target), { recursive: true });
+  const realRoot = fs.realpathSync(root);
+  const realParent = fs.realpathSync(path.dirname(target));
+  if (realParent !== realRoot && !realParent.startsWith(realRoot + path.sep)) {
+    throw new Error(`refusing to write "${relName}": resolves outside ${subdir}/`);
+  }
+  return target;
+}
+
+/** A downloaded file waiting to be published: it is renamed into place only once the install is known to be wanted. */
+interface StagedFile {
+  part: string;
+  target: string;
+}
+
+function discardStaged(staged: StagedFile[]): void {
+  for (const f of staged) {
+    try {
+      fs.unlinkSync(f.part);
+    } catch {
+      /* best effort */
+    }
+  }
+}
+
+function publishStaged(staged: StagedFile[]): void {
+  for (const f of staged) fs.renameSync(f.part, f.target);
+}
+
+/**
+ * Best-effort unlink of a superseded file from a previous install: only if its real parent stays inside the real
+ * type folder (the first segment of `relName`: grib/, waterlevel/, ...), the same rule `prepareTarget` writes by.
+ * That folder may itself be a symlink to other storage; a link inside it that leads out is still refused.
+ */
+function unlinkSuperseded(dataDir: string, relName: string): void {
+  try {
+    const target = path.resolve(dataDir, relName);
+    const typeDir = relName.split('/')[0];
+    const root = fs.realpathSync(path.resolve(dataDir, typeDir));
+    const parent = fs.realpathSync(path.dirname(target));
+    if (parent !== root && !parent.startsWith(root + path.sep)) return;
+    fs.unlinkSync(target);
+  } catch {
+    /* best effort — already gone, or a permissions issue; not fatal */
+  }
+}
+
+/** Cancels every queued and active job of `engine` (a stopped plugin's engine must not keep committing installs). */
+export function cancelAllJobs(engine: Pick<DownloadEngine, 'list' | 'cancel'>): void {
+  for (const job of engine.list()) {
+    if (job.state === 'queued' || job.state === 'active') engine.cancel(job.id);
+  }
+}
+
+/** Streams one FTP URL into `<target>.part` and hashes it (the caller publishes it, see downloadOne). */
 async function downloadOneFtp(
   url: string,
   target: string,
   onProgress: (deltaBytes: number, totalBytes: number | null) => void,
   signal: AbortSignal,
+  expectedSha256?: string,
 ): Promise<{ sha256: string; size: number }> {
   const parsed = new URL(url);
   const client = new FtpClient();
@@ -346,23 +543,40 @@ async function downloadOneFtp(
     cleanup();
   }
 
-  fs.renameSync(partPath, target);
   const hash = crypto.createHash('sha256');
-  for await (const chunk of fs.createReadStream(target)) {
-    hash.update(chunk);
+  const readStream = fs.createReadStream(partPath);
+  try {
+    if (signal.aborted) throw new Error('cancelled');
+    for await (const chunk of readStream) {
+      if (signal.aborted) throw new Error('cancelled');
+      hash.update(chunk);
+    }
+    if (signal.aborted) throw new Error('cancelled');
+  } catch (e) {
+    readStream.destroy();
+    try {
+      fs.unlinkSync(partPath);
+    } catch {
+      /* best effort */
+    }
+    throw e;
   }
-  return { sha256: hash.digest('hex'), size: fs.statSync(target).size };
+  const sha256 = hash.digest('hex');
+  const size = fs.statSync(partPath).size;
+  rejectHashMismatch(partPath, url, expectedSha256, sha256);
+  return { sha256, size };
 }
 
-/** Streams one URL into `<target>.part`, hashing incrementally; renames into place on success. */
+/** Streams one URL into `<target>.part`, hashing incrementally. The staged file is NOT published: the caller renames it into place once the install is known to be wanted. */
 async function downloadOne(
   url: string,
   target: string,
   onProgress: (deltaBytes: number, totalBytes: number | null) => void,
   signal: AbortSignal,
+  expectedSha256?: string,
 ): Promise<{ sha256: string; size: number }> {
   if (url.startsWith('ftp://')) {
-    return downloadOneFtp(url, target, onProgress, signal);
+    return downloadOneFtp(url, target, onProgress, signal, expectedSha256);
   }
   const resp = await fetch(url, { signal });
   if (!resp.ok || !resp.body) throw new Error(`HTTP ${resp.status} fetching ${url}`);
@@ -375,6 +589,11 @@ async function downloadOne(
   const partPath = `${target}.part`;
   fs.mkdirSync(path.dirname(target), { recursive: true });
   const out = fs.createWriteStream(partPath);
+  let writeError: Error | null = null;
+  out.on('error', (err) => {
+    writeError = err;
+  });
+  const getWriteError = () => writeError;
   const hash = crypto.createHash('sha256');
   let size = 0;
 
@@ -387,12 +606,17 @@ async function downloadOne(
         hash.update(value);
         size += value.length;
         onProgress(value.length, totalBytes);
-        await writeChunk(out, value);
+        await writeChunk(out, value, getWriteError);
       }
     }
-    await new Promise<void>((resolve) => out.end(resolve));
+    await finishWriteStream(out, getWriteError);
   } catch (e) {
-    await new Promise<void>((resolve) => out.end(resolve));
+    out.destroy();
+    try {
+      await reader.cancel();
+    } catch {
+      /* best effort */
+    }
     try {
       fs.unlinkSync(partPath);
     } catch {
@@ -401,14 +625,16 @@ async function downloadOne(
     throw e;
   }
 
-  fs.renameSync(partPath, target);
-  return { sha256: hash.digest('hex'), size };
+  const sha256 = hash.digest('hex');
+  rejectHashMismatch(partPath, url, expectedSha256, sha256);
+  return { sha256, size };
 }
 
 export function createDownloadEngine(opts: DownloadEngineOptions): DownloadEngine {
   const jobs = new Map<string, DownloadJob>();
   const abortControllers = new Map<string, AbortController>();
   const selectors = new Map<string, FileSelector | undefined>();
+  const origins = new Map<string, InstallOrigin | undefined>();
   const queue: string[] = [];
   let processing = false;
 
@@ -432,6 +658,47 @@ export function createDownloadEngine(opts: DownloadEngineOptions): DownloadEngin
     emitter.emit(`job:${job.id}`, { ...job });
   }
 
+  /**
+   * Records `install` unless it must be discarded: a refresh whose install
+   * was deleted meanwhile, or a companion/dependency whose reason to exist
+   * is gone (`keepInstall`). The downloaded files are still staged (`.part`)
+   * at this point: a discarded install only loses those, and nothing already
+   * on disk is touched. They are published (renamed into place) only once the
+   * install is kept. An install that already exists is always kept. Returns
+   * whether it was kept.
+   */
+  function commitInstall(
+    job: DownloadJob,
+    install: ManifestInstall,
+    manifest: InstallManifest,
+    previous: ManifestInstall | undefined,
+    staged: StagedFile[],
+  ): boolean {
+    const origin = resolveOrigin(previous, origins.get(job.id));
+    if (origin) install.origin = origin;
+    if (!previous) {
+      const discard =
+        job.refresh === true || (origin !== undefined && opts.keepInstall !== undefined && !opts.keepInstall(install, manifest));
+      if (discard) {
+        discardStaged(staged);
+        return false;
+      }
+    }
+    if (abortControllers.get(job.id)?.signal.aborted) {
+      discardStaged(staged);
+      throw new Error('cancelled');
+    }
+    try {
+      publishStaged(staged);
+    } catch (e) {
+      discardStaged(staged);
+      throw e;
+    }
+    writeManifestAtomic(opts.manifestPath, upsertInstall(manifest, keepAutoUpdateChoice(manifest.installs, install)));
+    job.resultInstallId = install.id;
+    return true;
+  }
+
   async function runJob(job: DownloadJob): Promise<void> {
     const document = opts.catalog.get().document;
     const source = document?.sources.find((s) => s.id === job.catalogSourceId);
@@ -440,61 +707,70 @@ export function createDownloadEngine(opts: DownloadEngineOptions): DownloadEngin
     const subdir = subdirForType(source.type);
     const controller = abortControllers.get(job.id)!;
 
-    const staticFiles = source.files.filter((f): f is StaticCatalogFile => !isTemplateFile(f));
-    if (staticFiles.length === source.files.length) {
+    const allStaticFiles = source.files.filter((f): f is StaticCatalogFile => !isTemplateFile(f));
+    if (allStaticFiles.length === source.files.length) {
+      // A datum-separation source is installed one grid at a time (its files
+      // are per region, a user wants only the ones a water-level file needs).
+      const perFile = source.type === 'grib2-datum-separation';
+      // Re-checked here, not only when queued: the path is built from it below.
+      if (perFile) assertSafeFilename(selectors.get(job.id)?.filename);
+      const wanted = perFile ? allStaticFiles.find((f) => f.filename === selectors.get(job.id)?.filename) : undefined;
+      if (perFile && !wanted) throw new Error(`no file named "${selectors.get(job.id)?.filename}" in source "${source.id}"`);
+      const staticFiles = wanted ? [wanted] : allStaticFiles;
       // Static-file source: download every matching file (normally exactly
       // one, but a source could list several — e.g. a HARMONIC + .IDX pair).
       // A single sha256 is only meaningful when there's exactly one file.
       let sha256: string | undefined;
       const names: string[] = [];
+      const staged: StagedFile[] = [];
       let sizeBytes = 0;
-      for (const file of staticFiles) {
-        const url = resolveStaticUrl(file, opts.catalogUrl);
-        if (!url) throw new Error(`file "${file.filename}" has no url and none could be derived`);
-        // file.filename may itself carry a catalog-supplied region path
-        // (e.g. "regions/europe/netherlands.utcef") — always forward-slash
-        // joined here regardless of platform, same reasoning as regionDir
-        // below.
-        const relName = `${subdir}/${file.filename}`;
-        const target = path.join(opts.dataDir, relName);
-        // `total` is the SAME constant Content-Length on every chunk callback
-        // (see downloadOne) — only fold it into job.totalBytes once per file,
-        // or it inflates by (chunk count × file size) and the progress
-        // percentage stays near 0 until the download is already done.
-        let totalCounted = false;
-        const result = await downloadOne(
-          url,
-          target,
-          (delta, total) => {
-            job.bytes += delta;
-            if (total !== null && !totalCounted) {
-              job.totalBytes = (job.totalBytes ?? 0) + total;
-              totalCounted = true;
-            }
-            notify(job, true);
-          },
-          controller.signal,
-        );
-        if (file.sha256 && file.sha256 !== result.sha256) {
-          try {
-            fs.unlinkSync(target);
-          } catch {
-            /* best effort */
-          }
-          throw new Error(`sha256 mismatch for ${file.filename}: expected ${file.sha256}, got ${result.sha256}`);
+      try {
+        for (const file of staticFiles) {
+          const url = resolveStaticUrl(file, opts.catalogUrl);
+          if (!url) throw new Error(`file "${file.filename}" has no url and none could be derived`);
+          // file.filename may itself carry a catalog-supplied region path
+          // (e.g. "regions/europe/netherlands.utcef") — always forward-slash
+          // joined here regardless of platform, same reasoning as regionDir
+          // below.
+          // Separation grids get a per-source folder: two sources may ship the same filename.
+          const relName = perFile ? `${subdir}/${separationDirName(source.id)}/${file.filename}` : `${subdir}/${file.filename}`;
+          const target = prepareTarget(opts.dataDir, subdir, relName);
+          // `total` is the SAME constant Content-Length on every chunk callback
+          // (see downloadOne) — only fold it into job.totalBytes once per file,
+          // or it inflates by (chunk count × file size) and the progress
+          // percentage stays near 0 until the download is already done.
+          let totalCounted = false;
+          const result = await downloadOne(
+            url,
+            target,
+            (delta, total) => {
+              job.bytes += delta;
+              if (total !== null && !totalCounted) {
+                job.totalBytes = (job.totalBytes ?? 0) + total;
+                totalCounted = true;
+              }
+              notify(job, true);
+            },
+            controller.signal,
+            file.sha256,
+          );
+          // No integrity hash provided by the catalog for this file — skip
+          // verification rather than failing (covers the observed real-world
+          // catalog gap where some static utcef entries omit both url/sha256).
+          names.push(relName);
+          staged.push({ part: `${target}.part`, target });
+          sizeBytes += result.size;
+          // Record the hash only when there's exactly one file AND the catalog
+          // actually declared one to verify against — a locally-computed hash
+          // the catalog never asserted isn't a fact worth persisting.
+          if (staticFiles.length === 1 && file.sha256) sha256 = result.sha256;
         }
-        // No integrity hash provided by the catalog for this file — skip
-        // verification rather than failing (covers the observed real-world
-        // catalog gap where some static utcef entries omit both url/sha256).
-        names.push(relName);
-        sizeBytes += result.size;
-        // Record the hash only when there's exactly one file AND the catalog
-        // actually declared one to verify against — a locally-computed hash
-        // the catalog never asserted isn't a fact worth persisting.
-        if (staticFiles.length === 1 && file.sha256) sha256 = result.sha256;
+      } catch (e) {
+        discardStaged(staged);
+        throw e;
       }
       const install: ManifestInstall = {
-        id: source.id,
+        id: wanted ? `${source.id}:${wanted.filename}` : source.id,
         catalogSourceId: source.id,
         type: source.type,
         files: names,
@@ -502,9 +778,17 @@ export function createDownloadEngine(opts: DownloadEngineOptions): DownloadEngin
         size_bytes: sizeBytes,
         downloaded_at: new Date().toISOString(),
       };
+      // The file name is what the sha256 status compares against (a source holds one hash per file).
+      if (wanted) install.filename = wanted.filename;
       const manifest = readManifest(opts.manifestPath);
-      writeManifestAtomic(opts.manifestPath, upsertInstall(manifest, keepAutoUpdateChoice(manifest.installs, install)));
-      job.resultInstallId = install.id;
+      const previousStatic = manifest.installs.find((i) => i.id === install.id);
+      if (commitInstall(job, install, manifest, previousStatic, staged) && perFile && previousStatic) {
+        // A grid installed under an older layout: drop the superseded copy once the new one is in place.
+        for (const relName of previousStatic.files) {
+          if (names.includes(relName)) continue;
+          unlinkSuperseded(opts.dataDir, relName);
+        }
+      }
       return;
     }
 
@@ -569,23 +853,31 @@ export function createDownloadEngine(opts: DownloadEngineOptions): DownloadEngin
     // the manifest's `files` entry, which must match listDataFilesRecursive's
     // forward-slash-joined keys (used to restrict per-dataset lookups to
     // this install's own files) on every platform, not just POSIX.
-    const regionDir = templateFile.region_id.replace(/[^A-Za-z0-9._-]+/g, '-');
+    let regionDir = templateFile.region_id.replace(/[^A-Za-z0-9._-]+/g, '-');
+    // `waterlevel/datum/` belongs to the separation grids: a region of that name must not share it.
+    if (source.type === 'grib2-waterlevel' && regionDir.toLowerCase() === 'datum') regionDir = 'datum-region';
 
     let chosen: { ymd: string; hh: string; iso: string } | null = null;
     let names: string[] = [];
+    let staged: StagedFile[] = [];
     let sizeBytes = 0;
     let lastNotFoundError: unknown = null;
     for (const candidate of cycleCandidates) {
       names = [];
+      staged = [];
       sizeBytes = 0;
       job.bytes = 0;
       job.totalBytes = null;
       try {
+        const seenUrls = new Set<string>();
         for (const hour of templateFile.forecast_hours) {
           const url = fillTemplate(templateFile.url_template, candidate.ymd, candidate.hh, hour);
+          // A template without an hour placeholder expands to one URL: fetch it once.
+          if (seenUrls.has(url)) continue;
+          seenUrls.add(url);
           const filename = `${source.id}_${regionTag}_${candidate.ymd}${candidate.hh}_f${pad3(hour)}${path.extname(new URL(url).pathname) || '.grb2'}`;
           const relName = `${subdir}/${regionDir}/${filename}`;
-          const target = path.join(opts.dataDir, relName);
+          const target = prepareTarget(opts.dataDir, subdir, relName);
           // Same fix as the static-file branch above: `total` repeats on every
           // chunk, only count it once per forecast-hour file.
           let totalCounted = false;
@@ -603,18 +895,13 @@ export function createDownloadEngine(opts: DownloadEngineOptions): DownloadEngin
             controller.signal,
           );
           names.push(relName);
+          staged.push({ part: `${target}.part`, target });
           sizeBytes += result.size;
         }
         chosen = candidate;
         break;
       } catch (e) {
-        for (const relName of names) {
-          try {
-            fs.unlinkSync(path.join(opts.dataDir, relName));
-          } catch {
-            /* best effort */
-          }
-        }
+        discardStaged(staged);
         if (!isFileNotFoundError(e)) throw e;
         lastNotFoundError = e;
         // else: this cycle genuinely isn't published for this file yet — try the next-older candidate.
@@ -635,7 +922,7 @@ export function createDownloadEngine(opts: DownloadEngineOptions): DownloadEngin
       // BSH's +24h/+48h/+72h forecast-day files, all "forecast") and need
       // `variant` in the id as well, or downloading day+1 then day+2 would
       // silently overwrite each other's manifest entry.
-      id: `${source.id}:${templateFile.region_id}:${templateFile.type}${templateFile.variant ? `:${templateFile.variant}` : ''}`,
+      id: templateInstallId(source.id, templateFile),
       catalogSourceId: source.id,
       type: source.type,
       files: names,
@@ -646,6 +933,9 @@ export function createDownloadEngine(opts: DownloadEngineOptions): DownloadEngin
       fileType: templateFile.type,
       variant: templateFile.variant,
     };
+    if (source.type === 'grib2-waterlevel' && source.currents_source_id && templateFile.currents_region_id) {
+      install.currentsLink = { sourceId: source.currents_source_id, regionId: templateFile.currents_region_id };
+    }
     const manifest = readManifest(opts.manifestPath);
     // Capture the install this one is about to replace (same id — same
     // source/region/type/variant, just a different cycle) BEFORE upserting,
@@ -656,17 +946,12 @@ export function createDownloadEngine(opts: DownloadEngineOptions): DownloadEngin
     // as an orphan (`orphan:grib:...`) the user had to notice and delete by
     // hand.
     const previousInstall = manifest.installs.find((i) => i.id === install.id);
-    writeManifestAtomic(opts.manifestPath, upsertInstall(manifest, keepAutoUpdateChoice(manifest.installs, install)));
-    job.resultInstallId = install.id;
+    if (!commitInstall(job, install, manifest, previousInstall, staged)) return;
 
     if (previousInstall) {
       for (const relName of previousInstall.files) {
         if (names.includes(relName)) continue; // same cycle re-requested — this path is the file we just (re)wrote, not a stale one
-        try {
-          fs.unlinkSync(path.join(opts.dataDir, relName));
-        } catch {
-          /* best effort — already gone, or a permissions issue; not fatal */
-        }
+        unlinkSuperseded(opts.dataDir, relName);
       }
     }
   }
@@ -682,16 +967,23 @@ export function createDownloadEngine(opts: DownloadEngineOptions): DownloadEngin
         job.state = 'active';
         job.startedAt = new Date().toISOString();
         notify(job);
+        const controller = abortControllers.get(id);
         try {
           await runJob(job);
-          job.state = 'done';
+          if (controller?.signal.aborted) {
+            job.state = 'error';
+            job.error = 'cancelled';
+          } else {
+            job.state = 'done';
+          }
         } catch (e) {
           job.state = 'error';
-          job.error = e instanceof Error ? e.message : String(e);
+          job.error = controller?.signal.aborted ? 'cancelled' : e instanceof Error ? e.message : String(e);
         } finally {
           job.finishedAt = new Date().toISOString();
           abortControllers.delete(id);
           selectors.delete(id);
+          origins.delete(id);
           notify(job);
         }
       }
@@ -704,7 +996,7 @@ export function createDownloadEngine(opts: DownloadEngineOptions): DownloadEngin
   }
 
   return {
-    start(sourceId: string, fileSelector?: FileSelector): DownloadJob {
+    start(sourceId: string, fileSelector?: FileSelector, options?: { origin?: InstallOrigin; refresh?: boolean }): DownloadJob {
       const document = opts.catalog.get().document;
       const source = document?.sources.find((s) => s.id === sourceId);
       if (!source) throw new Error(`unknown catalog source: ${sourceId}`);
@@ -712,9 +1004,13 @@ export function createDownloadEngine(opts: DownloadEngineOptions): DownloadEngin
 
       const id = crypto.randomUUID();
       const job: DownloadJob = { id, catalogSourceId: sourceId, state: 'queued', bytes: 0, totalBytes: null };
+      job.sourceType = source.type;
+      if (options?.origin) job.origin = options.origin;
+      if (options?.refresh) job.refresh = true;
       jobs.set(id, job);
       abortControllers.set(id, new AbortController());
       selectors.set(id, fileSelector);
+      origins.set(id, options?.origin);
       queue.push(id);
       processQueue();
       return job;
@@ -745,14 +1041,21 @@ export function createDownloadEngine(opts: DownloadEngineOptions): DownloadEngin
     cancel(id: string): void {
       abortControllers.get(id)?.abort();
       const idx = queue.indexOf(id);
-      if (idx >= 0) queue.splice(idx, 1);
-      const job = jobs.get(id);
-      if (job && (job.state === 'queued' || job.state === 'active')) {
-        job.state = 'error';
-        job.error = 'cancelled';
-        job.finishedAt = new Date().toISOString();
-        notify(job);
+      if (idx >= 0) {
+        queue.splice(idx, 1);
+        // Never reached processQueue's cleanup: drop its per-job state and emit terminal event here.
+        abortControllers.delete(id);
+        selectors.delete(id);
+        origins.delete(id);
+        const job = jobs.get(id);
+        if (job && job.state === 'queued') {
+          job.state = 'error';
+          job.error = 'cancelled';
+          job.finishedAt = new Date().toISOString();
+          notify(job);
+        }
       }
+      // For an active job, aborting the controller causes runJob/processQueue to clean up and emit the single terminal event.
     },
   };
 }
