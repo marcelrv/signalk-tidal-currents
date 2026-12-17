@@ -280,16 +280,16 @@ export function gridHasValueInBox(series: GridSeries, box: BboxWrap, stride = 1)
   const rows = rowIndexes(g, box, stride);
   if (rows.length === 0 || series.slots.length === 0) return false;
   const runs = columnRuns(g, box, stride);
-  // Candidate node indexes (stored row-major index), pre-filtered by the cell mask.
-  const cand: number[] = [];
-  for (const j of rows) for (const run of runs) for (const c of run) if (series.cellMask[j * g.ni + c.k] & 1) cand.push(j * g.ni + c.k);
-  if (cand.length === 0) return false;
+  const { cellMask } = series;
+  // Slot by slot, node by node: a node counts when its own u and v are both defined in the same slot (no node-sized list).
   for (const slot of series.slots) {
     const { u, v } = slot;
-    for (let n = 0; n < cand.length; n++) {
-      const idx = cand[n];
-      if (!Number.isNaN(u[idx]) && !Number.isNaN(v[idx])) return true;
-    }
+    for (const j of rows)
+      for (const run of runs)
+        for (const c of run) {
+          const idx = j * g.ni + c.k;
+          if ((cellMask[idx] & 1) !== 0 && !Number.isNaN(u[idx]) && !Number.isNaN(v[idx])) return true;
+        }
   }
   return false;
 }
