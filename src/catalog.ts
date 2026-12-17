@@ -8,6 +8,10 @@
  * document — it keeps serving the cached copy and reports the error
  * alongside it, so the manager UI can render "Last catalog sync: X ago"
  * even with no connectivity (PRD §5.5 / §9 airplane-mode acceptance test).
+ *
+ * The cache holds the VALIDATED (filtered) document, so it is stamped with
+ * the plugin version that wrote it: after an upgrade that accepts new source
+ * types, isStale() reports true once so the caller refreshes immediately.
  */
 
 import * as crypto from 'crypto';
@@ -32,14 +36,23 @@ export interface CatalogState {
 export interface CatalogClient {
   get(): CatalogState;
   refresh(): Promise<CatalogState>;
+  /**
+   * True when there is no successful fetch yet, the last one is older than
+   * staleAfterMs, or the cache was written by a different plugin version.
+   */
+  isStale(staleAfterMs: number, now?: number): boolean;
 }
 
 export interface CatalogClientOptions {
   url: string;
   cacheFile: string;
+  /** Running plugin version; a cache stamped with a different (or no) version counts as stale. */
+  pluginVersion: string;
 }
 
 interface CacheFileShape {
+  /** Plugin version that wrote the cache; absent in caches written by older plugins. */
+  pluginVersion?: string;
   fetchedAt: string;
   document: CatalogDocument;
 }
@@ -50,18 +63,22 @@ function writeAtomic(file: string, contents: string): void {
   fs.renameSync(tmp, file);
 }
 
-function loadCachedCatalog(cacheFile: string): { document: CatalogDocument; fetchedAt: string } | null {
+function loadCachedCatalog(cacheFile: string): { document: CatalogDocument; fetchedAt: string; pluginVersion?: string } | null {
   try {
     const raw = JSON.parse(fs.readFileSync(cacheFile, 'utf8')) as CacheFileShape;
     if (!raw || typeof raw.fetchedAt !== 'string' || !raw.document) return null;
-    return { document: raw.document, fetchedAt: raw.fetchedAt };
+    return {
+      document: raw.document,
+      fetchedAt: raw.fetchedAt,
+      pluginVersion: typeof raw.pluginVersion === 'string' ? raw.pluginVersion : undefined,
+    };
   } catch {
     return null;
   }
 }
 
-function writeCachedCatalogAtomic(cacheFile: string, document: CatalogDocument, fetchedAt: string): void {
-  const shape: CacheFileShape = { fetchedAt, document };
+function writeCachedCatalogAtomic(cacheFile: string, document: CatalogDocument, fetchedAt: string, pluginVersion: string): void {
+  const shape: CacheFileShape = { pluginVersion, fetchedAt, document };
   writeAtomic(cacheFile, JSON.stringify(shape, null, 2));
 }
 
@@ -71,9 +88,16 @@ export function createCatalogClient(opts: CatalogClientOptions): CatalogClient {
     ? { status: 'cached', document: cached.document, fetchedAt: cached.fetchedAt, error: null, sourceUrl: opts.url, warnings: [] }
     : { status: 'empty', document: null, fetchedAt: null, error: null, sourceUrl: opts.url, warnings: [] };
 
+  let cachedPluginVersion: string | undefined = cached?.pluginVersion;
+
   return {
     get(): CatalogState {
       return state;
+    },
+    isStale(staleAfterMs: number, now: number = Date.now()): boolean {
+      if (!state.fetchedAt || cachedPluginVersion !== opts.pluginVersion) return true;
+      const age = now - Date.parse(state.fetchedAt);
+      return Number.isNaN(age) || age > staleAfterMs; // unparsable fetchedAt counts as stale
     },
     async refresh(): Promise<CatalogState> {
       try {
@@ -82,7 +106,8 @@ export function createCatalogClient(opts: CatalogClientOptions): CatalogClient {
         const raw = await resp.json();
         const { document, warnings } = validateCatalogDocument(raw);
         const fetchedAt = new Date().toISOString();
-        writeCachedCatalogAtomic(opts.cacheFile, document, fetchedAt);
+        writeCachedCatalogAtomic(opts.cacheFile, document, fetchedAt, opts.pluginVersion);
+        cachedPluginVersion = opts.pluginVersion;
         state = { status: 'cached', document, fetchedAt, error: null, sourceUrl: opts.url, warnings };
       } catch (e) {
         // Keep serving the previous document (if any) — never null it out on

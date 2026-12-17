@@ -21,6 +21,7 @@
  *    station and position timelines, and a point vector lookup.
  */
 
+import { createRequire } from 'module';
 import * as fs from 'fs';
 import * as path from 'path';
 
@@ -49,6 +50,8 @@ import { UTCEF_EXT_RE, createUtcefSource, listDataFilesRecursive } from './utcef
 import { WATERLEVEL_DIR } from './waterLevelDatum.js';
 
 const PLUGIN_ID = 'signalk-tidal-currents';
+// dist/index.js -> ../package.json (package.json is always shipped by npm).
+const PLUGIN_VERSION: string = createRequire(import.meta.url)('../package.json').version;
 const DEG2RAD = Math.PI / 180;
 
 /** Inferred default catalog hosting URL — the signalk-router-data repo that actually generates and commits it weekly. The spec itself names no canonical URL, so this is a configurable default, not a hardcoded requirement. */
@@ -173,6 +176,7 @@ function pluginConstructor(app: any) {
     catalog: {
       get: () => ({ status: 'empty', document: null, fetchedAt: null, error: 'plugin not started', sourceUrl: '', warnings: [] }),
       refresh: async () => mgr.catalog.get(),
+      isStale: () => false,
     },
     downloads: {
       start: () => {
@@ -335,6 +339,7 @@ function pluginConstructor(app: any) {
       const catalogClient = createCatalogClient({
         url: config.catalogUrl && config.catalogUrl.trim() !== '' ? config.catalogUrl : DEFAULT_CATALOG_URL,
         cacheFile: path.join(dataDir, 'catalog-cache.json'),
+        pluginVersion: PLUGIN_VERSION,
       });
       const manifestPath = path.join(dataDir, 'install-manifest.json');
       const downloadEngine = createDownloadEngine({
@@ -473,13 +478,13 @@ function pluginConstructor(app: any) {
       };
 
       // Fire-and-forget: refresh the catalog if there's no cached copy yet,
-      // or the cached one is older than catalogRefreshHours. Never blocks
-      // start() — the webapp renders "Last catalog sync: X ago" from
-      // whatever's cached in the meantime (PRD §5.5 / §9 offline criterion).
-      const cached = catalogClient.get();
+      // the cached one is older than catalogRefreshHours, or it was written
+      // by a different plugin version (an upgrade may accept more source
+      // types). Never blocks start() — the webapp renders "Last catalog
+      // sync: X ago" from whatever's cached in the meantime (PRD §5.5 / §9
+      // offline criterion).
       const staleAfterMs = Math.max(1, config.catalogRefreshHours) * 3600_000;
-      const catalogIsStale = !cached.fetchedAt || Date.now() - Date.parse(cached.fetchedAt) > staleAfterMs;
-      if (catalogIsStale) {
+      if (catalogClient.isStale(staleAfterMs)) {
         catalogClient.refresh().catch((e) => {
           console.warn(`[${PLUGIN_ID}] catalog refresh failed: ${e}`);
         });

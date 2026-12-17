@@ -41,7 +41,7 @@ function fakeCatalogClient(sources: CatalogSource[]): CatalogClient {
     sourceUrl: 'https://example.org/tide-current-index.json',
     warnings: [],
   };
-  return { get: () => state, refresh: async () => state };
+  return { get: () => state, refresh: async () => state, isStale: () => false };
 }
 
 function region() {
@@ -1297,7 +1297,7 @@ test('a successful re-download of the SAME region/type/variant at a NEW cycle de
         sourceUrl: 'https://x',
         warnings: [],
       };
-      const catalog: CatalogClient = { get: () => state, refresh: async () => state };
+      const catalog: CatalogClient = { get: () => state, refresh: async () => state, isStale: () => false };
 
       const engine = createDownloadEngine({ dataDir: root, manifestPath, catalog, catalogUrl: `${baseUrl}/tide-current-index.json` });
 

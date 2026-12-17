@@ -460,7 +460,7 @@ function validateWaterLevelSource(raw: any, warnings: string[]): CatalogSource |
 /**
  * Validates + sanitizes a raw fetched/cached JSON blob. Drops individually
  * malformed sources with a warning rather than rejecting the whole document;
- * rejects the WHOLE document only on a catalog_schema_version major mismatch
+ * rejects the WHOLE document on a missing/unparsable catalog_schema_version, a major mismatch or a non-array `sources`
  * (mirrors utcef.ts's per-file major-version rejection, applied catalog-wide
  * since there is only one document here, not many independent files).
  */
@@ -471,10 +471,16 @@ export function validateCatalogDocument(raw: unknown): { document: CatalogDocume
     throw new Error('catalog document is not a JSON object');
   }
   const major = parseMajor(doc.catalog_schema_version);
-  if (Number.isFinite(major) && major > SUPPORTED_CATALOG_SCHEMA_MAJOR) {
+  if (!Number.isFinite(major)) {
+    throw new Error(`catalog_schema_version ${JSON.stringify(doc.catalog_schema_version)} is missing or unparsable`);
+  }
+  if (major > SUPPORTED_CATALOG_SCHEMA_MAJOR) {
     throw new Error(`catalog_schema_version ${doc.catalog_schema_version} major ${major} > supported ${SUPPORTED_CATALOG_SCHEMA_MAJOR}`);
   }
-  const rawSources: any[] = Array.isArray(doc.sources) ? doc.sources : [];
+  if (!Array.isArray(doc.sources)) {
+    throw new Error('catalog document has no sources array');
+  }
+  const rawSources: any[] = doc.sources;
   const sources: CatalogSource[] = [];
   for (const s of rawSources) {
     const v = validateSource(s, warnings);
