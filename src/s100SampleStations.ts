@@ -157,9 +157,10 @@ export async function sampleS111Stations(state: ApiState, req: S100StationReques
     if (named) {
       if (named.type === 'grib2') throw new S100RequestError(`source '${source}' is a GRIB dataset: it is served as layout=grid`);
       if (named.type === 'utcef') utcefFilter = named.files;
-      else legacyOnly = true;
-    } else if (source === LEGACY_HARMONIC_ID) {
-      legacyOnly = true; // the legacy stations when the stack has no harmonic entry (the id `/coverage` lists)
+      else if (source === legacyHarmonicLabel(ctx.snapshot)) legacyOnly = true;
+      else throw new S100RequestError(`unknown source '${source}'`); // only the id `/coverage` lists names the legacy stations
+    } else if (source === LEGACY_HARMONIC_ID && source === legacyHarmonicLabel(ctx.snapshot)) {
+      legacyOnly = true; // the legacy stations when the stack has no harmonic entry or its first one has a reserved id
     } else if (source.startsWith('utcef:') && source.length > 6 && ctx.utcef?.currentStations.some((st) => st.file === source.slice(6))) {
       // An unstacked UTCEF file, as `/coverage` lists it: `utcef:<dataset-relative file>`.
       utcefFilter = new Set([source.slice(6)]);

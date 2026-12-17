@@ -1415,15 +1415,31 @@ test('coverage: every id /coverage returns is accepted as source= by its sampler
     /unknown source/,
     'the old spelling is gone',
   );
-  // With a stack that has a harmonic entry the legacy source is that entry's id, and the legacy constant still works.
+  // With a stack that has a harmonic entry the legacy source is that entry's id (the one /coverage lists) and nothing else.
   const stacked = stateOf({ legacy: true, stack: [{ id: 'H', type: 'harmonic', files: [] }] });
-  for (const src of ['H', LEGACY_HARMONIC_ID]) {
-    const d = await sampleS111Stations(stacked, { box: box('5,53,5.5,53.5'), ...win, source: src });
-    assert.deepEqual(
-      d.instances.map((i) => i.datasetId),
-      [src],
-    );
-  }
+  const d = await sampleS111Stations(stacked, { box: box('5,53,5.5,53.5'), ...win, source: 'H' });
+  assert.deepEqual(
+    d.instances.map((i) => i.datasetId),
+    ['H'],
+  );
+  await assert.rejects(
+    sampleS111Stations(stacked, { box: box('5,53,5.5,53.5'), ...win, source: LEGACY_HARMONIC_ID }),
+    /unknown source/,
+    'legacy:harmonic is not listed when a non-reserved harmonic entry names the stations',
+  );
+  // A later harmonic entry never names them, so it is not accepted either.
+  const two = stateOf({
+    legacy: true,
+    stack: [
+      { id: 'H1', type: 'harmonic', files: [] },
+      { id: 'H2', type: 'harmonic', files: [] },
+    ],
+  });
+  await assert.rejects(
+    sampleS111Stations(two, { box: box('5,53,5.5,53.5'), ...win, source: 'H2' }),
+    /unknown source/,
+    'only the first harmonic entry is listed',
+  );
   const mergedLegacy = await sampleS111Stations(stateOf({ legacy: true }), { box: box('5,53,5.5,53.5'), ...win });
   assert.deepEqual(
     mergedLegacy.instances.map((i) => i.datasetId),
