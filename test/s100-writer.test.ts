@@ -839,6 +839,10 @@ test('no cost: importing dist/index.js loads neither s100Writer nor @dirkwa/s-10
   const seen = JSON.parse(out.split('\n').pop() as string) as string[];
   assert.ok(seen.length > 10, 'the probe saw the module graph');
   assert.ok(!seen.some((u) => /s100Writer/.test(u)), 's100Writer not loaded');
+  assert.ok(
+    !seen.some((u) => /gribwaterlevel|waterLevelStore|s100Coverage/.test(u)),
+    'water-level loader and coverage not loaded at startup',
+  );
   assert.ok(!seen.some((u) => /@dirkwa|h5wasm|wasmoon|xslt-processor/.test(u)), 'no writer package loaded');
 });
 
