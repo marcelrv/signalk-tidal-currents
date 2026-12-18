@@ -12,9 +12,16 @@
  * corners dropped and the weights renormalised, linear in time between the
  * bracketing slots with the same clamp slack at the range edges.
  *
- * NOT wired into plugin start: nothing here is loaded unless a caller asks
- * (the S-104 route), so users without S-104 pay nothing. There is no per-file
- * parse cache and no coverage mask yet; add them when the route needs them.
+ * Datum (8b): every FILE has its own vertical datum, taken from the manifest install that lists it, else from the
+ * `_wl_<tag>` of its name (router-data rule R1); neither, or the two disagreeing, = refused (never defaulted). A file
+ * the datum rule does not accept directly (model-native) is served through a separation grid of
+ * `waterlevel/datum/` (`level_to = level_from + separation`) when one with the same grid geometry exists; the
+ * converted values are written once, at load. A series never mixes datums: series are keyed by grid geometry AND
+ * served datum. Nothing under `waterlevel/datum/` is ever read as water level.
+ *
+ * NOT wired into plugin start: nothing here is loaded unless a caller asks (`waterLevelStore.ts`, behind the
+ * lazy holder of `waterLevelHolder.ts`), so users without S-104 pay nothing. There is no per-file parse cache and no
+ * coverage mask yet; add them when the route needs them.
  */
 
 import * as fs from 'fs';
@@ -22,15 +29,29 @@ import * as path from 'path';
 
 import { Grib2Field, Grib2Grid, isUsableWaterLevelField, isWaterLevelField, parseGrib2, sampleGrid } from './grib2.js';
 import { GRIB_EXT_RE, bracketIndex, sameGrid } from './gribcurrents.js';
+import type { ManifestInstall } from './manifest.js';
 import { listDataFilesRecursive } from './utcef.js';
+import {
+  ConversionCandidate,
+  ServedDatum,
+  WATERLEVEL_DIR,
+  WATER_LEVEL_FILE_TAGS,
+  resolveServedDatum,
+  unknownServedDatum,
+} from './waterLevelDatum.js';
+
+/** What a level is served as: the file's datum, or the datum reached through the separation grid (its path under `waterlevel/`). */
+export type LevelDatum = ServedDatum<string>;
 
 /** One valid time of water level on one grid. */
 export interface LevelSlot {
   time: number; // ms epoch (valid time)
   grid: Grib2Grid;
-  /** Metres, row-major (j*ni + i), south to north / west to east. NaN = missing. */
-  values: Float64Array;
+  /** Metres, row-major (j*ni + i), south to north / west to east. NaN = missing. Already converted to the served datum. */
+  values: Float32Array;
   file: string;
+  /** The datum of `values` and whether S-104 may serve it. */
+  datum: LevelDatum;
   /** Model cycle (analysis/reference time) the field belongs to, ms epoch. */
   refTime: number;
 }
@@ -38,6 +59,8 @@ export interface LevelSlot {
 /** All the slots of ONE grid geometry, deduped per valid time (newest refTime, then later file name). */
 export interface LevelSeries {
   grid: Grib2Grid;
+  /** The one served datum of every slot of the series. */
+  datum: LevelDatum;
   /** Files contributing slots to this grid, sorted. */
   files: string[];
   /** Deduped per valid time, sorted by time. */
@@ -50,41 +73,63 @@ export interface WaterLevelData {
   files: string[];
   /** One entry per distinct grid geometry, finest resolution first (ties by file name). */
   series: LevelSeries[];
+  /** Separation grids (paths under `dir`) that were applied. */
+  datumGrids: string[];
   /** Reasons for anything skipped during parsing. */
   warnings: string[];
 }
 
-/** Water-level slots of one decoded file (fields of other kinds are ignored; the surface only, see isUsableWaterLevelField). */
-function buildLevelSlots(fields: Grib2Field[], file: string): LevelSlot[] {
-  const byKey: LevelSlot[] = [];
+/** The eligible series of one S-100 vertical datum code (what one S-104 file holds). */
+export interface WaterLevelGroup {
+  verticalDatum: number;
+  series: LevelSeries[];
+}
+
+/** One decoded water-level field, before its datum is settled. */
+interface RawLevel {
+  time: number;
+  grid: Grib2Grid;
+  values: Float64Array;
+  refTime: number;
+}
+
+/** Water-level fields of one decoded file (fields of other kinds are ignored; the surface only, see isUsableWaterLevelField). */
+function rawLevels(fields: Grib2Field[]): RawLevel[] {
+  const byKey: RawLevel[] = [];
   for (const f of fields) {
     if (!isUsableWaterLevelField(f)) continue;
     // Within one file, the same (time, grid, cycle) twice: the later message wins.
     const i = byKey.findIndex((s) => s.time === f.validTime && s.refTime === f.refTime && sameGrid(s.grid, f.grid));
-    const slot: LevelSlot = { time: f.validTime, grid: f.grid, values: f.values, file, refTime: f.refTime };
+    const slot: RawLevel = { time: f.validTime, grid: f.grid, values: f.values, refTime: f.refTime };
     if (i >= 0) byKey[i] = slot;
     else byKey.push(slot);
   }
   return byKey.sort((a, b) => a.time - b.time);
 }
 
-function makeLevelSeries(grid: Grib2Grid, raw: LevelSlot[]): LevelSeries {
+/** Identity of a served datum: series never mix two of them. */
+function datumKey(d: LevelDatum): string {
+  return JSON.stringify([d.fileDatum, d.method, d.servedDatum, d.eligible, d.reason ?? null, d.via?.grid ?? null]);
+}
+
+function makeLevelSeries(grid: Grib2Grid, datum: LevelDatum, raw: LevelSlot[]): LevelSeries {
   const ranked = raw.slice().sort((a, b) => a.time - b.time || b.refTime - a.refTime || (a.file < b.file ? 1 : a.file > b.file ? -1 : 0));
   const slots: LevelSlot[] = [];
   for (const s of ranked) if (slots.length === 0 || slots[slots.length - 1].time !== s.time) slots.push(s);
-  return { grid, files: [...new Set(raw.map((s) => s.file))].sort(), slots };
+  return { grid, datum, files: [...new Set(raw.map((s) => s.file))].sort(), slots };
 }
 
-/** Group slots by grid geometry into series (one slot per valid time), finest resolution first, then by first file name. */
+/** Group slots by grid geometry AND served datum into series (one slot per valid time), finest resolution first, then by first file name. */
 export function buildLevelSeries(all: LevelSlot[]): LevelSeries[] {
-  const groups: Array<{ grid: Grib2Grid; raw: LevelSlot[] }> = [];
+  const groups: Array<{ grid: Grib2Grid; datum: LevelDatum; key: string; raw: LevelSlot[] }> = [];
   for (const s of all) {
-    let g = groups.find((x) => sameGrid(x.grid, s.grid));
-    if (!g) groups.push((g = { grid: s.grid, raw: [] }));
+    const key = datumKey(s.datum);
+    let g = groups.find((x) => x.key === key && sameGrid(x.grid, s.grid));
+    if (!g) groups.push((g = { grid: s.grid, datum: s.datum, key, raw: [] }));
     g.raw.push(s);
   }
   return groups
-    .map(({ grid, raw }) => makeLevelSeries(grid, raw))
+    .map(({ grid, datum, raw }) => makeLevelSeries(grid, datum, raw))
     .sort((a, b) => {
       const ra = Math.abs(a.grid.di * a.grid.dj);
       const rb = Math.abs(b.grid.di * b.grid.dj);
@@ -93,40 +138,234 @@ export function buildLevelSeries(all: LevelSlot[]): LevelSeries[] {
 }
 
 /**
- * Parse every GRIB2 file in a directory (recursively) for water-level fields.
- * Files without any water-level field are skipped silently unless the parser
- * skipped messages in them (they are current files); a file with water-level fields but none usable, and an undecodable
- * file, add a warning. Null when the directory is absent or holds
- * no GRIB file or no water-level field.
+ * The eligible series grouped by S-100 vertical datum, one group per code, ordered by the first series of each: what
+ * one S-104 file per datum is built from (8c). Series that are not eligible are in no group.
  */
-export function loadWaterLevelDir(dir: string): WaterLevelData | null {
+export function waterLevelGroups(data: WaterLevelData): WaterLevelGroup[] {
+  const groups = new Map<number, WaterLevelGroup>();
+  for (const s of data.series) {
+    const code = s.datum.s100VerticalDatum;
+    if (!s.datum.eligible || code === null) continue;
+    const g = groups.get(code);
+    if (g) g.series.push(s);
+    else groups.set(code, { verticalDatum: code, series: [s] });
+  }
+  return [...groups.values()];
+}
+
+// ── Datum of a file ──
+
+/** Tag in a file name -> catalog datum (router-data rule R1 / WATER_LEVEL_FILE_TAGS, inverted). */
+const TAG_DATUMS: ReadonlyMap<string, string> = new Map(Object.entries(WATER_LEVEL_FILE_TAGS).map(([datum, tag]) => [tag, datum]));
+
+/** The last `_wl_<tag>` of a file name (followed by `_` or `.`); `region` only when the name is exactly `<region>_wl_<tag>.<ext>`. */
+function parseWaterLevelName(file: string): { tag: string; region?: string } | null {
+  const base = file.slice(file.lastIndexOf('/') + 1);
+  let last: RegExpExecArray | null = null;
+  const re = /_wl_([A-Za-z0-9]+)(?=[_.])/g;
+  for (let m = re.exec(base); m !== null; m = re.exec(base)) last = m;
+  if (!last) return null;
+  const rest = base.slice(last.index + last[0].length);
+  return { tag: last[1], ...(last.index > 0 && /^\.[^._]+$/.test(rest) ? { region: base.slice(0, last.index) } : {}) };
+}
+
+interface FileDatum {
+  datum: string | null;
+  method: string | null;
+  region: string | null;
+  /** Set when the datum is refused: the file is loaded (reported) but never eligible. */
+  refused?: string;
+}
+
+/** The datum of one water-level file: manifest install first, else the R1 tag. Disagreeing or unknown = refused. */
+function fileDatumOf(file: string, install: ManifestInstall | undefined): FileDatum {
+  const named = parseWaterLevelName(file);
+  const tagDatum = named ? TAG_DATUMS.get(named.tag) : undefined;
+  const fromManifest = install?.verticalDatum || undefined;
+  const base = { method: install?.datumMethod || null, region: install?.regionId ?? named?.region ?? null };
+  if (named && tagDatum === undefined)
+    return {
+      ...base,
+      datum: null,
+      refused: `unknown datum tag '${named.tag}' in the file name${fromManifest ? ` (the manifest says '${fromManifest}')` : ''}`,
+    };
+  if (fromManifest && tagDatum && fromManifest !== tagDatum)
+    return {
+      ...base,
+      datum: null,
+      refused: `datum tag '${named!.tag}' in the file name disagrees with the manifest datum '${fromManifest}'`,
+    };
+  const datum = fromManifest ?? tagDatum ?? null;
+  if (datum === null)
+    return { ...base, datum: null, refused: 'vertical datum unknown (no manifest entry and no _wl_<tag> in the file name)' };
+  return { ...base, datum };
+}
+
+// ── Separation grids ──
+
+interface SeparationFile {
+  /** Path under the water-level directory (`datum/<source dir>/<catalog filename>`). */
+  rel: string;
+  fromDatum: string;
+  toDatum: string;
+  regionId: string | null;
+  method: string | null;
+  installId: string | null;
+}
+
+/** `<region_id>_sep_<fromTag>_<toTag>_<12 hex>.grb2` (catalog rule for separation grids). */
+const SEPARATION_NAME_RE = /^(.+)_sep_([A-Za-z0-9]+)_([A-Za-z0-9]+)_[0-9a-f]{12}\.[^.]+$/;
+
+/** Metadata of one grid file under `datum/`: the manifest install first, else its name; null = cannot tell (ignored). */
+function separationFileOf(rel: string, install: ManifestInstall | undefined): SeparationFile | null {
+  const m = SEPARATION_NAME_RE.exec(rel.slice(rel.lastIndexOf('/') + 1));
+  const fromDatum = install?.fromDatum ?? (m ? TAG_DATUMS.get(m[2]) : undefined);
+  const toDatum = install?.toDatum ?? (m ? TAG_DATUMS.get(m[3]) : undefined);
+  if (!fromDatum || !toDatum) return null;
+  return {
+    rel,
+    fromDatum,
+    toDatum,
+    regionId: install?.regionId ?? m?.[1] ?? null,
+    method: install?.datumMethod ?? null,
+    installId: install?.id ?? null,
+  };
+}
+
+interface LoadedSeparation {
+  grid: Grib2Grid;
+  values: Float64Array;
+}
+
+export interface LoadWaterLevelOptions {
+  /** Manifest installs: the datum of a file, the metadata of a separation grid and the grid a water-level install prefers (`datumDeps`). */
+  installs?: readonly ManifestInstall[];
+  /** File reader (default `fs.readFileSync`); lets a test count how often a grid is read. */
+  readFile?: (absPath: string) => Buffer;
+}
+
+/** The first dir segment `datum` (any case) marks the separation grids: never water level. */
+function isDatumPath(rel: string): boolean {
+  return rel.split('/')[0].toLowerCase() === 'datum';
+}
+
+/**
+ * Parse every GRIB2 file in a directory (recursively) for water-level fields, settle each file's datum and apply the
+ * separation grids where a file needs one. Files without any water-level field are skipped silently unless the parser
+ * skipped messages in them (they are current files); a file with water-level fields but none usable, and an undecodable
+ * file, add a warning. Everything under `datum/` is separation-grid input, never water level. Null when the directory
+ * is absent or holds no GRIB file or no water-level field.
+ *
+ * Each separation grid is parsed at most once per call, however many files and slots use it.
+ */
+export function loadWaterLevelDir(dir: string, opts: LoadWaterLevelOptions = {}): WaterLevelData | null {
   if (!fs.existsSync(dir)) return null;
+  const readFile = opts.readFile ?? ((p: string) => fs.readFileSync(p));
+  const installsByFile = new Map<string, ManifestInstall>();
+  for (const i of opts.installs ?? []) {
+    if (i.type !== 'grib2-waterlevel' && i.type !== 'grib2-datum-separation') continue;
+    for (const f of Array.isArray(i.files) ? i.files : []) {
+      // Manifest paths are relative to the Data Directory; `dir` is its `waterlevel/` folder.
+      const key = f.startsWith(`${WATERLEVEL_DIR}/`) ? f.slice(WATERLEVEL_DIR.length + 1) : f;
+      if (!installsByFile.has(key)) installsByFile.set(key, i);
+    }
+  }
   const entries = listDataFilesRecursive(dir, GRIB_EXT_RE);
   const warnings: string[] = [];
   const slots: LevelSlot[] = [];
   const files: string[] = [];
+
+  const separations: SeparationFile[] = [];
+  for (const rel of entries.filter(isDatumPath)) {
+    const sep = separationFileOf(rel, installsByFile.get(rel));
+    if (sep) separations.push(sep);
+    else warnings.push(`${rel}: separation grid whose datums cannot be told from the manifest or the file name — ignored`);
+  }
+  const loaded = new Map<string, LoadedSeparation | string>(); // string = why it could not be used
+  const loadSeparation = (sep: SeparationFile): LoadedSeparation | string => {
+    let r = loaded.get(sep.rel);
+    if (r === undefined) {
+      try {
+        const field = parseGrib2(readFile(path.join(dir, sep.rel))).fields.find(isUsableWaterLevelField);
+        r = field ? { grid: field.grid, values: field.values } : `separation grid ${sep.rel} has no usable field`;
+      } catch (e) {
+        r = `separation grid ${sep.rel} could not be read: ${e instanceof Error ? e.message : String(e)}`;
+      }
+      if (typeof r === 'string') warnings.push(`${sep.rel}: ${r.replace(`separation grid ${sep.rel} `, '')}`);
+      loaded.set(sep.rel, r);
+    }
+    return r;
+  };
+  const applied = new Set<string>();
+
+  /** The served datum of one file's level on one grid, and the separation values to add. */
+  const servedOn = (fd: FileDatum, install: ManifestInstall | undefined, grid: Grib2Grid): { datum: LevelDatum; sep?: Float64Array } => {
+    if (fd.refused !== undefined) return { datum: unknownServedDatum(fd.refused) };
+    const direct = resolveServedDatum(fd.datum, fd.method);
+    if (direct.eligible || fd.datum === null) return { datum: direct };
+    const usable: Array<ConversionCandidate<string> & { sep: SeparationFile; values: Float64Array }> = [];
+    const unusable: Array<ConversionCandidate<string>> = [];
+    for (const sep of separations) {
+      if (sep.fromDatum !== fd.datum) continue;
+      if (fd.region !== null && sep.regionId !== null && fd.region !== sep.regionId) continue;
+      const bad = (unusableReason: string) => unusable.push({ toDatum: sep.toDatum, method: sep.method, grid: sep.rel, unusableReason });
+      const l = loadSeparation(sep);
+      if (typeof l === 'string') bad(l);
+      else if (!sameGrid(l.grid, grid)) bad('separation grid does not match the water-level grid');
+      else if (!sep.method) bad(`separation grid ${sep.rel} has no datum_method (only the manifest records it)`);
+      else usable.push({ toDatum: sep.toDatum, method: sep.method, grid: sep.rel, sep, values: l.values });
+    }
+    // Several usable grids for one target datum: the one the install lists in `datumDeps`, else the lexically last name.
+    const deps = install?.datumDeps ?? [];
+    const best = new Map<string, (typeof usable)[number]>();
+    for (const c of usable) {
+      const cur = best.get(c.toDatum);
+      const rank = (x: typeof c) => (x.sep.installId !== null && deps.includes(x.sep.installId) ? 1 : 0);
+      if (!cur || rank(c) > rank(cur) || (rank(c) === rank(cur) && c.grid > cur.grid)) best.set(c.toDatum, c);
+    }
+    const candidates: Array<ConversionCandidate<string>> = [...best.values(), ...unusable.filter((u) => !best.has(u.toDatum))];
+    const served = resolveServedDatum(fd.datum, fd.method, candidates);
+    const used = served.via ? best.get(served.via.toDatum) : undefined;
+    if (used) applied.add(used.grid);
+    return { datum: served, sep: used?.values };
+  };
+
   for (const name of entries) {
+    if (isDatumPath(name)) continue;
     try {
-      const { fields, skipped } = parseGrib2(fs.readFileSync(path.join(dir, name)));
+      const { fields, skipped } = parseGrib2(readFile(path.join(dir, name)));
       const isLevel = fields.some(isWaterLevelField);
       // A file that yields no water-level field keeps the skipped messages only when it yields nothing at all (an
       // undecodable file) or they are truncation reasons; a current file's other skips are the current loader's to report.
       for (const s of skipped) if (isLevel || fields.length === 0 || /truncated/.test(s)) warnings.push(`${name}: ${s}`);
       if (!isLevel && fields.length === 0 && skipped.length === 0) warnings.push(`${name}: no GRIB messages found (empty file)`);
       if (!isLevel) continue; // a current file: not ours
-      const fileSlots = buildLevelSlots(fields, name);
-      if (fileSlots.length === 0) {
+      const raw = rawLevels(fields);
+      if (raw.length === 0) {
         warnings.push(`${name}: no usable water-level fields (surface level, discipline 10, category 3, parameter 1) found`);
         continue;
       }
-      slots.push(...fileSlots);
+      const install = installsByFile.get(name);
+      const fd = fileDatumOf(name, install);
+      if (fd.refused !== undefined) warnings.push(`${name}: ${fd.refused}`);
+      const perGrid: Array<{ grid: Grib2Grid; datum: LevelDatum; sep?: Float64Array }> = [];
+      for (const r of raw) {
+        let g = perGrid.find((x) => sameGrid(x.grid, r.grid));
+        if (!g) perGrid.push((g = { grid: r.grid, ...servedOn(fd, install, r.grid) }));
+        let values: Float32Array;
+        if (g.sep) {
+          values = new Float32Array(r.values.length);
+          for (let k = 0; k < values.length; k++) values[k] = r.values[k] + g.sep[k]; // NaN on either side stays NaN
+        } else values = new Float32Array(r.values);
+        slots.push({ time: r.time, grid: r.grid, values, file: name, datum: g.datum, refTime: r.refTime });
+      }
       files.push(name);
     } catch (e) {
       warnings.push(`${name}: ${e instanceof Error ? e.message : String(e)}`);
     }
   }
   if (slots.length === 0) return null;
-  return { dir, files, series: buildLevelSeries(slots), warnings };
+  return { dir, files, series: buildLevelSeries(slots), datumGrids: [...applied].sort(), warnings };
 }
 
 /** Is `timeMs` inside the series' slots (plus the clamp slack)? */

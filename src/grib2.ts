@@ -656,7 +656,7 @@ export function locateGridCell(grid: Grib2Grid, lat: number, lon: number, out?: 
  * remaining weights renormalized — returns null only when all contributing
  * corners are missing or the position is outside the grid.
  */
-export function sampleGrid(grid: Grib2Grid, values: Float64Array, lat: number, lon: number): number | null {
+export function sampleGrid(grid: Grib2Grid, values: Float64Array | Float32Array, lat: number, lon: number): number | null {
   const c = locateGridCell(grid, lat, lon);
   if (!c) return null;
   const { i0, i1, j0, j1, wx, wy } = c;
