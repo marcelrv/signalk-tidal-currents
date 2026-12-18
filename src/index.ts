@@ -1010,7 +1010,7 @@ const s100OpenApi = {
                   '`attachment; filename="S111_tidal-currents_<grid|stations>_<depth>_<source>_<hash>.h5"`. The name is DISTINCT per layout, depth, source, box, res / step and an EXPLICIT window, ' +
                   'so the files of one /coverage `files[]` split never share a name (the charts provider keys datasets by file name). ' +
                   'A defaulted `start` or `end` is left out of the name, so it stays the same from hour to hour and the provider replaces the dataset. ' +
-                  'The in-process answer carries the same name as `fileName`.',
+                  'The 304 and the 200 carry the same name; the in-process answer carries it as `fileName`.',
                 schema: { type: 'string' },
               },
               'Content-Type': { description: '`application/x-hdf5`.', schema: { type: 'string' } },

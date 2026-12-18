@@ -296,7 +296,8 @@ stepMs?, source?}, opts)` → `S111Data` with `layout: 'stations'` (4b): one
   start** (no cost for non-S-104 users); `loadWaterLevelDir` has no per-file
   cache; the `/s104` cell masks live in `s100SampleLevel.ts` (see there).
   `WaterLevelData.fileSigs` = `size:mtimeMs` (path under `waterlevel/` ->
-  signature, taken just before each read) of every water-level file AND every
+  signature, stat before AND after each read; a file replaced meanwhile is read once more, and if still unstable the signature is
+  `unstable:<sig>`, never a real one) of every water-level file AND every
   separation grid read: the `/coverage` source ETag / `lastUpdated`
   (`waterLevelSourceEtag`, `waterLevelSeriesMtime` in `s100Coverage.ts`, the ONE
   function `/coverage` and the `/s104` ETag share) use these, never a live stat.
@@ -512,7 +513,7 @@ chunks(), bytes(), destroy()}`; the body is consumed ONCE (a second consume reje
 - `src/s100S104.ts` — the pure pieces of `/s104`: `parseS104Query` (bbox, start, end, res, source, layout `grid` only,
   `verticalDatum` non-negative integer; `step` / `depth` are a 400), `s104Contributing(data, req, isCurrentSource?)`
   (ONE function for the 304 / HEAD shortcut, the file name and the job: merged = first group of `waterLevelGroups` with a
-  value in the box AND window, or the `verticalDatum` group; series = exactly the group's CONTRIBUTING series (a valued own node in the box and window, the group-choice predicate; only they shadow, so a chosen group always yields values); explicit =
+  value in the box AND window, or the `verticalDatum` group; series = exactly the group's CONTRIBUTING series (a valued own node in the box and window, the group-choice predicate; only they shadow, so a chosen group yields values unless the request is over budget, which answers 413); explicit =
   400 unknown / current source / not eligible (exactly `notEligibleReason`) / datum mismatch, 404 no value),
   `s104Etag` (weak `W/"s104-<20 hex>"`: `S104_SCHEMA`, versions, precision, budget, step cap, group code, order of groups
   and of the group's series, the request, the contributing ids, `waterLevelSourceEtag` of every EXAMINED series = the chosen group plus the groups ranked before it: a changed file can flip a non-contributor), `s104FileName`

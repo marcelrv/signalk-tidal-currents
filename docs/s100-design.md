@@ -440,7 +440,7 @@ so both answer identically by construction); apiVersion stays 1.
   and a non-null `waterLevelSeriesSample`); lower series are FILL there. A
   higher series that does not contribute (no node in a small harbour box, or
   all NaN there) never blanks a lower one, so the first contributor is never
-  shadowed and a chosen group always yields values (no ownership-dependent
+  shadowed and a chosen group yields values unless the request is over budget, which answers 413 (no ownership-dependent
   404 after the pre-check; 304 / HEAD agree with 200). Over budget the
   predicate answers true, but that request is a 413 anyway; a retried `res`
   suggestion is a new request with its own contributors. Computed once per range key from a lazy

@@ -92,6 +92,8 @@ export async function serveStreamRequest(
   // compresses, which pipeS100Stream's backpressure relies on.
   res.setHeader?.('Cache-Control', 'no-cache, no-transform');
   if (out.kind === 'notModified') {
+    // The 304 names the same file as the 200 (body stays empty).
+    res.setHeader?.('Content-Disposition', `attachment; filename="${out.fileName}"`);
     res.status(304);
     res.end?.();
     return;

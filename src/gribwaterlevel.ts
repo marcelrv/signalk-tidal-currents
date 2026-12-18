@@ -384,16 +384,32 @@ export function loadWaterLevelDir(dir: string, opts: LoadWaterLevelOptions = {})
   }
   const entries = listDataFilesRecursive(dir, GRIB_EXT_RE);
   const fileSigs = new Map<string, string>();
-  /** Reads a file of the folder and records its load signature (stat just before the read: a change during it shows at the next check). */
+  /**
+   * Reads a file of the folder and records its load signature. The signature must describe the bytes read: stat before AND
+   * after the read; a file replaced meanwhile is read once more. If it changes again the last bytes are still returned but
+   * the signature is `unstable:<sig>`, which never equals a real one (the ETag changes and the next stamp check reloads).
+   */
   const readRecorded = (rel: string): Buffer => {
     const abs = path.join(dir, rel);
-    try {
-      const st = fs.statSync(abs);
-      fileSigs.set(rel, `${st.size}:${st.mtimeMs}`);
-    } catch {
-      fileSigs.set(rel, 'gone');
+    const sigOf = (): string => {
+      try {
+        const st = fs.statSync(abs);
+        return `${st.size}:${st.mtimeMs}`;
+      } catch {
+        return 'gone';
+      }
+    };
+    let sig = sigOf();
+    let buf: Buffer = Buffer.alloc(0);
+    let stable = false;
+    for (let attempt = 0; attempt < 2 && !stable; attempt++) {
+      buf = readFile(abs);
+      const after = sigOf();
+      if (after === sig) stable = true;
+      else sig = after;
     }
-    return readFile(abs);
+    fileSigs.set(rel, stable ? sig : `unstable:${sig}`);
+    return buf;
   };
   const warnings: string[] = [];
   const slots: LevelSlot[] = [];

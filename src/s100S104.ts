@@ -122,7 +122,8 @@ export interface S104Contributing {
   /**
    * The series to sample, in group order: exactly the CONTRIBUTING ones (`levelHasValueInBoxWindow`: a valued own node in the
    * box and window, the same predicate that picked the group). Only they shadow lower ones, so the first is never shadowed and
-   * the group always yields values. Explicit source: that series alone.
+   * the group yields values unless the request is over budget (the budget shortcut counts an
+   * over-budget series as contributing without scanning; such a request answers 413). Explicit source: that series alone.
    */
   series: LevelSeries[];
   /**

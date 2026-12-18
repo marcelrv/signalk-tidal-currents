@@ -419,14 +419,14 @@ async function sampleLevel(req: S104SampleRequest, opts: S104SampleOptions, prob
     const higher = req.owned ? req.series.slice(0, plan.k) : [];
 
     // Per higher series: how each node of this plan relates to its cells (0 never has a value, 1 always, 2 depends on slot and time).
-    const stats: Array<Uint8Array | undefined> = [];
-    const statOf = async (j: number): Promise<Uint8Array> => {
+    // `null` = a higher grid that cannot contain any node of this plan: it owns nothing here (no array, no scan).
+    const stats: Array<Uint8Array | null | undefined> = [];
+    const statOf = async (j: number): Promise<Uint8Array | null> => {
       let st = stats[j];
-      if (st) return st;
-      st = new Uint8Array(nodes);
+      if (st !== undefined) return st;
       const h = higher[j];
-      // A higher grid that cannot contain any node of this plan owns nothing here: skip its mask and the node scan (all 0).
-      if (gridDisjointFromPlan(h.grid, lat(0), lat(plan.rows - 1), plan.lons)) return (stats[j] = st);
+      if (gridDisjointFromPlan(h.grid, lat(0), lat(plan.rows - 1), plan.lons)) return (stats[j] = null);
+      st = new Uint8Array(nodes);
       const mask = await runAsync(buildMask(h), turn);
       let work = 0;
       for (let r = 0; r < plan.rows; r++) {
@@ -458,6 +458,7 @@ async function sampleLevel(req: S104SampleRequest, opts: S104SampleOptions, prob
         const own = new Uint8Array(nodes).fill(OWN_YES);
         for (const j of inRange) {
           const st = await statOf(j);
+          if (!st) continue;
           for (let n = 0; n < nodes; n++) {
             if (st[n] === 1) own[n] = OWN_NO;
             else if (st[n] === 2 && own[n] === OWN_YES) own[n] = OWN_TD;
@@ -493,7 +494,7 @@ async function sampleLevel(req: S104SampleRequest, opts: S104SampleOptions, prob
           if (o === OWN_TD) {
             o = OWN_YES;
             for (const j of inRange) {
-              if (stats[j]![n] !== 2) continue;
+              if (stats[j]?.[n] !== 2) continue; // null = disjoint grid: owns nothing
               counters.recheckSamples++;
               if (waterLevelSeriesSample(higher[j], la, plan.lons[c], t) !== null) {
                 o = OWN_NO;
