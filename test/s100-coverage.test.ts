@@ -965,16 +965,18 @@ test('zero cost (static): index.ts, api.ts, currentsApi.ts and currentsS100Api.t
     const handler = file === 'api.ts' ? functionBodyRange(code, 'handleCoverage') : undefined;
     const s111Handlers = file === 'api.ts' ? ['handleS111', 's111InProcess'].map((n) => functionBodyRange(code, n)) : [];
     const s104Handlers = file === 'api.ts' ? ['handleS104', 's104InProcess'].map((n) => functionBodyRange(code, n)) : [];
+    const levelsHandlers = file === 'api.ts' ? [functionBodyRange(code, 's104LevelsInProcess')] : [];
     if (file === 'api.ts')
       assert.ok(
-        handler && s111Handlers.every(Boolean) && s104Handlers.every(Boolean),
-        'api.ts has the handleCoverage, handleS111, s111InProcess, handleS104 and s104InProcess functions',
+        handler && s111Handlers.every(Boolean) && s104Handlers.every(Boolean) && levelsHandlers.every(Boolean),
+        'api.ts has the handleCoverage, handleS111, s111InProcess, handleS104, s104InProcess and s104LevelsInProcess functions',
       );
     for (const m of dynMatches) {
       const spec = m[1];
       if (!S100_SPECIFIER.test(spec)) continue;
       if (handler && spec === './s100Coverage.js' && m.index! >= handler[0] && m.index! < handler[1]) continue;
       if (spec === './s100S111Route.js' && s111Handlers.some((h) => h && m.index! >= h[0] && m.index! < h[1])) continue;
+      if (spec === './s100S104Levels.js' && levelsHandlers.some((h) => h && m.index! >= h[0] && m.index! < h[1])) continue;
       if (spec === './s100S104Route.js' && s104Handlers.some((h) => h && m.index! >= h[0] && m.index! < h[1])) continue;
       offenders.push(`${file}: dynamic import of ${spec}`);
     }
@@ -984,6 +986,16 @@ test('zero cost (static): index.ts, api.ts, currentsApi.ts and currentsS100Api.t
   assert.match(fs.readFileSync(path.join(SRC, 'api.ts'), 'utf8'), /await import\('\.\/s100Coverage\.js'\)/);
   assert.match(fs.readFileSync(path.join(SRC, 'api.ts'), 'utf8'), /await import\('\.\/s100S111Route\.js'\)/);
   assert.match(fs.readFileSync(path.join(SRC, 'api.ts'), 'utf8'), /await import\('\.\/s100S104Route\.js'\)/);
+  assert.match(fs.readFileSync(path.join(SRC, 'api.ts'), 'utf8'), /await import\('\.\/s100S104Levels\.js'\)/);
+  // The levels module is a point query on the loaded data: it never imports the writer, queue, pool, generation or HTTP streaming code.
+  const levels = fs.readFileSync(path.join(SRC, 's100S104Levels.ts'), 'utf8').replace(/\/\*[\s\S]*?\*\//g, '');
+  assert.deepEqual(
+    [...levels.matchAll(/from\s*['"]([^'"]+)['"]/g)]
+      .map((m) => m[1])
+      .filter((spec) => /s100(Writer|Queue|Pool|Generation|Http|S104Route)/.test(spec)),
+    [],
+    's100S104Levels.ts imports no writer, queue, pool, generation, http or route module',
+  );
 });
 
 test(
@@ -1047,6 +1059,12 @@ mark('s104 http ' + s4.code);
 let inproc4 = 'none';
 try { await emitted.tidalCurrentsS100.s104({ west: 4.5, south: 52.5, east: 6, north: 54 }, { res: 0 }); } catch (e) { inproc4 = e.name + ' ' + e.status; }
 mark('s104 handle ' + inproc4);
+mark('levels begin');
+let inproc5 = 'none';
+try { await emitted.tidalCurrentsS100.s104Levels([], 'x', 'y'); } catch (e) { inproc5 = e.name + ' ' + e.status; }
+mark('levels handle ' + inproc5);
+const lv = await emitted.tidalCurrentsS100.s104Levels([[5.2, 53.2]], '2026-01-10T00:00:00Z', '2026-01-10T02:00:00Z');
+mark('levels none ' + lv.sources.length + ' ' + lv.points[0].source);
 plugin.stop();
 process.exit(0);
 `,
@@ -1124,6 +1142,21 @@ process.exit(0);
         s104Loads.some((u) => u.endsWith(`/${name}.js`)),
         `the first /s104 loads ${name}.js`,
       );
+    // s104Levels loads its own module (zero cost until called), also with no water level loaded: all-null 200.
+    const levelsBegin = at('levels begin');
+    assert.ok(levelsBegin > s104Begin, lines.join('\n'));
+    assert.equal(lines[at('levels handle')], 'MARK levels handle CurrentsApiError 400');
+    assert.equal(lines[at('levels none')], 'MARK levels none 0 null');
+    assert.ok(fs.existsSync(path.join(HERE, '..', 'dist', 's100S104Levels.js')), 'dist/s100S104Levels.js is the module name');
+    assert.deepEqual(
+      loads(0, levelsBegin).filter((u) => /\/s100S104Levels\.js$/.test(u)),
+      [],
+      'nothing loads the levels module before s104Levels() is called',
+    );
+    assert.ok(
+      loads(levelsBegin, lines.length).some((u) => /\/s100S104Levels\.js$/.test(u)),
+      'the first s104Levels() loads s100S104Levels.js',
+    );
     assert.deepEqual(
       everything.filter((u) => /node_modules\/@dirkwa\/|h5wasm/.test(u)),
       [],

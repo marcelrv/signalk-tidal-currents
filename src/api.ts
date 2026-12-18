@@ -26,7 +26,14 @@
 import { GribSource, GridSeries, gribLatticeWindow, gribSeriesDefinedAt, gribSummary } from './gribcurrents.js';
 import type { ChangeHub } from './changeEvents.js';
 import { CURRENTS_API_PROVIDER_ID } from './currentsApi.js';
-import type { S104InProcessOptions, S104InProcessResult, S111InProcessOptions, S111InProcessResult } from './currentsS100Api.js';
+import type {
+  S104InProcessOptions,
+  S104InProcessResult,
+  S104LevelsOptions,
+  S104LevelsResult,
+  S111InProcessOptions,
+  S111InProcessResult,
+} from './currentsS100Api.js';
 import type { WaterLevelHolder } from './waterLevelHolder.js';
 import { HarmonicsData, IdxStation } from './harmonics.js';
 import { DatasetRankEntry, SourceType } from './priority.js';
@@ -589,6 +596,19 @@ export async function s104InProcess(
 ): Promise<S104InProcessResult> {
   const { runS104InProcess } = await import('./s100S104Route.js');
   return runS104InProcess(state, bbox, opts, stillRunning);
+}
+
+/** The in-process `tidalCurrentsS100.s104Levels`: water levels at points as JSON, through the same lazy import (no writer, no queue). */
+export async function s104LevelsInProcess(
+  state: ApiState,
+  points: unknown,
+  start: unknown,
+  end: unknown,
+  opts: S104LevelsOptions,
+  stillRunning?: () => boolean,
+): Promise<S104LevelsResult> {
+  const { runS104Levels } = await import('./s100S104Levels.js');
+  return runS104Levels(state, points, start, end, opts, stillRunning);
 }
 
 /**

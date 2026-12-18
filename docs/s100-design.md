@@ -486,6 +486,36 @@ so both answer identically by construction); apiVersion stays 1.
 - Round trip through Dirk's reader (and GDAL/s100py in CI if cheap).
 - Benchmark gate (see "No cost for users who do not use S-100").
 
+## `s104Levels` (water levels at points, #35)
+
+`tidalCurrentsS100.s104Levels(points, start, end, { verticalDatum?, signal? })`
+answers a tide curve as JSON for up to 400 `[lon, lat]` points, with no file.
+It is a read of the loaded water-level data, not a generation: no writer, no
+queue, no pool, and the work is time-sliced so the event loop keeps running.
+
+- **Same rules as `/s104`.** One datum group for the whole answer (never mixed):
+  `verticalDatum`, else the first group (lat, mllw, msl) in which a point gets a
+  source. Inside it, a point is answered by ONE source: the first series whose
+  nearest valued corner of the point's cell has a value. A higher series that
+  has a value at that node and time owns it (`levelClaimedByHigher`), so the
+  heights equal what `/s104` writes at that node, `null` where it has FILL.
+- **Shape.** `points[]` in the order asked, each `{ at, node?, source, times,
+  heights }` (`node` = the grid node read, lon -180..180), and `sources[]` once
+  per source used with the `/coverage` fields (`servedDatum`, `via`,
+  `datumValidated`, `etag`). Heights are rounded as the file stores them
+  (0.01 m). No water level, or none on the asked datum, is a 200 with
+  `sources: []`.
+- **Cap.** More than 1000 distinct times over all points is a 413 with a
+  `suggestion.end` that was recomputed to fit; never a cut answer.
+- **ETag.** `s104l-<hex>` over the schema, plugin version, precision, the group
+  order, the `/coverage` ETag of every examined series, and the request. No
+  `If-None-Match`.
+- **Capabilities.** The handle's `capabilities` object (deep-frozen) announces
+  additive options and fields; `apiVersion` bumps only on a breaking change.
+
+Left for later: uncertainty terms (the field is reserved, never set), spread
+across sources, and per-region `datumValidated` (router-data#56, #60).
+
 ## Water-level downloads (8d)
 
 Goal: users who want S-104 water level opt in once, without selecting

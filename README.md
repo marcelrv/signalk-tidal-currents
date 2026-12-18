@@ -471,6 +471,19 @@ interface TidalCurrentsS100ApiV1 {
         destroy(): void;
       }
   >;
+  // Water levels at points as JSON (no file). Feature-detect: `handle.capabilities?.s104Levels`.
+  s104Levels(
+    points: [lon: number, lat: number][], // 1..400
+    start: string,
+    end: string,
+    opts?: { verticalDatum?: number; signal?: AbortSignal },
+  ): Promise<{
+    etag: string; // "s104l-..."
+    issued: string | null;
+    sources: { id: string; dataDynamicity: 5; s100VerticalDatum: number; servedDatum: string; via?: { toDatum: string; grid: string }; datumValidated: false; etag: string }[];
+    points: { at: [number, number]; node?: [number, number]; source: string | null; times: string[]; heights: (number | null)[] }[];
+  }>;
+  capabilities: { s104Levels: { opts: ['verticalDatum', 'signal']; fields: ['node', 'via', 'etag'] } };
   // Change events: one diff event per coalesced (500 ms) download / delete / priority change / reload.
   // Feature-detect: `typeof handle.onChange === 'function'` (older providers report apiVersion 1 without it).
   onChange(
@@ -543,6 +556,18 @@ interface TidalCurrentsS100ApiV1 {
   queue (one file at a time across both). An aborted `signal` rejects with an
   `AbortError` (not a `CurrentsApiError`) and ends an unfinished body with an
   `AbortError`.
+- `s104Levels(points, start, end, opts?)` answers water levels at points as
+  JSON, with no file: `points` are `[lon, lat]` (1 to 400), `start` / `end` ISO
+  8601 strings. It uses the same datum groups and ownership as `s104`: one
+  datum for the whole answer (`opts.verticalDatum`, else the first group that
+  serves a point), and per point one source, read at the nearest cell corner
+  that has a value. Each point returns `{ at, node, source, times, heights }`
+  (heights in metres above the datum, rounded to 0.01 m, `null` = no value);
+  `sources[]` describes each source used (`servedDatum`, `via`, `datumValidated`,
+  `etag`) and `etag` identifies the answer. No water level loaded gives a 200
+  with every point `source: null`. More than 1000 distinct times is a 413 with
+  a verified `suggestion.end`. `capabilities` on the handle lists optional
+  options and fields (`apiVersion` stays 1 for additions).
 - No cost for users who do not use S-100: the handle is a tiny object created
   with the plugin instance and emitted at start; the S-100 code loads on the
   first `coverage()` / `s111()` / `s104()` (or `/coverage`, `/s111`, `/s104`) call.

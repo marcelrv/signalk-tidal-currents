@@ -21,6 +21,8 @@
  * `onChange(listener)` registers on the change hub (src/changeEvents.ts, core: a Set and `notify`; the diff code,
  * src/s100Events.ts, loads on the first debounced run, i.e. only once somebody listens).
  * `s104(bbox, opts?)` is the same for the S-104 water-level file (`s104InProcess`, lazy import of src/s100S104Route.ts).
+ * `s104Levels(points, start, end, opts?)` answers water levels at points as JSON, no file (`s104LevelsInProcess`, lazy import of
+ * src/s100S104Levels.ts: no writer, no queue). `capabilities` announces additive options and fields.
  *
  * Zero cost: this module imports NO S-100 runtime code (only the api.ts stubs,
  * whose dynamic imports run on the first `coverage()` / `s111()` / `s104()` call). Creating the
@@ -35,14 +37,28 @@
 
 import type { Writable } from 'node:stream';
 
-import { ApiState, handleCoverage, s104InProcess, s111InProcess } from './api.js';
+import { ApiState, handleCoverage, s104InProcess, s104LevelsInProcess, s111InProcess } from './api.js';
 import { ChangeHub, S100ChangeEvent, createChangeHub } from './changeEvents.js';
 import { CURRENTS_API_PROVIDER_ID, CurrentsApiError, definedOnly, invoke } from './currentsApi.js';
 
 /** PropertyValues name the handle is emitted under. */
 export const S100_API_PROPERTY = 'tidalCurrentsS100';
-/** Contract version; bump only on a change that would break a consumer. */
+/**
+ * Contract version; bump only on a change that would break a consumer. An additive option or field does NOT bump it:
+ * it is announced in `capabilities` (feature-detect there).
+ */
 export const S100_API_VERSION = 1;
+
+/** What the handle supports beyond the base contract (deep-frozen, one shared object). */
+export interface S100Capabilities {
+  readonly s104Levels: { readonly opts: readonly ['verticalDatum', 'signal']; readonly fields: readonly ['node', 'via', 'etag'] };
+}
+const CAPABILITIES: S100Capabilities = Object.freeze({
+  s104Levels: Object.freeze({
+    opts: Object.freeze(['verticalDatum', 'signal'] as const),
+    fields: Object.freeze(['node', 'via', 'etag'] as const),
+  }),
+});
 
 export type { S100Change, S100ChangeBbox, S100ChangeEvent, S100ChangeReason } from './changeEvents.js';
 
@@ -245,9 +261,61 @@ export type S104InProcessResult =
       destroy(): void;
     };
 
+/** Options of `tidalCurrentsS100.s104Levels`. */
+export interface S104LevelsOptions {
+  /** S-100 vertical datum code (`coverage().files[]`: 23 LAT, 12 MLLW, 3 MSL): answer from that datum group only. Absent = the first group (lat, mllw, msl) that serves a point. Never mapped or defaulted. */
+  verticalDatum?: number;
+  signal?: AbortSignal;
+}
+
+/** One water-level source used by an `s104Levels` answer: the `/coverage` description of it, with the same `etag`. */
+export interface S104LevelsSource {
+  /** Source id as `coverage()` lists it. */
+  id: string;
+  /** 5 = forecast. */
+  dataDynamicity: 5;
+  /** S-100 vertical datum code of the SERVED heights. */
+  s100VerticalDatum: number;
+  /** Catalog name of that datum (`lat`, `mllw`, `msl`). */
+  servedDatum: string;
+  /** Set when the level is served through a separation grid, as in `CoverageSourceDto.via`. */
+  via?: { toDatum: string; grid: string };
+  /** Always false for now: no datum is checked against tide-gauge data yet (router-data#56). */
+  datumValidated: false;
+  /** The `/coverage` ETag of this source (changes when its data changes). */
+  etag: string;
+}
+
+/** One answered point of `s104Levels`, in the order asked. */
+export interface S104LevelsPoint {
+  /** The asked `[lon, lat]`, as given. */
+  at: [number, number];
+  /** The grid node the heights are read at (`[lon, lat]`, lon in -180..180): the nearest corner of the point's cell that has a value. Absent when `source` is null. */
+  node?: [number, number];
+  /** Id of the ONE source that answers the point; null = no data (`times` and `heights` are empty). */
+  source: string | null;
+  /** ISO 8601 UTC, strictly increasing: the source's own times in the window plus the bracketing one on each side. */
+  times: string[];
+  /** Metres above the datum of the source, one per time, rounded as the S-104 file stores them (0.01 m); null = no value there (land, or a higher-priority source owns that time). */
+  heights: (number | null)[];
+}
+
+/** The answer of `tidalCurrentsS100.s104Levels`. `uncertainty` is reserved: not set yet. */
+export interface S104LevelsResult {
+  /** Strong ETag `s104l-<hex>` of the answer's inputs: same request and data, same ETag. */
+  etag: string;
+  /** ISO time: the newest loaded file mtime among the sources used; null when no source. */
+  issued: string | null;
+  /** The sources used by at least one point, once each. */
+  sources: S104LevelsSource[];
+  points: S104LevelsPoint[];
+}
+
 export interface TidalCurrentsS100ApiV1 {
   readonly apiVersion: 1;
   readonly providerId: string;
+  /** Optional features beyond the base contract. Additive options / fields are announced here and do not bump `apiVersion`. */
+  readonly capabilities: S100Capabilities;
   /**
    * What S-100 data (S-111 currents, S-104 water level) the plugin can serve for a box: the same JSON as
    * `GET /plugins/signalk-tidal-currents/coverage?bbox=west,south,east,north[&quantity=]`. Metadata only, nothing is
@@ -314,6 +382,21 @@ export interface TidalCurrentsS100ApiV1 {
    * `CurrentsApiError`.
    */
   s104(bbox: S100Bbox, opts?: S104InProcessOptions): Promise<S104InProcessResult>;
+  /**
+   * Water levels at points as JSON (no file): `points` are `[lon, lat]` (1..400), `start` / `end` ISO 8601 date-time strings.
+   * Each point is answered by ONE source (the first of the datum group that has a value at the nearest valued corner of
+   * its cell; no stitching), with that source's own times in the window plus the bracketing ones, and heights equal to
+   * what `s104()` would write there (same datum groups, same ownership), rounded to 0.01 m. ONE datum group answers the
+   * whole call, never mixed: `opts.verticalDatum` picks it, else the first group (lat, mllw, msl) in which a point gets a
+   * source. A point nothing covers has `source: null` and empty `times` / `heights`.
+   *
+   * No water level loaded, or none on the asked datum: resolves with `sources: []` and every point null (not a 503).
+   * Rejects with `CurrentsApiError`: 400 (bad points, times or `verticalDatum`; the body has `limit` for the point count),
+   * 413 (more than 1000 distinct times over all points: the body has `limit` and, when one fits, a verified
+   * `suggestion.end`; never a cut answer), 503 (plugin stopped, also when it restarted during the call), 500. An aborted
+   * `signal` rejects with an `AbortError`. Needs no writer; the work is split into time slices, so the event loop keeps running.
+   */
+  s104Levels(points: [lon: number, lat: number][], start: string, end: string, opts?: S104LevelsOptions): Promise<S104LevelsResult>;
 }
 
 /**
@@ -328,6 +411,7 @@ export function createS100Api(
   return Object.freeze({
     apiVersion: S100_API_VERSION,
     providerId: CURRENTS_API_PROVIDER_ID,
+    capabilities: CAPABILITIES,
     coverage(bbox: S100Bbox, opts?: { quantity?: 'current' | 'waterLevel' }) {
       if (!isRunning()) return Promise.reject(new CurrentsApiError(503, { error: `${CURRENTS_API_PROVIDER_ID} is not running` }));
       const b = bbox ?? ({} as Partial<S100Bbox>);
@@ -392,6 +476,14 @@ export function createS100Api(
         if (e instanceof CurrentsApiError || (e instanceof Error && e.name === 'AbortError')) throw e;
         console.warn(`[signalk-tidal-currents] s104() failed: ${e instanceof Error ? (e.stack ?? e.message) : String(e)}`);
         throw new CurrentsApiError(500, { error: 's104 unavailable' });
+      });
+    },
+    s104Levels(points: [number, number][], start: string, end: string, opts?: S104LevelsOptions) {
+      if (!isRunning()) return Promise.reject(new CurrentsApiError(503, { error: `${CURRENTS_API_PROVIDER_ID} is not running` }));
+      return s104LevelsInProcess(state, points, start, end, opts ?? {}, isRunning).catch((e: unknown) => {
+        if (e instanceof CurrentsApiError || (e instanceof Error && e.name === 'AbortError')) throw e;
+        console.warn(`[signalk-tidal-currents] s104Levels() failed: ${e instanceof Error ? (e.stack ?? e.message) : String(e)}`);
+        throw new CurrentsApiError(500, { error: 's104Levels unavailable' });
       });
     },
   });
