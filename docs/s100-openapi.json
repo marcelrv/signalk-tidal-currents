@@ -570,7 +570,7 @@
                     "current",
                     "waterLevel"
                   ],
-                  "description": "Only `current` for now."
+                  "description": "`waterLevel` entries rank after the currents."
                 },
                 "depth": {
                   "$ref": "#/components/schemas/CoverageDepth"

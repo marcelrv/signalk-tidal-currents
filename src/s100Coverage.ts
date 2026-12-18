@@ -657,20 +657,21 @@ const WORLD_BOX: BboxWrap = {
 /**
  * The entries of every dataset in priority order, for change events: the same enumeration and the same per-entry ETag as
  * `/coverage` (so an event's `etag` equals what `/coverage` reports), over the whole world and WITHOUT counting nodes
- * or stations for a box: O(datasets) (plus one pass over a UTCEF dataset's stations for its extent). Water level joins
- * with subproject 8b. Empty when no current data is loaded.
+ * or stations for a box: O(datasets) (plus one pass over a UTCEF dataset's stations for its extent). `level` is the
+ * loaded water-level data (the caller awaits the holder; null = none). Empty when nothing is loaded.
  */
-export function coverageSnapshot(state: ApiState): CoverageSnapshotEntry[] {
-  if (noCurrentData(state)) return [];
-  const ctx = createResolveCtxForBox(state, stationReachKm(state), WORLD_BOX);
-  return currentSources(state, ctx, WORLD_BOX, true).map((s, rank) => ({
-    quantity: 'current',
-    id: s.dto.id,
-    depth: s.dto.depth ?? null,
-    etag: s.dto.etag,
-    rank,
-    extent: s.dto.extent,
-  }));
+export function coverageSnapshot(state: ApiState, level: WaterLevelData | null = null): CoverageSnapshotEntry[] {
+  const out: CoverageSnapshotEntry[] = [];
+  if (!noCurrentData(state)) {
+    const ctx = createResolveCtxForBox(state, stationReachKm(state), WORLD_BOX);
+    for (const s of currentSources(state, ctx, WORLD_BOX, true))
+      out.push({ quantity: 'current', id: s.dto.id, depth: s.dto.depth ?? null, etag: s.dto.etag, rank: out.length, extent: s.dto.extent });
+  }
+  // Water level follows the currents, as in /coverage: same ids, same ETags (the source's own), rank = position after them.
+  if (level)
+    for (const w of waterLevelSourcesOf(level, WORLD_BOX, true))
+      out.push({ quantity: 'waterLevel', id: w.id, depth: null, etag: w.etag!, rank: out.length, extent: w.extent });
+  return out;
 }
 
 /** The source-type order of the resolver (the dataset stack orders within a type); shared with the `/s111` ETag. */
@@ -815,7 +816,7 @@ function seriesNodesInBox(series: LevelSeries, box: BboxWrap): number {
  * `/coverage` and the later `/s104` cannot disagree. ETag and `lastUpdated` cover the series' files and the separation
  * grid applied to it (size and mtime), extent, resolution, time and datum.
  */
-export function waterLevelSourcesOf(data: WaterLevelData, box: BboxWrap): WaterLevelSourceInput[] {
+export function waterLevelSourcesOf(data: WaterLevelData, box: BboxWrap, skipCounts = false): WaterLevelSourceInput[] {
   const statMemo: StatMemo = new Map();
   const ids = data.seriesIds;
   const out: WaterLevelSourceInput[] = [];
@@ -826,7 +827,7 @@ export function waterLevelSourcesOf(data: WaterLevelData, box: BboxWrap): WaterL
     const g = series.grid;
     if (series.slots.length === 0) continue;
     const id = ids.get(series)!;
-    const nodes = seriesNodesInBox(series, box);
+    const nodes = skipCounts ? 1 : seriesNodesInBox(series, box); // skipCounts: the change snapshot counts no nodes
     if (nodes === 0) continue;
     const lonSpan = (g.ni - 1) * g.di;
     const span = unionArcs([{ start: g.lon0, width: g.globalLon || lonSpan >= 360 - g.di / 2 ? 360 : lonSpan }]);

@@ -362,7 +362,7 @@ function pluginConstructor(app: any) {
       mgr.diskBudget = createDiskBudget(dataDir, downloadEngine);
       mgr.manifestPath = manifestPath;
       // Water level for S-100: nothing is loaded here, the holder imports its loader on the first request that needs it.
-      state.waterLevel = createWaterLevelHolder(dataDir, manifestPath);
+      state.waterLevel = createWaterLevelHolder(dataDir, manifestPath, undefined, undefined, () => changeHub.notify('reload'));
 
       mgr.dataDir = dataDir;
       // Version info for the /coverage ETags: read from the manifest at request time (no cache, nothing read at start).
@@ -1138,7 +1138,7 @@ const s100OpenApi = {
               required: ['id', 'quantity', 'depth', 'change', 'etag', 'rank', 'bbox'],
               properties: {
                 id: { type: 'string', description: 'The /coverage sources[].id.' },
-                quantity: { type: 'string', enum: ['current', 'waterLevel'], description: 'Only `current` for now.' },
+                quantity: { type: 'string', enum: ['current', 'waterLevel'], description: '`waterLevel` entries rank after the currents.' },
                 depth: { $ref: '#/components/schemas/CoverageDepth' },
                 change: { type: 'string', enum: ['added', 'updated', 'removed', 'reranked'] },
                 etag: { type: 'string', nullable: true, description: "The entry's /coverage sources[].etag now; null when removed." },

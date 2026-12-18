@@ -19,12 +19,15 @@ import { createS100Api } from '../dist/currentsS100Api.js';
 import { createGribSource } from '../dist/gribcurrents.js';
 import { loadHarmonicsDir } from '../dist/harmonics.js';
 import { pluginConstructor } from '../dist/index.js';
-import { buildCoverage } from '../dist/s100Coverage.js';
+import { buildCoverage, waterLevelSourcesOf } from '../dist/s100Coverage.js';
 import { diffSnapshots, takeSnapshot, unionExtent } from '../dist/s100Events.js';
 import { MAX_PUBLIC_SSE_CLIENTS, createSseAdmission } from '../dist/sseAdmission.js';
 import { createUtcefSource } from '../dist/utcef.js';
-import { encodeGrib2File } from './grib2-testutil.js';
-import { ROOT, UtcefStationSpec, gribDirOf, uvFields, writeUtcefDir } from './grid-testutil.js';
+import { writeManifestAtomic } from '../dist/manifest.js';
+import { createWaterLevelHolder } from '../dist/waterLevelHolder.js';
+import { loadWaterLevelStore } from '../dist/waterLevelStore.js';
+import { EncodeField, encodeGrib2File } from './grib2-testutil.js';
+import { ROOT, T0, UtcefStationSpec, fld, gribDirOf, uvFields, writeUtcefDir } from './grid-testutil.js';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const legacyData = loadHarmonicsDir(path.join(HERE, 'fixtures'));
@@ -77,12 +80,19 @@ function rig(files: Record<string, Fields>, stack: StackEntry[], extra: Partial<
     warn: () => {},
   });
   r.events = [];
-  r.write = (name, fields) => fs.writeFileSync(path.join(dir, name), encodeGrib2File(fields));
+  let stamp = 0;
+  r.write = (name, fields) => {
+    const f = path.join(dir, name);
+    fs.writeFileSync(f, encodeGrib2File(fields));
+    // The loader skips a file written moments ago as unstable: date it back (distinct per write, so a rewrite always shows).
+    const t = new Date(Date.now() - 120_000 + ++stamp * 1000);
+    fs.utimesSync(f, t, t);
+  };
   return r;
 }
 
 const flush = async (): Promise<void> => {
-  for (let i = 0; i < 6; i++) await new Promise((res) => setImmediate(res));
+  for (let i = 0; i < 40; i++) await new Promise((res) => setImmediate(res));
 };
 /** Advance the mock clock and let the async run finish. */
 const settle = async (ms: number): Promise<void> => {
@@ -762,4 +772,213 @@ test('sse: /s100/events is on the plugin router (behind access readonly), not on
   const spec = plugin.getOpenApi();
   assert.ok(spec.paths['/s100/events'].get.responses['200']);
   assert.ok(spec.components.schemas.S100ChangeEvent);
+});
+
+// ── Water level ──
+
+const level = (value: number): EncodeField => ({
+  ...fld(1, 0, 52.9, 4.9, 0.1, 5, 0, T0),
+  category: 3,
+  decScale: 3,
+  values: new Array(25).fill(value),
+});
+const SEP = `datum/s-1/B_sep_native_lat_${'a'.repeat(12)}.grb2`;
+
+function levelRig() {
+  const dataDir = fs.mkdtempSync(path.join(ROOT, 'evwl-'));
+  const manifestPath = path.join(dataDir, 'install-manifest.json');
+  const put = (rel: string, f: EncodeField) => {
+    const target = path.join(dataDir, 'waterlevel', rel);
+    fs.mkdirSync(path.dirname(target), { recursive: true });
+    fs.writeFileSync(target, encodeGrib2File([f]));
+  };
+  writeManifestAtomic(manifestPath, { manifest_version: 1, installs: [] });
+  const r = rig({ 'a.grb2': A() }, [entry('a')]);
+  let gets = 0;
+  const clock = { t: 1_000_000 };
+  const inner = createWaterLevelHolder(
+    dataDir,
+    manifestPath,
+    undefined,
+    () => clock.t,
+    () => r.hub.notify('reload'),
+  );
+  const holder = {
+    get: () => {
+      gets++;
+      return inner.get();
+    },
+    invalidate: () => inner.invalidate(),
+  };
+  r.state.waterLevel = holder;
+  const wlEtags = async () => {
+    const data = await inner.get();
+    const sources = data ? waterLevelSourcesOf(data, W) : [];
+    return new Map(buildCoverage(r.state, W, { quantity: 'waterLevel', waterLevelSources: sources }).sources.map((x) => [x.id, x]));
+  };
+  return { r, put, clock, holder, dataDir, manifestPath, wlEtags, gets: () => gets };
+}
+
+test(
+  'events: water level: a download, a rewrite and a delete are added / updated / removed with the /coverage etag, ranked after the currents',
+  withTimers(async () => {
+    const { r, put, holder, dataDir, wlEtags } = levelRig();
+    await listen(r);
+    put('A_wl_lat.grb2', level(1));
+    holder.invalidate();
+    r.hub.notify('download');
+    await settle(500);
+    let ch = r.events[0].changes;
+    assert.equal(ch.length, 1);
+    const cov = await wlEtags();
+    assert.deepEqual([ch[0].quantity, ch[0].depth, ch[0].change, ch[0].rank], ['waterLevel', null, 'added', 1]);
+    assert.equal(ch[0].etag, cov.get(ch[0].id)!.etag);
+    assert.deepEqual(ch[0].bbox, cov.get(ch[0].id)!.extent);
+    // Rewritten on a larger grid: updated.
+    const bigger: EncodeField = { ...fld(1, 0, 52.9, 4.9, 0.1, 6, 0, T0), category: 3, decScale: 3, values: new Array(36).fill(2) };
+    put('A_wl_lat.grb2', bigger);
+    holder.invalidate();
+    r.hub.notify('download');
+    await settle(500);
+    ch = r.events[1].changes;
+    assert.deepEqual([ch[0].quantity, ch[0].change], ['waterLevel', 'updated']);
+    assert.equal(ch[0].etag, (await wlEtags()).get(ch[0].id)!.etag);
+    // Deleted: removed.
+    fs.rmSync(path.join(dataDir, 'waterlevel'), { recursive: true });
+    holder.invalidate();
+    r.hub.notify('delete');
+    await settle(500);
+    ch = r.events[2].changes;
+    assert.deepEqual([ch[0].quantity, ch[0].change, ch[0].etag, ch[0].rank], ['waterLevel', 'removed', null, null]);
+  }),
+);
+
+test(
+  'events: water level: a changed separation grid updates the converted source only; a hand-dropped file is a reload event',
+  withTimers(async () => {
+    const { r, put, clock, holder, dataDir, manifestPath, wlEtags } = levelRig();
+    put('B/B_wl_native.grb2', level(3));
+    put(SEP, level(0.5));
+    put('A_wl_lat.grb2', level(1));
+    writeManifestAtomic(manifestPath, {
+      manifest_version: 1,
+      installs: [
+        {
+          id: 'cur-wl:B:forecast',
+          catalogSourceId: 'cur-wl',
+          type: 'grib2-waterlevel',
+          files: ['waterlevel/B/B_wl_native.grb2'],
+          size_bytes: 1,
+          downloaded_at: '2026-01-01T00:00:00Z',
+          verticalDatum: 'model_native',
+          datumMethod: 'raw',
+          regionId: 'B',
+        },
+        {
+          id: 'sep-grids:B_native_to_lat',
+          catalogSourceId: 'sep-grids',
+          type: 'grib2-datum-separation',
+          files: [`waterlevel/${SEP}`],
+          size_bytes: 1,
+          downloaded_at: '2026-01-01T00:00:00Z',
+          regionId: 'B',
+          fromDatum: 'model_native',
+          toDatum: 'lat',
+          datumMethod: 'official_grid',
+        },
+      ],
+    });
+    await listen(r);
+    const before = await wlEtags();
+    const sepFile = path.join(dataDir, 'waterlevel', SEP);
+    fs.writeFileSync(sepFile, encodeGrib2File([level(0.75)]));
+    fs.utimesSync(sepFile, new Date(Date.now() + 5000), new Date(Date.now() + 5000));
+    holder.invalidate();
+    r.hub.notify('download');
+    await settle(500);
+    const after = await wlEtags();
+    assert.deepEqual(
+      r.events[0].changes.map((c) => [c.id, c.change]),
+      [['cur-wl:B:forecast', 'updated']],
+    );
+    assert.equal(r.events[0].changes[0].etag, after.get('cur-wl:B:forecast')!.etag);
+    assert.notEqual(before.get('cur-wl:B:forecast')!.etag, after.get('cur-wl:B:forecast')!.etag);
+    // The holder noticing a changed folder by itself (a hand-dropped file) reports 'reload'.
+    put('C_wl_msl.grb2', level(4));
+    clock.t += 120_000;
+    await holder.get(); // the throttled stamp check sees the new file and calls onReload
+    await settle(500);
+    assert.deepEqual(r.events[1].reasons, ['reload']);
+    assert.deepEqual(
+      r.events[1].changes.map((c) => c.change),
+      ['added'],
+    );
+  }),
+);
+
+test(
+  'events: water level: a failing load is left out (one warning, no throw); with no listener the holder is never asked',
+  withTimers(async () => {
+    const { r } = levelRig();
+    let asked = 0;
+    r.state.waterLevel = {
+      get: () => {
+        asked++;
+        return Promise.reject(new Error('wl boom'));
+      },
+      invalidate() {},
+    };
+    for (const reason of ['download', 'delete', 'priority', 'reload'] as const) r.hub.notify(reason);
+    await settle(2000);
+    assert.equal(asked, 0, 'no listener: the event code never reads water level');
+    const warn = mock.method(console, 'warn', () => {});
+    try {
+      await listen(r);
+      r.write('b.grb2', A());
+      r.stack = [...r.stack, entry('b')];
+      r.hub.notify('download');
+      await settle(500);
+      assert.deepEqual(
+        r.events[0].changes.map((c) => [c.id, c.quantity, c.change]),
+        [['B', 'current', 'added']],
+      );
+      assert.equal(warn.mock.calls.filter((c) => /water level could not be loaded/.test(String(c.arguments[0]))).length, 1);
+    } finally {
+      warn.mock.restore();
+    }
+  }),
+);
+
+test('holder: onReload fires on a stamp change and when the folder goes away, not on invalidate()', async () => {
+  const dataDir = fs.mkdtempSync(path.join(ROOT, 'evwl-'));
+  const manifestPath = path.join(dataDir, 'install-manifest.json');
+  const f = path.join(dataDir, 'waterlevel', 'A_wl_lat.grb2');
+  fs.mkdirSync(path.dirname(f), { recursive: true });
+  fs.writeFileSync(f, encodeGrib2File([level(1)]));
+  let t = 1_000_000;
+  let calls = 0;
+  const holder = createWaterLevelHolder(
+    dataDir,
+    manifestPath,
+    async () => ({ loadWaterLevelStore }),
+    () => t,
+    () => calls++,
+  );
+  await holder.get();
+  assert.equal(calls, 0, 'the first load is not a reload');
+  holder.invalidate();
+  await holder.get();
+  assert.equal(calls, 0, 'invalidate() is the plugin telling us');
+  t += 61_000;
+  await holder.get();
+  assert.equal(calls, 0, 'nothing changed');
+  fs.writeFileSync(path.join(dataDir, 'waterlevel', 'B_wl_lat.grb2'), encodeGrib2File([level(2)]));
+  t += 61_000;
+  await holder.get();
+  assert.equal(calls, 1);
+  fs.rmSync(path.join(dataDir, 'waterlevel'), { recursive: true });
+  await holder.get();
+  assert.equal(calls, 2);
+  await holder.get();
+  assert.equal(calls, 2);
 });

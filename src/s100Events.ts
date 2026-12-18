@@ -15,7 +15,9 @@
  */
 
 import type { S100Change, S100ChangeBbox } from './changeEvents.js';
+import { CURRENTS_API_PROVIDER_ID } from './currentsApi.js';
 import { CoverageSnapshotEntry, coverageSnapshot, unionArcs } from './s100Coverage.js';
+import type { WaterLevelData } from './gribwaterlevel.js';
 import type { ApiState } from './api.js';
 
 export interface SnapshotItem {
@@ -32,10 +34,35 @@ export const snapshotKey = (e: Pick<CoverageSnapshotEntry, 'quantity' | 'id' | '
   `${e.quantity}|${e.id}|${e.depth ? e.depth.depth : 'surface'}`;
 
 /** The current state as a snapshot (insertion order = priority order). */
-export function takeSnapshot(state: ApiState): Snapshot {
+export function takeSnapshot(state: ApiState, level: WaterLevelData | null = null): Snapshot {
   const out: Snapshot = new Map();
-  for (const e of coverageSnapshot(state)) out.set(snapshotKey(e), { ...e });
+  for (const e of coverageSnapshot(state, level)) out.set(snapshotKey(e), { ...e });
   return out;
+}
+
+/** Holders whose failure was already logged (one line per holder, not per run). */
+const loggedFailures = new WeakSet<object>();
+
+/**
+ * The snapshot of the plugin's current state, water level included. The water-level holder is only asked here, i.e. only
+ * once somebody listens. A load that fails (or a missing `waterlevel/` folder) leaves water level out: logged once, never thrown.
+ */
+export async function snapshotNow(state: ApiState): Promise<Snapshot> {
+  let level: WaterLevelData | null = null;
+  const holder = state.waterLevel;
+  if (holder) {
+    try {
+      level = await holder.get();
+    } catch (e) {
+      if (!loggedFailures.has(holder)) {
+        loggedFailures.add(holder);
+        console.warn(
+          `[${CURRENTS_API_PROVIDER_ID}] water level could not be loaded, left out of the change events: ${e instanceof Error ? (e.stack ?? e.message) : String(e)}`,
+        );
+      }
+    }
+  }
+  return takeSnapshot(state, level);
 }
 
 /** Longitude width of an extent in degrees (west > east crosses +-180; -180..180 is the full circle). */

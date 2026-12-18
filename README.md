@@ -452,7 +452,7 @@ interface TidalCurrentsS100ApiV1 {
   `/coverage` entry, `bbox` the affected area, `west > east` crosses ±180, `null` = everything). Reasons: `download`,
   `delete`, `priority`, `reload`, `restart`. A different `instance` (every plugin start) means resync from `/coverage`.
   Listeners survive stop/start. With no listener the plugin computes nothing. The same events stream as SSE from
-  `GET /plugins/signalk-tidal-currents/s100/events` (no replay). Water-level entries follow with the water-level work.
+  `GET /plugins/signalk-tidal-currents/s100/events` (no replay). Water-level sources are entries too (`quantity: 'waterLevel'`, `etag` = the `/coverage` source etag, ranked after the currents); water level is only read once somebody listens.
 - `coverage` returns exactly the JSON of
   `GET /plugins/signalk-tidal-currents/coverage?bbox=west,south,east,north[&quantity=current|waterLevel]`:
   the data sources that reach the box in the user's priority order (extent,

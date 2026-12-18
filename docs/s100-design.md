@@ -331,7 +331,7 @@ Order: OpenAPI and the in-process contract first, then `/coverage`, then
      hand-dropped files), coalesced over 500 ms; an empty diff emits nothing. The registry and `notify` are in
      `src/changeEvents.ts` (core: with no listener one size check, no timer, no import); the diff code
      `src/s100Events.ts` loads on the first run. Listeners survive stop/start; each start changes `instance`, resets
-     `seq` and emits a `restart` event listing everything as `added`. No replay. Water level joins with 8b.
+     `seq` and emits a `restart` event listing everything as `added`. No replay. Water-level sources are entries too (`waterLevel|id|null`, etag and extent as `/coverage`, ranked after the currents): the snapshot asks the water-level holder only when a listener exists, a failing load is logged and leaves them out, and the holder's `onReload` (a changed `waterlevel/` folder, not `invalidate()`) is a `reload` trigger.
 7. **`/s104`** after router-data#27 and #28. Grid only.
    - Read the scalar water-level GRIB (discipline 10 / category 3 /
      parameter 1). `src/grib2.ts` decodes it; `src/gribcurrents.ts` pairs

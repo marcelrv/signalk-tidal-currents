@@ -39,6 +39,8 @@ export function createWaterLevelHolder(
   manifestPath: string,
   importStore: () => Promise<StoreModule> = () => import('./waterLevelStore.js'),
   now: () => number = Date.now,
+  /** S-100 change events: called when the folder changed under a kept result (a stamp change, or the folder went away), NOT on `invalidate()`. */
+  onReload?: () => void,
 ): WaterLevelHolder {
   const dir = path.join(dataDir, WATERLEVEL_DIR);
   let pending: Promise<WaterLevelData | null> | null = null;
@@ -62,13 +64,17 @@ export function createWaterLevelHolder(
   return {
     get() {
       if (!fs.existsSync(dir)) {
+        if (pending) onReload?.();
         pending = null; // the folder went away: forget what was loaded from it
         return Promise.resolve(null);
       }
       const t = now();
       if (pending && t - checkedAt >= WATER_LEVEL_CHECK_MS) {
         checkedAt = t;
-        if (stampOf() !== stamp) pending = null;
+        if (stampOf() !== stamp) {
+          pending = null;
+          onReload?.();
+        }
       }
       if (pending) return pending;
       checkedAt = t;

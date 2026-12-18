@@ -40,7 +40,7 @@ export interface S100ChangeBbox {
 export interface S100Change {
   /** = `/coverage` `sources[].id`. */
   id: string;
-  /** Only 'current' for now. */
+  /** `waterLevel` entries rank after the currents. */
   quantity: 'current' | 'waterLevel';
   depth: S100ChangeDepth | null;
   change: 'added' | 'updated' | 'removed' | 'reranked';
@@ -120,7 +120,7 @@ export function createChangeHub(state: ApiState, isRunning: () => boolean, opts:
   let restartOwed = false;
   /** Bumped by stop and by the last unsubscribe: a run that sees a different value drops its result. */
   let epoch = 0;
-  /** True only around the synchronous snapshot build, where a loader's reload calls notify('reload') itself. */
+  /** True only around the snapshot build, where a loader's reload calls notify('reload') itself. */
   let computing = false;
   let reloadDuringRun = false;
   let runs = 0;
@@ -162,7 +162,7 @@ export function createChangeHub(state: ApiState, isRunning: () => boolean, opts:
       computing = true;
       let next: Snapshot;
       try {
-        next = mod.takeSnapshot(state);
+        next = await mod.snapshotNow(state);
       } finally {
         computing = false;
       }
@@ -210,9 +210,9 @@ export function createChangeHub(state: ApiState, isRunning: () => boolean, opts:
   return {
     notify(reason) {
       if (listeners.size === 0) return; // the zero-cost path: nothing allocated, no timer, no import
-      if (computing) {
+      if (computing && reason === 'reload') {
         // Our own snapshot build made a loader reload: part of the run in progress, not a new trigger.
-        if (reason === 'reload') reloadDuringRun = true;
+        reloadDuringRun = true;
         return;
       }
       if (!isRunning()) return;
