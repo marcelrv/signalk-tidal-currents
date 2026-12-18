@@ -497,9 +497,20 @@ export function loadHarmonicsDir(dir: string): HarmonicsData {
       return 'gone';
     }
   };
-  const loadedSig = `${sigOf(files.harmonic)}|${sigOf(files.idx)}`;
-  const harmonicText = fs.readFileSync(files.harmonic, 'latin1');
-  const idxText = fs.readFileSync(files.idx, 'latin1');
+  // The signature must describe the bytes parsed: stat again after reading. Files replaced meanwhile are read once more
+  // under their new signature; if they change again the load fails, which clears the caller's stamp so it retries at its next check.
+  let loadedSig = `${sigOf(files.harmonic)}|${sigOf(files.idx)}`;
+  let harmonicText = '';
+  let idxText = '';
+  let stable = false;
+  for (let attempt = 0; attempt < 2 && !stable; attempt++) {
+    harmonicText = fs.readFileSync(files.harmonic, 'latin1');
+    idxText = fs.readFileSync(files.idx, 'latin1');
+    const after = `${sigOf(files.harmonic)}|${sigOf(files.idx)}`;
+    if (after === loadedSig) stable = true;
+    else loadedSig = after;
+  }
+  if (!stable) throw new Error(`HARMONIC files in ${dir} changed while they were read`);
   const { constituents, records } = parseHarmonicFile(harmonicText);
   const stations = parseIdxFile(idxText);
   return {

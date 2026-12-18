@@ -92,6 +92,8 @@ export interface GribCurrentsData {
   warnings: string[];
   /** Size:mtime of each listed file as observed by THIS load (what the loaded data is built from, not the live disk). Absent on hand-built data. */
   fileSigs?: ReadonlyMap<string, string>;
+  /** A file changed while it was read and was left out of this load: the source reloads at its next check. */
+  retry?: boolean;
 }
 
 export const GRIB_EXT_RE = /\.(grb2?|grib2?)$/i;
@@ -300,6 +302,7 @@ export function loadGribDir(dir: string, cache?: GribFileCache): GribCurrentsDat
   const files: string[] = [];
   const fileSigs = new Map<string, string>();
   const present = new Set<string>();
+  let retry = false;
   for (const name of entries) {
     const full = path.join(dir, name);
     present.add(name);
@@ -318,20 +321,42 @@ export function loadGribDir(dir: string, cache?: GribFileCache): GribCurrentsDat
     if (cached && cached.sig === sig) {
       ({ slots: fileSlots, warnings: fileWarnings } = cached);
     } else {
+      // The signature must describe the bytes parsed: stat again after reading. A file replaced meanwhile is read once more
+      // under its new signature; if it changes again it is skipped this round and the source reloads at its next check.
+      let stable = false;
       fileWarnings = [];
       fileSlots = [];
-      try {
-        const { fields, skipped } = parseGrib2(fs.readFileSync(full));
-        for (const s of skipped) fileWarnings.push(`${name}: ${s}`);
-        fileSlots = buildSlots(fields, name, fileWarnings);
-        fileSlots.sort((a, b) => a.time - b.time);
-        // A file whose fields include a usable water level (S-104 input, read by gribwaterlevel.ts) is not an error here.
-        if (fileSlots.length === 0 && fields.length > 0 && !fields.some(isUsableWaterLevelField)) {
-          fileWarnings.push(`${name}: no ocean-current fields (discipline 10, category 1) found`);
+      for (let attempt = 0; attempt < 2 && !stable; attempt++) {
+        fileWarnings = [];
+        fileSlots = [];
+        try {
+          const { fields, skipped } = parseGrib2(fs.readFileSync(full));
+          for (const s of skipped) fileWarnings.push(`${name}: ${s}`);
+          fileSlots = buildSlots(fields, name, fileWarnings);
+          fileSlots.sort((a, b) => a.time - b.time);
+          // A file whose fields include a usable water level (S-104 input, read by gribwaterlevel.ts) is not an error here.
+          if (fileSlots.length === 0 && fields.length > 0 && !fields.some(isUsableWaterLevelField)) {
+            fileWarnings.push(`${name}: no ocean-current fields (discipline 10, category 1) found`);
+          }
+        } catch (e) {
+          fileWarnings.push(`${name}: ${e instanceof Error ? e.message : String(e)}`);
         }
-      } catch (e) {
-        fileWarnings.push(`${name}: ${e instanceof Error ? e.message : String(e)}`);
+        let after: string;
+        try {
+          const st = fs.statSync(full);
+          after = `${st.size}:${st.mtimeMs}`;
+        } catch {
+          break; // vanished while reading
+        }
+        if (after === sig) stable = true;
+        else sig = after;
       }
+      if (!stable) {
+        retry = true;
+        fileSigs.delete(name);
+        continue;
+      }
+      fileSigs.set(name, sig);
       cache?.set(name, { sig, slots: fileSlots, warnings: fileWarnings });
     }
 
@@ -345,7 +370,7 @@ export function loadGribDir(dir: string, cache?: GribFileCache): GribCurrentsDat
   if (cache) {
     for (const key of [...cache.keys()]) if (!present.has(key)) cache.delete(key);
   }
-  return { dir, files, series: buildGridSeries(slots), warnings, fileSigs };
+  return { dir, files, series: buildGridSeries(slots), warnings, fileSigs, ...(retry ? { retry: true } : {}) };
 }
 
 /**
@@ -677,6 +702,7 @@ export interface GribSource {
 export function createGribSource(dir: string, checkIntervalMs = 60_000): GribSource {
   let data: GribCurrentsData | null = null;
   let signature = '';
+  let pendingRetry = false; // an unstable file was skipped: reload at the next check whatever the signature says
   let lastCheck = -Infinity;
   let error: string | null = null;
   // Survives across reloads: only files whose size/mtime changed get re-decoded.
@@ -701,10 +727,12 @@ export function createGribSource(dir: string, checkIntervalMs = 60_000): GribSou
       if (now - lastCheck >= checkIntervalMs) {
         lastCheck = now;
         const sig = currentSignature();
-        if (sig !== signature) {
+        if (pendingRetry || sig !== signature) {
           signature = sig;
+          pendingRetry = false;
           try {
             data = loadGribDir(dir, fileCache);
+            pendingRetry = !!data?.retry;
             error = null;
           } catch (e) {
             data = null;

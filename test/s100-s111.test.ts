@@ -605,11 +605,12 @@ test('UTCEF: a file replaced while it is read is skipped, and the source reloads
   const target = path.join(utcefDir!, 'u.utcef');
   const real = fsCjs.statSync;
   let calls = 0;
-  // Every stat of the file differs from the one before: it keeps changing under the loader.
+  // The directory scan (first stat) sees the real file; inside the load every stat differs from the one before: it keeps
+  // changing under the loader. The next scan sees the real file again, so only the retry flag can force the reload.
   (fsCjs as any).statSync = (p: unknown, ...rest: unknown[]) => {
     const st = (real as any)(p, ...rest);
     if (p !== target) return st;
-    return Object.assign(Object.create(st), { size: st.size, mtimeMs: st.mtimeMs + ++calls });
+    return ++calls === 1 ? st : Object.assign(Object.create(st), { size: st.size, mtimeMs: st.mtimeMs + calls });
   };
   syncBuiltinESMExports();
   try {
@@ -622,5 +623,51 @@ test('UTCEF: a file replaced while it is read is skipped, and the source reloads
   }
   const settled = state.utcef!.get();
   assert.equal(settled?.currentStations.length, 1, 'the next check reloads even though the directory signature did not change');
+  assert.equal(settled!.retry, undefined);
+});
+
+test('UTCEF: an unstable file skipped, then every file deleted: the next check reloads to nothing (retry is not the empty signature)', () => {
+  const { state, utcefDir } = stateOf({ utcef: { 'u.utcef': [['S1', 53.2, 5.2]] } });
+  const target = path.join(utcefDir!, 'u.utcef');
+  const real = fsCjs.statSync;
+  let calls = 0;
+  (fsCjs as any).statSync = (p: unknown, ...rest: unknown[]) => {
+    const st = (real as any)(p, ...rest);
+    if (p !== target) return st;
+    return ++calls === 1 ? st : Object.assign(Object.create(st), { size: st.size, mtimeMs: st.mtimeMs + calls });
+  };
+  syncBuiltinESMExports();
+  try {
+    assert.ok(state.utcef!.get()?.retry);
+  } finally {
+    (fsCjs as any).statSync = real;
+    syncBuiltinESMExports();
+  }
+  fs.rmSync(target);
+  const after = state.utcef!.get();
+  assert.equal(after?.currentStations.length ?? 0, 0, 'the deleted station is gone');
+});
+
+test('GRIB source: a file that keeps changing while read is skipped (GRIB retries at the next check)', () => {
+  const { state, gribDir } = stateOf({ grib: { 'a.grb2': series([0, 1, 2, 3]) } });
+  const target = path.join(gribDir!, 'a.grb2');
+  const real = fsCjs.statSync;
+  let calls = 0;
+  (fsCjs as any).statSync = (p: unknown, ...rest: unknown[]) => {
+    const st = (real as any)(p, ...rest);
+    if (p !== target) return st;
+    return ++calls === 1 ? st : Object.assign(Object.create(st), { size: st.size, mtimeMs: st.mtimeMs + calls });
+  };
+  syncBuiltinESMExports();
+  try {
+    const unstable = state.grib!.get();
+    assert.ok(unstable?.retry, 'reports the skipped file');
+    assert.equal(unstable!.files.length, 0);
+  } finally {
+    (fsCjs as any).statSync = real;
+    syncBuiltinESMExports();
+  }
+  const settled = state.grib!.get();
+  assert.equal(settled?.files.length, 1, 'reloaded although the directory signature matches');
   assert.equal(settled!.retry, undefined);
 });

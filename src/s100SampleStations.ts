@@ -63,6 +63,9 @@ import { UtcefCurrentStation, utcefSampleAt } from './utcef.js';
 import type { IdxStation } from './harmonics.js';
 
 /** Default step of a station answer. */
+/** Latest instant whose ISO string still has a 4-digit year (what `parseS111Query` accepts). */
+const MAX_PUBLIC_END = Date.UTC(9999, 11, 31, 23, 59, 59, 999);
+
 export const S100_DEFAULT_STEP_MS = 30 * 60_000;
 /** Stations between clock checks. */
 const CHUNK_STATIONS = 2048;
@@ -253,7 +256,9 @@ async function sampleStations(
       if (n === 1) break; // a longer step cannot have fewer than one time
     }
     const fit = Math.min(Math.floor(budget / stations), S100_MAX_STEPS);
-    if (fit >= 1) sg.end = start + (fit - 1) * stepMs;
+    // An end past year 9999 serialises as +010000-... which the public parser rejects: never offer one.
+    const fitEnd = start + (fit - 1) * stepMs;
+    if (fit >= 1 && fitEnd <= MAX_PUBLIC_END) sg.end = fitEnd;
     const probeWith = (c: S100Suggestion): Promise<boolean> =>
       sampleStations(
         state,

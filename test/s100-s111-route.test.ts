@@ -1010,3 +1010,19 @@ test('HEAD and If-None-Match: * check the plan first: an empty window is a 404, 
     await srv.close();
   }
 });
+
+test('413 near year 9999: no suggested end serialises past what the parser accepts; following the suggestion works', async () => {
+  await useWriter('stub');
+  const srv = await serve(stateOf({ utcef: { 'u.utcef': SPECS } }));
+  try {
+    const q = `/s111?bbox=${BOX}&layout=stations&step=PT1S&start=9999-12-31T00:00:00Z&end=9999-12-31T23:59:59Z`;
+    const r = await get(srv.base, q);
+    assert.equal(r.status, 413, r.body.toString());
+    const sg = r.json().suggestion;
+    for (const v of [sg.end, sg.step]) assert.ok(v === undefined || !String(v).startsWith('+'), String(v));
+    const next = `/s111?bbox=${BOX}&layout=stations&start=9999-12-31T00:00:00Z&end=${sg.end ?? '9999-12-31T23:59:59Z'}&step=${sg.step ?? 'PT1S'}`;
+    assert.notEqual((await get(srv.base, next)).status, 400);
+  } finally {
+    await srv.close();
+  }
+});

@@ -916,6 +916,7 @@ export interface UtcefSource {
 export function createUtcefSource(dir: string, checkIntervalMs = 60_000): UtcefSource {
   let data: UtcefData | null = null;
   let signature = '';
+  let pendingRetry = false; // an unstable file was skipped: reload at the next check whatever the signature says
   let lastCheck = -Infinity;
   let error: string | null = null;
   // Survives across reloads: only files whose size/mtime changed get re-parsed.
@@ -940,13 +941,14 @@ export function createUtcefSource(dir: string, checkIntervalMs = 60_000): UtcefS
       if (now - lastCheck >= checkIntervalMs) {
         lastCheck = now;
         const sig = currentSignature();
-        if (sig !== signature) {
+        if (pendingRetry || sig !== signature) {
           signature = sig;
+          pendingRetry = false;
           try {
             const loaded = loadUtcefDir(dir, fileCache);
             data = loaded;
             error = null;
-            if (loaded?.retry) signature = ''; // an unstable file was skipped: the next check must reload (the per-file cache keeps it cheap)
+            pendingRetry = !!loaded?.retry; // the per-file cache keeps the reload cheap
           } catch (e) {
             data = null;
             error = e instanceof Error ? e.message : String(e);
