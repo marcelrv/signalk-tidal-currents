@@ -92,11 +92,36 @@ export function countEligibleForInstalled(sources: CatalogSource[], datasets: Da
   return n;
 }
 
-/** Install-type label for lists. */
+/**
+ * User-facing type names (#26). Display text only: API values, catalog types,
+ * file formats and storage directories keep their technical names. Kept in
+ * step with the router-data catalog site, so a boater sees the same words in both.
+ */
 export const TYPE_BADGE: Record<DatasetType, string> = {
-  utcef: 'UTCEF',
-  grib2: 'GRIB2',
-  harmonic: 'Harmonic',
+  grib2: 'Forecast',
+  utcef: 'Astronomical',
+  harmonic: 'Stations',
   'grib2-waterlevel': 'Water level',
   'grib2-datum-separation': 'Datum grid',
 };
+
+/** Format / qualifier shown next to the name where there is room, e.g. "Forecast (GRIB2)". */
+export const TYPE_QUALIFIER: Record<DatasetType, string> = {
+  grib2: 'GRIB2',
+  utcef: 'UTCEF',
+  harmonic: 'legacy',
+  'grib2-waterlevel': 'GRIB2',
+  'grib2-datum-separation': 'GRIB2',
+};
+
+/** One-line explanation for tooltips. */
+export const TYPE_DETAIL: Record<DatasetType, string> = {
+  grib2: 'Forecast currents (GRIB2): ocean model output, refreshed daily; most models include tide and weather',
+  utcef: 'Astronomical currents (UTCEF): tidal stream predictions, no weather; valid for years',
+  harmonic: 'Tidal current stations (legacy harmonic files): astronomical predictions at fixed points',
+  'grib2-waterlevel': 'Water level forecast (GRIB2): model water level, a separate layer from currents',
+  'grib2-datum-separation': 'Datum grid (GRIB2): converts model water level to chart datum',
+};
+
+/** "Forecast (GRIB2)" — the long form for filter pills and headings. */
+export const typeLabelLong = (type: DatasetType): string => `${TYPE_BADGE[type]} (${TYPE_QUALIFIER[type]})`;

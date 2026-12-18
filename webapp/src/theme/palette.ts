@@ -8,7 +8,9 @@ import { Theme } from './ThemeProvider';
  * `type*` are DEDICATED to distinguishing the 3 catalog source types
  * (harmonic/grib2/utcef, plus water level) on the map — kept separate from success/warn/danger
  * (which encode STATUS on the same map) so the two visual channels don't
- * collide. In red mode true distinct hues aren't possible (PRD §4: shades of
+ * collide. Day/dark hues follow the router-data catalog site (Forecast blue,
+ * Astronomical amber, Stations purple, Water level teal) so the same type has
+ * the same colour in both. In red mode true distinct hues aren't possible (PRD §4: shades of
  * red/black/white only), so the type colors there are different
  * LIGHTNESS levels instead — still distinguishable, just not by hue.
  */
@@ -33,8 +35,8 @@ export const THEME_COLORS: Record<Theme, ThemePalette> = {
     accent: '#0369a1',
     typeHarmonic: '#7c3aed',
     typeGrib2: '#1d4ed8',
-    typeUtcef: '#0f766e',
-    typeWaterLevel: '#be185d',
+    typeUtcef: '#d97706',
+    typeWaterLevel: '#0f766e',
   },
   dark: {
     success: '#4ade80',
@@ -44,8 +46,8 @@ export const THEME_COLORS: Record<Theme, ThemePalette> = {
     accent: '#38bdf8',
     typeHarmonic: '#c4b5fd',
     typeGrib2: '#60a5fa',
-    typeUtcef: '#5eead4',
-    typeWaterLevel: '#f9a8d4',
+    typeUtcef: '#f59e0b',
+    typeWaterLevel: '#2dd4bf',
   },
   red: {
     success: '#ff4040',

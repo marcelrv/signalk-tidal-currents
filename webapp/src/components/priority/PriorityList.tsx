@@ -1,11 +1,8 @@
 import { useState } from 'react';
 
 import { useAppStore, useReadOnly } from '../../store/useAppStore';
-import { SourceType } from '../../api/types';
-import { isCurrentsType } from '../../lib/waterLevel';
+import { isCurrentsType, TYPE_DETAIL, typeLabelLong } from '../../lib/waterLevel';
 import { Icon } from '../shared/Icon';
-
-const LABEL: Record<SourceType, string> = { grib2: 'GRIB2', utcef: 'UTCEF', harmonic: 'Harmonic' };
 
 /**
  * Source-TYPE priority (PRD §5.3 Phase 1) — since Phase 3 this is only the
@@ -42,12 +39,14 @@ export function PriorityList() {
         {priority.filter(isCurrentsType).map((type, i) => (
           <li key={type} className="flex items-center gap-2 rounded-xl border border-border bg-surface px-3 py-1">
             <span className="w-5 shrink-0 text-center text-xs font-semibold text-muted tabular-nums">{i + 1}</span>
-            <span className="flex-1 text-sm font-medium">{LABEL[type]}</span>
+            <span className="flex-1 text-sm font-medium" title={TYPE_DETAIL[type]}>
+              {typeLabelLong(type)}
+            </span>
             {!readOnly && (
               <>
                 <button
                   type="button"
-                  aria-label={`Move ${LABEL[type]} up`}
+                  aria-label={`Move ${typeLabelLong(type)} up`}
                   disabled={i === 0}
                   onClick={() => move(i, -1)}
                   className="flex min-h-11 min-w-11 items-center justify-center rounded-lg text-muted hover:bg-surface-2 disabled:opacity-25"
@@ -56,7 +55,7 @@ export function PriorityList() {
                 </button>
                 <button
                   type="button"
-                  aria-label={`Move ${LABEL[type]} down`}
+                  aria-label={`Move ${typeLabelLong(type)} down`}
                   disabled={i === priority.length - 1}
                   onClick={() => move(i, 1)}
                   className="flex min-h-11 min-w-11 items-center justify-center rounded-lg text-muted hover:bg-surface-2 disabled:opacity-25"

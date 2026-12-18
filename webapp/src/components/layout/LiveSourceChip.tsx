@@ -4,11 +4,13 @@ import { useAppStore } from '../../store/useAppStore';
 import { usePolling } from '../../hooks/usePolling';
 import { api } from '../../api/client';
 import { VectorResponse } from '../../api/types';
+import { TYPE_BADGE } from '../../lib/waterLevel';
 
-const SOURCE_LABEL: Record<VectorResponse['source'], string> = { grib: 'GRIB2', utcef: 'UTCEF', station: 'Station' };
+/** The vector endpoint's source names → the user-facing type names (#26); a station keeps its own name after it. */
+const SOURCE_LABEL: Record<VectorResponse['source'], string> = { grib: TYPE_BADGE.grib2, utcef: TYPE_BADGE.utcef, station: 'Station' };
 
 /**
- * Persistent header element (PRD §5.6): "1.2 kn @ 108° — UTCEF · netherlands".
+ * Persistent header element (PRD §5.6): "1.2 kn @ 108° · Astronomical".
  * One glance answers "is it working, and which data is it using?" — also a
  * health check. This is the ONLY prediction display in the app (see PRD
  * Non-Goals — this is a data manager, not a current viewer). Lives as the

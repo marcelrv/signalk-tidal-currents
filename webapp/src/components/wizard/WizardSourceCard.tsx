@@ -1,7 +1,7 @@
 import { DatasetEntry } from '../../api/types';
 import { SourceRow, estimatedSizeBytes } from '../../lib/sources';
 import { formatBytes } from '../../lib/format';
-import { TYPE_BADGE } from '../../lib/waterLevel';
+import { TYPE_BADGE, TYPE_DETAIL } from '../../lib/waterLevel';
 
 export function WizardSourceCard({
   row,
@@ -28,7 +28,9 @@ export function WizardSourceCard({
       )}
       <div className="min-w-0 flex-1">
         <div className="flex items-center gap-2 font-medium">
-          <span className="rounded-md bg-surface-2 px-1.5 py-0.5 text-xs font-medium text-muted">{TYPE_BADGE[row.source.type]}</span>
+          <span className="rounded-md bg-surface-2 px-1.5 py-0.5 text-xs font-medium text-muted" title={TYPE_DETAIL[row.source.type]}>
+            {TYPE_BADGE[row.source.type]}
+          </span>
           {recommended && !isInstalled && (
             <span className="rounded-md bg-accent/15 px-1.5 py-0.5 text-xs font-medium text-accent">Recommended</span>
           )}
