@@ -6,12 +6,14 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readlinkSync, rmSync, truncateSync, utimesSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import fsp from 'node:fs/promises';
+import { syncBuiltinESMExports } from 'node:module';
 import { Writable } from 'node:stream';
 import { after, test as nodeTest, type TestContext } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as sleep } from 'node:timers/promises';
 
-import { CHUNK_BYTES, DIR_PREFIX, OUT_FILE } from '../dist/s100WriterProtocol.js';
+import { CHUNK_BYTES, DIR_PREFIX, IN_FILE, OUT_FILE } from '../dist/s100WriterProtocol.js';
 import { S100Dynamicity, S100_MAX_STEPS, type S104Data, type S111Data } from '../dist/s100Types.js';
 import {
   pipeS100Stream,
@@ -1236,4 +1238,77 @@ test('abort() on a reader that already finished keeps a normal end', { skip }, a
   r.abort?.(new Error('late abort'));
   assert.deepEqual(await r[Symbol.asyncIterator]().next(), { done: true, value: undefined });
   await tmpEmpty('a finished reader');
+});
+
+test('an abort while the input file is being written: the rejection waits for the fs write that reads the caller arrays', async () => {
+  await useStub();
+  const realOpen = fsp.open;
+  let entered = false;
+  let release!: () => void;
+  const gate = new Promise<void>((r) => (release = r));
+  (fsp as any).open = async (path: any, ...rest: any[]) => {
+    const fh = await (realOpen as any)(path, ...rest);
+    if (!String(path).endsWith(IN_FILE)) return fh;
+    return {
+      write: async (...a: any[]) => {
+        entered = true;
+        await gate; // the write is "in flight" until released
+        return fh.write(...a);
+      },
+      close: () => fh.close(),
+    };
+  };
+  syncBuiltinESMExports();
+  try {
+    const ac = new AbortController();
+    const p = writeS111Stream(tiny(2), { signal: ac.signal });
+    let settled = false;
+    p.then(
+      () => (settled = true),
+      () => (settled = true),
+    );
+    await waitFor(() => entered, 'the input write to start');
+    ac.abort();
+    await sleep(30); // let any (wrong) immediate rejection surface
+    assert.equal(settled, false, 'not rejected while the write may still read the arrays');
+    release();
+    await assert.rejects(p, { name: 'AbortError' });
+  } finally {
+    release();
+    (fsp as any).open = realOpen;
+    syncBuiltinESMExports();
+  }
+  await tmpEmpty('an abort during the input write');
+  await hooks.reset();
+});
+
+test('pipeS100Stream with a signal: an abort while the LAST chunk is being written rejects and never ends the destination', async () => {
+  await useStub();
+  const stream = await writeS111Stream(tiny(9));
+  const ac = new AbortController();
+  let total = 0;
+  let held: (() => void) | undefined;
+  let finalCalled = false;
+  const dest = new Writable({
+    write(chunk, _enc, cb) {
+      total += chunk.length;
+      if (total >= stream.size)
+        held = cb; // the last write's callback is held
+      else cb();
+    },
+    final(cb) {
+      finalCalled = true;
+      cb();
+    },
+  });
+  const piped = pipeS100Stream(stream, dest, ac.signal);
+  piped.catch(() => undefined);
+  await waitFor(() => held !== undefined, 'the last chunk to be written');
+  ac.abort();
+  await assert.rejects(piped, { name: 'AbortError' });
+  held!();
+  await sleep(10);
+  assert.equal(finalCalled, false, 'the destination was not ended');
+  await tmpEmpty('an abort on the last chunk');
+  await hooks.reset();
 });

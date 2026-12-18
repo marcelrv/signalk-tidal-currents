@@ -948,7 +948,10 @@ export function createUtcefSource(dir: string, checkIntervalMs = 60_000): UtcefS
             const loaded = loadUtcefDir(dir, fileCache);
             data = loaded;
             error = null;
-            pendingRetry = !!loaded?.retry; // the per-file cache keeps the reload cheap
+            // The per-file cache keeps a reload cheap. A file replaced between the scan and its read (or restored to the scanned
+            // size/mtime afterwards) leaves the snapshot stale under a matching signature: when the directory no longer looks
+            // as scanned, reload at the next check as well.
+            pendingRetry = !!loaded?.retry || currentSignature() !== sig;
           } catch (e) {
             data = null;
             error = e instanceof Error ? e.message : String(e);

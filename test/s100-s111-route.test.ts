@@ -17,7 +17,7 @@ import { getEventListeners } from 'node:events';
 import { Writable } from 'node:stream';
 import { after, test as nodeTest, type TestContext } from 'node:test';
 
-import { ApiState, registerS100Routes } from '../dist/api.js';
+import { ApiState, handleS111, registerS100Routes } from '../dist/api.js';
 import { createResolveCtxForBox, parseBboxWrap } from '../dist/bbox.js';
 import { CurrentsApiError } from '../dist/currentsApi.js';
 import { createS100Api } from '../dist/currentsS100Api.js';
@@ -26,7 +26,7 @@ import { stationReachKm } from '../dist/resolve.js';
 import { QueueFullError } from '../dist/s100Queue.js';
 import { S100BudgetError, S100NoDataError, S100RequestError, sampleS111Grid } from '../dist/s100Sample.js';
 import { sampleS111Stations } from '../dist/s100SampleStations.js';
-import { mapS111Failure, runS111, s111Stats } from '../dist/s100S111Route.js';
+import { mapS111Failure, plainDecimal, runS111, s111Stats } from '../dist/s100S111Route.js';
 import type { S111Data } from '../dist/s100Types.js';
 import { S100UnavailableError, pipeS100Stream, s100WriterAvailable, s100WriterTestHooks as hooks } from '../dist/s100Writer.js';
 import { createUtcefSource } from '../dist/utcef.js';
@@ -1019,10 +1019,44 @@ test('413 near year 9999: no suggested end serialises past what the parser accep
     const r = await get(srv.base, q);
     assert.equal(r.status, 413, r.body.toString());
     const sg = r.json().suggestion;
-    for (const v of [sg.end, sg.step]) assert.ok(v === undefined || !String(v).startsWith('+'), String(v));
-    const next = `/s111?bbox=${BOX}&layout=stations&start=9999-12-31T00:00:00Z&end=${sg.end ?? '9999-12-31T23:59:59Z'}&step=${sg.step ?? 'PT1S'}`;
-    assert.notEqual((await get(srv.base, next)).status, 400);
+    const offered = Object.entries(sg).filter(([, v]) => v !== undefined) as [string, string][];
+    assert.ok(offered.length >= 1, 'the 413 offers at least one suggestion');
+    for (const [k, v] of offered) assert.ok(!String(v).startsWith('+') && !String(v).startsWith('-'), `${k}=${v}`);
+    // Each offered option, applied on its own, gives a file.
+    for (const [k, v] of offered) {
+      const p = { end: '9999-12-31T23:59:59Z', step: 'PT1S', [k]: v };
+      const next = `/s111?bbox=${BOX}&layout=stations&start=9999-12-31T00:00:00Z&end=${p.end}&step=${p.step}`;
+      assert.equal((await get(srv.base, next)).status, 200, `${k}=${v}`);
+    }
   } finally {
     await srv.close();
   }
+});
+
+test('plainDecimal: exponents are expanded exactly, without rounding (also for large values)', () => {
+  assert.equal(plainDecimal(1e-7), '0.0000001');
+  assert.equal(plainDecimal(1.5e-7), '0.00000015');
+  assert.equal(plainDecimal(1.2345e-13), '0.00000000000012345');
+  assert.equal(plainDecimal(1e21), '1000000000000000000000');
+  assert.equal(plainDecimal(1.5e22), '15000000000000000000000');
+  assert.equal(plainDecimal(12.5), '12.5');
+  assert.equal(plainDecimal(0), '0');
+  assert.equal(plainDecimal(NaN), 'NaN');
+});
+
+test('handleS111: a client that hung up while the handler module was being imported starts nothing', async () => {
+  const before = s111Stats().generations;
+  let answered = false;
+  const res: any = {
+    on: (_e: string, cb: () => void) => cb(), // the close fires before the import resolves
+    off: () => undefined,
+    status: () => res,
+    json: () => (answered = true),
+    setHeader: () => undefined,
+    setTimeout: () => undefined,
+    end: () => (answered = true),
+  };
+  await handleS111(stateOf({ utcef: { 'u.utcef': SPECS } }), { query: { bbox: BOX }, headers: {} } as any, res);
+  assert.equal(answered, false);
+  assert.equal(s111Stats().generations, before);
 });

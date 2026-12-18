@@ -321,7 +321,14 @@ export async function runS111(state: ApiState, query: Record<string, unknown>, o
   // Waiters of one run may have asked with a differently defaulted window (same ETag, different name hash), and the job
   // may have recomputed the depths after a data change: every waiter derives its OWN name from the job's depths.
   const { depths, ...rest } = answer;
-  return { kind: 'file', ...rest, fileName: s111FileName(req, depths) };
+  const ownName = s111FileName(req, depths);
+  // The job may have produced a different ETag than the one this request queued under (data changed meanwhile): the
+  // waiter's own If-None-Match is checked against what was actually made.
+  if (!matched && ifNoneMatch(opts.ifNoneMatch, answer.etag)) {
+    answer.reader.destroy();
+    return { kind: 'notModified', etag: answer.etag, fileName: ownName };
+  }
+  return { kind: 'file', ...rest, fileName: ownName };
 }
 
 // ── HTTP adapter ──
@@ -424,11 +431,15 @@ export async function handleS111Request(state: ApiState, req: Req, res: Res, isR
 const SECOND_CONSUME = 'the s111 body was already consumed or destroyed';
 
 /** A number as a plain decimal (no exponent notation), as the query parser requires; non-finite stays `NaN` / `Infinity` (a 400). */
-function plainDecimal(n: number): string {
-  const s = String(n);
-  if (!Number.isFinite(n) || !/e/i.test(s)) return s;
-  const t = n.toFixed(12).replace(/0+$/, '').replace(/\.$/, '');
-  return t === '' || t === '-0' ? '0' : t;
+export function plainDecimal(n: number): string {
+  const s = String(n); // the shortest string that round-trips: the exponent is expanded exactly, nothing is rounded
+  const m = /^(-?)(\d+)(?:\.(\d+))?e([+-]\d+)$/i.exec(s);
+  if (!Number.isFinite(n) || !m) return s;
+  const digits = m[2] + (m[3] ?? '');
+  const point = m[2].length + Number(m[4]); // where the decimal point falls within `digits`
+  if (point <= 0) return `${m[1]}0.${'0'.repeat(-point)}${digits}`;
+  if (point >= digits.length) return `${m[1]}${digits}${'0'.repeat(point - digits.length)}`;
+  return `${m[1]}${digits.slice(0, point)}.${digits.slice(point)}`;
 }
 
 /** The query strings the HTTP route takes, from the in-process arguments (`bbox` as `west,south,east,north`). */
@@ -494,7 +505,7 @@ export async function runS111InProcess(
     async pipeTo(w: Writable): Promise<void> {
       const r = take();
       try {
-        await pipeS100Stream(r, w);
+        await pipeS100Stream(r, w, signal);
       } finally {
         done();
       }

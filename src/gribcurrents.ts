@@ -732,7 +732,7 @@ export function createGribSource(dir: string, checkIntervalMs = 60_000): GribSou
           pendingRetry = false;
           try {
             data = loadGribDir(dir, fileCache);
-            pendingRetry = !!data?.retry;
+            pendingRetry = !!data?.retry || currentSignature() !== sig; // see createUtcefSource: a file replaced during the load
             error = null;
           } catch (e) {
             data = null;

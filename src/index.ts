@@ -554,7 +554,8 @@ function pluginConstructor(app: any) {
         const stamp = harmonicStamp();
         try {
           const data: HarmonicsData = loadHarmonicsDir(dataDir);
-          loadedStamp = stamp;
+          // A file replaced between the stamp and the read (and maybe restored since) would leave stale data under a matching stamp.
+          loadedStamp = harmonicStamp() === stamp ? stamp : '';
           state.data = data;
           state.error = null;
           updateStatus();

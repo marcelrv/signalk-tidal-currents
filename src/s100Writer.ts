@@ -206,6 +206,8 @@ interface Job {
   dir?: string;
   /** The child is done with the job (its file is complete). */
   ended: boolean;
+  /** Settles (never rejects) when the input file write is over; set while it runs. */
+  writing?: Promise<void>;
 }
 
 /** Delete a job's temp directory, after the child that may still write into it has exited. */
@@ -542,7 +544,14 @@ async function submit(header: JobHeader, data: S111Data | S104Data, signal?: Abo
   const v = await s100WriterAvailable();
   if (!v.ok) throw new S100UnavailableError(v.reason);
   if (signal?.aborted) throw abortError(); // it may have been aborted while we awaited
-  return new Promise<S100SharedFile>((open, fail) => {
+  return new Promise<S100SharedFile>((open, reject) => {
+    // A rejection is the caller's cue to reuse the arrays (its pooled slab): never deliver one while an fs write is still
+    // reading them. The write stops at its next step once the job is no longer current, so the wait is one write long.
+    const fail = (err: Error): void => {
+      const w = job.writing;
+      if (w) void w.then(() => reject(err));
+      else reject(err);
+    };
     const job: Job = { header, data, signal, open, fail, ended: false, refs: 0 };
     if (signal) {
       job.onAbort = () => {
@@ -667,9 +676,14 @@ async function runJob(c: ChildProcess, id: number, job: Job): Promise<void> {
   if (!live()) return discard(job, c); // cancelled while the directory was being made
   let expected = 0;
   for (const seg of inputSegments(job.header)) expected += seg.length * seg.bytesPerElement;
-  const written = await writeInput(join(dir, IN_FILE), job, live).finally(() => {
+  const writing = writeInput(join(dir, IN_FILE), job, live).finally(() => {
     job.data = undefined; // the stream must not keep the caller's arrays alive
   });
+  job.writing = writing.then(
+    () => undefined,
+    () => undefined,
+  );
+  const written = await writing;
   if (!live()) return;
   if (written !== expected) throw new Error(`S-100 writer: wrote ${written} input bytes, expected ${expected}`);
   await sendMsg(c, { type: 'job', id, header: job.header, dir, inputBytes: expected });
@@ -861,13 +875,15 @@ export const s100WriterTestHooks = {
  * callback is awaited before the next chunk is pulled. If the destination errors or closes early the stream
  * is destroyed and the promise rejects; on a stream error the destination is left to the caller.
  * A stall, abort or destroy of the source also ends a write that never calls back (the destination stays connected but
- * stops reading); the write of the LAST chunk is not covered, because the stream has finished by then.
+ * stops reading); the write of the LAST chunk is not covered by that, because the stream has finished by then.
+ * An optional `signal` covers it: once aborted (also during the last write or `end`) the copy rejects with an AbortError
+ * and never ends the destination.
  */
 // Contract: only `write(chunk, cb)` and `end(cb)` are used and the next chunk is pulled after the write callback. The
 // destination must call that callback for every write: a wrapper that does not (`compression` drops it when it actually
 // compresses) would hang the copy, so callers must bypass such wrappers (the /s111 route sends `Cache-Control: no-transform`,
 // which `compression` honours).
-export async function pipeS100Stream(stream: S100FileStream, dest: Writable): Promise<void> {
+export async function pipeS100Stream(stream: S100FileStream, dest: Writable, signal?: AbortSignal): Promise<void> {
   let gone: Error | undefined;
   let wake!: () => void;
   // Settles when the destination fails or closes: a write whose callback never comes (a destroyed Writable) must not hang us.
@@ -888,8 +904,11 @@ export async function pipeS100Stream(stream: S100FileStream, dest: Writable): Pr
     throw e;
   });
   ended?.catch(() => undefined);
+  const onSignal = (): void => onGone(abortError());
   dest.once('error', onError);
   dest.once('close', onClose);
+  signal?.addEventListener('abort', onSignal, { once: true });
+  if (signal?.aborted) onSignal();
   try {
     try {
       for await (const chunk of stream) {
@@ -922,5 +941,6 @@ export async function pipeS100Stream(stream: S100FileStream, dest: Writable): Pr
     // Leave no listener behind: a later error on the destination must not be swallowed by this finished copy.
     dest.off('error', onError);
     dest.off('close', onClose);
+    signal?.removeEventListener('abort', onSignal);
   }
 }

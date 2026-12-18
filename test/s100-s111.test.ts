@@ -646,6 +646,7 @@ test('UTCEF: an unstable file skipped, then every file deleted: the next check r
   fs.rmSync(target);
   const after = state.utcef!.get();
   assert.equal(after?.currentStations.length ?? 0, 0, 'the deleted station is gone');
+  assert.equal(after?.retry, undefined, 'the reload cleared the retry flag');
 });
 
 test('GRIB source: a file that keeps changing while read is skipped (GRIB retries at the next check)', () => {

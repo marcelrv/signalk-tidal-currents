@@ -63,6 +63,7 @@ export interface Res {
   setHeader?(name: string, value: string | number | readonly string[]): unknown;
   setTimeout?(ms: number, cb?: () => void): unknown;
   on?(event: 'close', cb: () => void): unknown;
+  off?(event: 'close', cb: () => void): unknown;
   end?(): unknown;
   destroy?(): unknown;
   removeHeader?(name: string): unknown;
@@ -495,9 +496,22 @@ export async function handleCoverage(state: ApiState, req: Req, res: Res, stillR
  * with a fixed message, the cause logged).
  */
 export async function handleS111(state: ApiState, req: Req, res: Res, stillRunning?: () => boolean): Promise<void> {
+  // A client may hang up while the module is still being imported: the handler registers its own 'close' listener only
+  // afterwards and would never see that event, so watch for it here and do not start a generation nobody waits for.
+  let closed = false;
+  const onClose = (): void => {
+    closed = true;
+  };
   try {
-    const { handleS111Request } = await import('./s100S111Route.js');
-    await handleS111Request(state, req, res, stillRunning);
+    res.on?.('close', onClose);
+    let handle: typeof import('./s100S111Route.js').handleS111Request;
+    try {
+      ({ handleS111Request: handle } = await import('./s100S111Route.js'));
+    } finally {
+      res.off?.('close', onClose);
+    }
+    if (closed) return;
+    await handle(state, req, res, stillRunning);
   } catch (e) {
     console.warn(
       `[signalk-tidal-currents] /s111 failed (could not import s100S111Route.js or it threw; a failed import stays cached until the server is restarted): ${e instanceof Error ? (e.stack ?? e.message) : String(e)}`,
