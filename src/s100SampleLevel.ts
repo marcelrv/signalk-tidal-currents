@@ -26,7 +26,7 @@
  */
 
 import { BboxWrap } from './bbox.js';
-import { locateGridCell } from './grib2.js';
+import { type Grib2Grid, locateGridCell } from './grib2.js';
 import { LevelSeries, levelSeriesInRange, waterLevelSeriesSample } from './gribwaterlevel.js';
 import {
   PlanShape,
@@ -179,20 +179,47 @@ export function levelCellMask(series: LevelSeries): Uint8Array {
 /**
  * Build the per-node "valued in any slot" flags of every series of the data without blocking the event loop for long
  * (`yieldTurn` runs between blocks; default one `setImmediate`). Call it before the synchronous contributor / ETag block so
- * `levelHasValueInBoxWindow` finds them cached. Idempotent.
+ * `levelHasValueInBoxWindow` finds them cached. Idempotent. Rejects with `AbortError` when `signal` aborts (checked before each
+ * series and between blocks).
  */
-export async function prepareLevelSeries(list: readonly LevelSeries[], yieldTurn: () => Promise<void> = turnNow): Promise<void> {
+export async function prepareLevelSeries(
+  list: readonly LevelSeries[],
+  yieldTurn: () => Promise<void> = turnNow,
+  signal?: AbortSignal,
+): Promise<void> {
   for (const s of list) {
+    if (signal?.aborted) throw abortError();
     const gen = buildValued(s);
     for (;;) {
       const r = gen.next();
       if (r.done) break;
       await yieldTurn();
+      if (signal?.aborted) throw abortError();
     }
   }
 }
 
 const turnNow = (): Promise<void> => new Promise<void>((r) => setImmediate(r));
+
+/**
+ * True only when no node of the plan (rows between `latA` and `latB`, columns at `lons`) can be inside `g`: the same
+ * latitude and (wrapped) longitude tests `locateGridCell` uses, on the extent instead of every node. Conservative: false when unsure.
+ */
+function gridDisjointFromPlan(g: Grib2Grid, latA: number, latB: number, lons: ArrayLike<number>): boolean {
+  if (g.nj <= 1 || g.ni <= 1) return false;
+  const lo = Math.min(g.lat0, g.lat0 + (g.nj - 1) * g.dj);
+  const hi = Math.max(g.lat0, g.lat0 + (g.nj - 1) * g.dj);
+  const eps = Math.abs(g.dj) * 1e-6 + 1e-9;
+  if (Math.max(latA, latB) < lo - eps || Math.min(latA, latB) > hi + eps) return true;
+  if (g.globalLon) return false;
+  const span = (g.ni - 1) * g.di;
+  const tol = Math.abs(g.di) * 1e-6 + 1e-9;
+  for (let c = 0; c < lons.length; c++) {
+    const d = (((lons[c] - g.lon0) % 360) + 360) % 360;
+    if (d <= span + tol || 360 - d < tol) return false;
+  }
+  return true;
+}
 
 // ── Planning ──
 
@@ -393,6 +420,8 @@ async function sampleLevel(req: S104SampleRequest, opts: S104SampleOptions, prob
       if (st) return st;
       st = new Uint8Array(nodes);
       const h = higher[j];
+      // A higher grid that cannot contain any node of this plan owns nothing here: skip its mask and the node scan (all 0).
+      if (gridDisjointFromPlan(h.grid, lat(0), lat(plan.rows - 1), plan.lons)) return (stats[j] = st);
       const mask = await runAsync(buildMask(h), turn);
       let work = 0;
       for (let r = 0; r < plan.rows; r++) {
