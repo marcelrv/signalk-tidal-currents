@@ -298,12 +298,14 @@ test('304: a matching If-None-Match (weak, stripped, listed, *) answers without 
     const first = await get(srv.base, gridQ(3));
     assert.equal(first.status, 200);
     const etag = String(first.headers.etag);
+    const cd = String(first.headers['content-disposition']);
     const before = s111Stats();
     for (const header of [etag, etag.replace(/^W\//, ''), `"nope", ${etag}`, `W/"other", ${etag.replace(/^W\//, '')}`, '*']) {
       const r = await get(srv.base, gridQ(3), { 'If-None-Match': header });
       assert.equal(r.status, 304, header);
       assert.equal(r.body.length, 0);
       assert.equal(r.headers.etag, etag);
+      assert.equal(r.headers['content-disposition'], cd, 'the 304 carries the 200 file name');
       assert.equal(r.headers['cache-control'], 'no-cache, no-transform');
     }
     const after = s111Stats();

@@ -229,8 +229,8 @@ export function createChangeHub(state: ApiState, isRunning: () => boolean, opts:
       computing = true;
       let next: Snapshot;
       try {
-        // The ETags come from live file stats: the loaders must serve what the disk holds before they are read (their
-        // reloads are part of this run).
+        // The current ETags come from live file stats, the water-level ones from the load signatures of the data as loaded:
+        // either way the loaders must serve what the disk holds before they are read (their reloads are part of this run).
         state.refreshSources?.();
         next = mod.takeSnapshot(state, level);
       } finally {

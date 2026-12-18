@@ -799,7 +799,7 @@ export const NO_CURRENT_DATA = 'no current data loaded';
  * valued in ANY slot; otherwise the count at the first slot that has a valued node in the box (so a series is not
  * omitted because one slot is NaN there). 0 = nothing in the box.
  */
-function seriesNodesInBox(series: LevelSeries, box: BboxWrap): number {
+export function seriesNodesInBox(series: LevelSeries, box: BboxWrap): number {
   if (series.valuedMask) return gridValuedNodesInBox(series.grid, box, series.valuedMask);
   for (const slot of series.slots) {
     const n = gridValuedNodesInBox(series.grid, box, slot.values);
@@ -808,53 +808,85 @@ function seriesNodesInBox(series: LevelSeries, box: BboxWrap): number {
   return 0;
 }
 
-/**
- * The water-level sources of the loaded data that reach the box: one per series (grid geometry x served datum), in the
- * loader's order (finest first). Ids come from `WaterLevelData.seriesIds` (the manifest install id, `wl:<file>` for a
- * hand-dropped file) and are assigned before the box filter, so a box never changes them. A series with no valued node
- * in the box is not listed. The datum fields come from the series' `ServedDatum`, i.e. from the loader's own rule, so
- * `/coverage` and the later `/s104` cannot disagree. ETag and `lastUpdated` cover the series' files and the separation
- * grid applied to it (size and mtime), extent, resolution, time and datum.
- */
-export function waterLevelSourcesOf(data: WaterLevelData, box: BboxWrap, skipCounts = false): WaterLevelSourceInput[] {
-  const statMemo: StatMemo = new Map();
-  const ids = data.seriesIds;
-  const out: WaterLevelSourceInput[] = [];
-  // Eligible series in the order of `waterLevelGroups` (datum group by group, ranked inside), the others after, in loader order.
-  const grouped = data.groups.flatMap((g) => g.series);
-  const inGroup = new Set(grouped);
-  for (const series of [...grouped, ...data.series.filter((x) => !inGroup.has(x))]) {
-    const g = series.grid;
-    if (series.slots.length === 0) continue;
-    const id = ids.get(series)!;
-    const nodes = skipCounts ? 1 : seriesNodesInBox(series, box); // skipCounts: the change snapshot counts no nodes
-    if (nodes === 0) continue;
-    const lonSpan = (g.ni - 1) * g.di;
-    const span = unionArcs([{ start: g.lon0, width: g.globalLon || lonSpan >= 360 - g.di / 2 ? 360 : lonSpan }]);
-    if (!span) continue;
-    const times = series.slots.map((s) => s.time);
-    const d = series.datum;
-    const files = d.via ? [...series.files, d.via.grid] : series.files;
-    const ident: Ident = { id, dir: data.dir, files, version: undefined, stats: statMemo };
-    const extent = { west: span.west, south: floor6(g.lat0), east: span.east, north: ceil6(g.lat0 + (g.nj - 1) * g.dj) };
-    const resolution = { dLon: round6(g.di), dLat: round6(g.dj) };
-    const time = {
+/** What `/coverage` reports of a series besides its datum: extent, resolution and times; null for a series with no slots or no longitude span. */
+function levelSeriesInfo(series: LevelSeries): Pick<WaterLevelSourceInput, 'extent' | 'resolution' | 'time'> | null {
+  const g = series.grid;
+  if (series.slots.length === 0) return null;
+  const lonSpan = (g.ni - 1) * g.di;
+  const span = unionArcs([{ start: g.lon0, width: g.globalLon || lonSpan >= 360 - g.di / 2 ? 360 : lonSpan }]);
+  if (!span) return null;
+  const times = series.slots.map((s) => s.time);
+  return {
+    extent: { west: span.west, south: floor6(g.lat0), east: span.east, north: ceil6(g.lat0 + (g.nj - 1) * g.dj) },
+    resolution: { dLon: round6(g.di), dLat: round6(g.dj) },
+    time: {
       start: new Date(times[0]).toISOString(),
       end: new Date(times[times.length - 1]).toISOString(),
       steps: stepsOf([times]).map(isoDuration),
       count: times.length,
-    };
+    },
+  };
+}
+
+/** The files a series' values come from: its water-level files and the separation grid applied to it. */
+const levelFilesOf = (series: LevelSeries): string[] => (series.datum.via ? [...series.files, series.datum.via.grid] : series.files);
+
+/**
+ * The `/coverage` ETag of one water-level source, from the LOAD signatures of its files (`WaterLevelData.fileSigs`, never
+ * the live disk: the loaded values lag it until the next re-check), the separation grid applied to it, its extent,
+ * resolution, time and datum. ONE function for `/coverage` and `/s104`, so the ETag a client sees in the source list and
+ * the one inside the file's ETag cannot drift. Null for a series `/coverage` does not list (no slots, no span).
+ */
+export function waterLevelSourceEtag(data: WaterLevelData, series: LevelSeries): string | null {
+  const info = levelSeriesInfo(series);
+  const id = data.seriesIds.get(series);
+  if (!info || id === undefined) return null;
+  const files = levelFilesOf(series);
+  return `"s-${sha([id, ...files.map((f) => `${f}:${data.fileSigs.get(f) ?? 'gone'}`), JSON.stringify([info.extent, info.resolution, info.time, series.datum])].join('\n'))}"`;
+}
+
+/** Newest mtime among the load signatures of a series' files (epoch ms), or null when none is known. */
+export function waterLevelSeriesMtime(data: WaterLevelData, series: LevelSeries): number | null {
+  let max: number | null = null;
+  for (const f of levelFilesOf(series)) {
+    const sig = data.fileSigs.get(f);
+    if (sig === undefined || sig.startsWith('unstable:')) continue; // changed while read: no known file version
+    const m = Number(sig.split(':')[1]);
+    if (Number.isFinite(m) && (max === null || m > max)) max = m;
+  }
+  return max;
+}
+
+/**
+ * The water-level sources of the loaded data that reach the box: one per series (grid geometry x served datum), eligible
+ * ones first in the order of `waterLevelGroups` (datum group by group, ranked inside), the others after in loader order.
+ * Ids come from `WaterLevelData.seriesIds` (the manifest install id, `wl:<file>` for a
+ * hand-dropped file) and are assigned before the box filter, so a box never changes them. A series with no valued node
+ * in the box is not listed. The datum fields come from the series' `ServedDatum`, i.e. from the loader's own rule, so
+ * `/coverage` and `/s104` cannot disagree. ETag ({@link waterLevelSourceEtag}) and `lastUpdated` cover the series' files and the
+ * separation grid applied to it (their load signatures), extent, resolution, time and datum.
+ */
+export function waterLevelSourcesOf(data: WaterLevelData, box: BboxWrap, skipCounts = false): WaterLevelSourceInput[] {
+  const ids = data.seriesIds;
+  const out: WaterLevelSourceInput[] = [];
+  const grouped = data.groups.flatMap((g) => g.series);
+  const inGroup = new Set(grouped);
+  for (const series of [...grouped, ...data.series.filter((x) => !inGroup.has(x))]) {
+    const info = levelSeriesInfo(series);
+    if (!info) continue;
+    const nodes = skipCounts ? 1 : seriesNodesInBox(series, box); // skipCounts: the change snapshot counts no nodes
+    if (nodes === 0) continue;
+    const d = series.datum;
+    const mtime = waterLevelSeriesMtime(data, series);
     out.push({
-      id,
-      extent,
-      resolution,
-      time,
+      id: ids.get(series)!,
+      ...info,
       nodesInBox: nodes,
-      lastUpdated: lastUpdated(ident),
+      lastUpdated: mtime === null ? null : new Date(mtime).toISOString(),
       datum: d.fileDatum,
       datumMethod: d.method,
       served: d,
-      etag: `"s-${sha([id, ...files.map((f) => statSig(ident, f)), JSON.stringify([extent, resolution, time, d])].join('\n'))}"`,
+      etag: waterLevelSourceEtag(data, series)!,
     });
   }
   return out;

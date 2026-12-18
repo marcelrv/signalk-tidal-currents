@@ -26,7 +26,7 @@
 import { GribSource, GridSeries, gribLatticeWindow, gribSeriesDefinedAt, gribSummary } from './gribcurrents.js';
 import type { ChangeHub } from './changeEvents.js';
 import { CURRENTS_API_PROVIDER_ID } from './currentsApi.js';
-import type { S111InProcessOptions, S111InProcessResult } from './currentsS100Api.js';
+import type { S104InProcessOptions, S104InProcessResult, S111InProcessOptions, S111InProcessResult } from './currentsS100Api.js';
 import type { WaterLevelHolder } from './waterLevelHolder.js';
 import { HarmonicsData, IdxStation } from './harmonics.js';
 import { DatasetRankEntry, SourceType } from './priority.js';
@@ -62,7 +62,7 @@ export interface Res {
   json(body: unknown): void;
   status(code: number): Res;
   /**
-   * The streaming routes (`/s111`) also need these; a real http response has them all, the in-process capture none.
+   * The streaming routes (`/s111`, `/s104`) also need these; a real http response has them all, the in-process capture none.
    * The response is a Node `Writable` for the body.
    */
   setHeader?(name: string, value: string | number | readonly string[]): unknown;
@@ -121,8 +121,9 @@ export interface ApiState {
   waterLevel?: WaterLevelHolder | null;
   /**
    * Brings the loaders up to date with the disk NOW (legacy harmonic pair, GRIB, UTCEF; reloads only what changed). Set by
-   * the plugin; read by the S-100 change events before each snapshot, whose ETags come from live file stats, so the data
-   * they describe must be the data being served.
+   * the plugin; read by the S-100 change events before each snapshot, whose current ETags come from live file stats, so the data
+   * they describe must be the data being served. (Water level is refreshed by the snapshot itself: `holder.refresh()`; its
+   * ETags hash the load signatures.)
    */
   refreshSources?: () => void;
 }
@@ -551,6 +552,46 @@ export async function s111InProcess(
 }
 
 /**
+ * `GET /s104` (S-100 water level): a stub like {@link handleS111}: `s100S104Route.js` (the sampler behind it; the writer,
+ * queue and pool are shared with `/s111`) is imported on the first request. The route answers every 4xx/5xx itself; a
+ * rejection here is a bug (500 with a fixed message, the cause logged).
+ */
+export async function handleS104(state: ApiState, req: Req, res: Res, stillRunning?: () => boolean): Promise<void> {
+  // A client may hang up while the module is still being imported: see handleS111.
+  let closed = false;
+  const onClose = (): void => {
+    closed = true;
+  };
+  try {
+    res.on?.('close', onClose);
+    let handle: typeof import('./s100S104Route.js').handleS104Request;
+    try {
+      ({ handleS104Request: handle } = await import('./s100S104Route.js'));
+    } finally {
+      res.off?.('close', onClose);
+    }
+    if (closed) return;
+    await handle(state, req, res, stillRunning);
+  } catch (e) {
+    console.warn(
+      `[signalk-tidal-currents] /s104 failed (could not import s100S104Route.js or it threw; a failed import stays cached until the server is restarted): ${e instanceof Error ? (e.stack ?? e.message) : String(e)}`,
+    );
+    res.status(500).json({ error: 's104 unavailable' });
+  }
+}
+
+/** The in-process `tidalCurrentsS100.s104`: the same core as {@link handleS104}, through the same lazy import. */
+export async function s104InProcess(
+  state: ApiState,
+  bbox: { west: number; south: number; east: number; north: number },
+  opts: S104InProcessOptions,
+  stillRunning?: () => boolean,
+): Promise<S104InProcessResult> {
+  const { runS104InProcess } = await import('./s100S104Route.js');
+  return runS104InProcess(state, bbox, opts, stillRunning);
+}
+
+/**
  * The S-100 routes. Registered only on the `/plugins/signalk-tidal-currents`
  * router (behind `router.access('readonly')`), never on the
  * `/signalk/v2/api/currents` mount, which has no access gate.
@@ -581,6 +622,15 @@ export function registerS100Routes(
     }
     handleS111(state, req, res, isRunning).catch((e) => {
       console.warn(`[signalk-tidal-currents] /s111: could not answer: ${e instanceof Error ? (e.stack ?? e.message) : String(e)}`);
+    });
+  });
+  router.get('/s104', (req, res) => {
+    if (isRunning && !isRunning()) {
+      res.status(503).json({ error: `${CURRENTS_API_PROVIDER_ID} is not running` });
+      return;
+    }
+    handleS104(state, req, res, isRunning).catch((e) => {
+      console.warn(`[signalk-tidal-currents] /s104: could not answer: ${e instanceof Error ? (e.stack ?? e.message) : String(e)}`);
     });
   });
   if (events) registerS100EventsRoute(router, events.hub, events.admission, isRunning);

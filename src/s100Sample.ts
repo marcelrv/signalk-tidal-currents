@@ -70,7 +70,7 @@ export const MAX_EPOCH_MS = 8.64e15;
 export const S100_DEFAULT_YIELD_MS = 20;
 
 const RAD2DEG = 180 / Math.PI;
-const EPS = 1e-9;
+export const EPS = 1e-9;
 /** Nodes between clock checks inside a step. */
 const CHUNK_NODES = 2048;
 
@@ -266,6 +266,15 @@ function windowSlots(series: GridSeries, start: number, end: number, depth?: num
   const all = series.slots;
   const idx: number[] = [];
   for (let i = 0; i < all.length; i++) if (depth === undefined || depthKey(all[i].depth) === depth) idx.push(i);
+  return windowIndexes(all, idx, start, end);
+}
+
+/**
+ * The window rule on its own: of `idx` (indexes into `all`, ascending in time), those in [start, end] plus the bracketing
+ * ones (last at or before start, first at or after end) where the window overlaps them. Shared with the S-104 sampler,
+ * so a water-level series is windowed exactly like a current series.
+ */
+export function windowIndexes(all: readonly { time: number }[], idx: readonly number[], start: number, end: number): number[] {
   const n = idx.length;
   if (n === 0 || start > all[idx[n - 1]].time || end < all[idx[0]].time) return [];
   let lo = -1;
@@ -282,7 +291,7 @@ function windowSlots(series: GridSeries, start: number, end: number, depth?: num
 const nodesOf = (p: Plan): number => p.ks.length * p.rows;
 
 /** Output columns of one grid for a box: [stored index, longitude] sorted by longitude, split into regularly spaced runs. */
-function columnRuns(g: GridSeries['grid'], box: BboxWrap, stride: number): Array<{ k: number; lon: number }[]> {
+export function columnRuns(g: GridSeries['grid'], box: BboxWrap, stride: number): Array<{ k: number; lon: number }[]> {
   const found: { k: number; lon: number; part: number }[] = [];
   const seenLon = new Set<number>();
   for (let k = 0; k < g.ni; k += stride) {
@@ -319,7 +328,7 @@ function columnRuns(g: GridSeries['grid'], box: BboxWrap, stride: number): Array
 }
 
 /** Stored row indexes of one grid inside the box's latitudes, every stride-th from row 0. */
-function rowIndexes(g: GridSeries['grid'], box: BboxWrap, stride: number): number[] {
+export function rowIndexes(g: GridSeries['grid'], box: BboxWrap, stride: number): number[] {
   const rowIdx: number[] = [];
   for (let j = 0; j < g.nj; j += stride) {
     const lat = g.lat0 + j * g.dj;
@@ -424,18 +433,67 @@ function plansFor(layers: readonly CtxLayer[], box: BboxWrap, stride: number, st
   return plans;
 }
 
-const stepsOf = (plans: readonly Plan[]): number => plans.reduce((a, p) => Math.max(a, p.slotIdx.length), 0);
+/** What the budget arithmetic needs of one planned instance: its nodes and its time steps. */
+export interface PlanShape {
+  nodes: number;
+  steps: number;
+}
+
+const shapeOf = (p: Plan): PlanShape => ({ nodes: nodesOf(p), steps: p.slotIdx.length });
+export const shapesValues = (plans: readonly PlanShape[]): number => plans.reduce((a, p) => a + p.nodes * p.steps, 0);
+export const shapesSteps = (plans: readonly PlanShape[]): number => plans.reduce((a, p) => Math.max(a, p.steps), 0);
 /**
- * Within the budget and the step cap (and not empty). The cap is per plan, on purpose: `stepsOf(plans)` counts a merged
+ * Within the budget and the step cap (and not empty). The cap is per plan, on purpose: `shapesSteps(plans)` counts a merged
  * fallback series across all its files, which is >= every per-file instance emitted from it, so the writer's per-instance
  * limit (S100_MAX_STEPS) always holds; it is only conservative and may refuse a shape whose per-file instances would each
  * fit (revisit with subproject 6 if needed).
  */
-const fits = (plans: readonly Plan[], budget: number): boolean => {
-  const v = valuesOf(plans);
-  return v > 0 && v <= budget && stepsOf(plans) <= S100_MAX_STEPS;
+export const shapesFit = (plans: readonly PlanShape[], budget: number): boolean => {
+  const v = shapesValues(plans);
+  return v > 0 && v <= budget && shapesSteps(plans) <= S100_MAX_STEPS;
 };
-const valuesOf = (plans: readonly Plan[]): number => plans.reduce((a, p) => a + nodesOf(p) * p.slotIdx.length, 0);
+const stepsOf = (plans: readonly Plan[]): number => shapesSteps(plans.map(shapeOf));
+const valuesOf = (plans: readonly Plan[]): number => shapesValues(plans.map(shapeOf));
+
+/**
+ * Planned-work bounds of a request that is over the budget (`res` stride and `end`); the caller verifies them with a probe
+ * (`verifySuggestion`). `plansAt(stride, end)` plans the same request at another stride and end; `times` are the valid
+ * times of the original plans (the candidates for `end`).
+ */
+export function suggestBounds(
+  plansAt: (stride: number, end: number) => PlanShape[],
+  stride: number,
+  start: number,
+  end: number,
+  budget: number,
+  times: readonly number[],
+): S100Suggestion {
+  const suggestion: S100Suggestion = {};
+  for (let p = 1; p <= 1 << 20; p *= 2) {
+    if (p <= stride) continue;
+    const ps = plansAt(p, end);
+    if (shapesValues(ps) === 0) break; // a coarser stride only has fewer nodes
+    if (shapesFit(ps, budget)) {
+      suggestion.stride = p;
+      break;
+    }
+  }
+  // Latest end that fits at the requested stride: candidates are the slot times after `start`; the value count
+  // (bracketing slots included, via the plan) never decreases with the end, so binary search.
+  const cand = [...new Set(times)].filter((t) => t >= start && t <= end).sort((a, b) => a - b);
+  let lo = 0;
+  let hi = cand.length - 1;
+  let best = -1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    if (shapesFit(plansAt(stride, cand[mid]), budget)) {
+      best = mid;
+      lo = mid + 1;
+    } else hi = mid - 1;
+  }
+  if (best >= 0) suggestion.end = cand[best];
+  return suggestion;
+}
 
 function suggest(
   layers: readonly CtxLayer[],
@@ -447,34 +505,14 @@ function suggest(
   plans: Plan[],
   depth?: number,
 ) {
-  // Planned-work bounds only; the caller verifies them with a probe (`verifySuggestion`).
-  const suggestion: S100Suggestion = {};
-  for (let p = 1; p <= 1 << 20; p *= 2) {
-    if (p <= stride) continue;
-    const ps = plansFor(layers, box, p, start, end, depth);
-    if (valuesOf(ps) === 0) break; // a coarser stride only has fewer nodes
-    if (fits(ps, budget)) {
-      suggestion.stride = p;
-      break;
-    }
-  }
-  // Latest end that fits at the requested stride: candidates are the slot times after `start`; the value count
-  // (bracketing slots included, via plansFor) never decreases with the end, so binary search.
-  const cand = [...new Set(plans.flatMap((pl) => pl.slotIdx.map((i) => pl.series.slots[i].time)))]
-    .filter((t) => t >= start && t <= end)
-    .sort((a, b) => a - b);
-  let lo = 0;
-  let hi = cand.length - 1;
-  let best = -1;
-  while (lo <= hi) {
-    const mid = (lo + hi) >> 1;
-    if (fits(plansFor(layers, box, stride, start, cand[mid], depth), budget)) {
-      best = mid;
-      lo = mid + 1;
-    } else hi = mid - 1;
-  }
-  if (best >= 0) suggestion.end = cand[best];
-  return suggestion;
+  return suggestBounds(
+    (p, e) => plansFor(layers, box, p, start, e, depth).map(shapeOf),
+    stride,
+    start,
+    end,
+    budget,
+    plans.flatMap((pl) => pl.slotIdx.map((i) => pl.series.slots[i].time)),
+  );
 }
 
 // ── Sampling ──

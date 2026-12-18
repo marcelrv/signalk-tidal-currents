@@ -259,3 +259,65 @@ test('two usable grids for one target datum: the one in datumDeps wins, else the
   assert.equal(pinned.series[0].datum.via!.grid, g1);
   near(pinned.series[0].slots[0].values[0], 1.1);
 });
+
+test('groups are ordered by the served datum (lat, mllw, msl), not by grid resolution or load order', () => {
+  // The MSL file has the finest grid and the lexically first name: it must still come after the LAT and MLLW groups.
+  const dir = wlDir({
+    'A_wl_msl.grb2': [level(1, { n: 9, d: 0.05 })],
+    'B_wl_mllw.grb2': [level(2, { n: 5, d: 0.1 })],
+    'C_wl_lat.grb2': [level(3, { n: 5, d: 0.2 })],
+  });
+  const data = loadWaterLevelDir(dir)!;
+  assert.deepEqual(
+    waterLevelGroups(data).map((g) => g.verticalDatum),
+    [23, 12, 3],
+  );
+  assert.deepEqual(
+    data.groups.map((g) => g.series.map((s) => s.datum.servedDatum)),
+    [['lat'], ['mllw'], ['msl']],
+  );
+});
+
+test('fileSigs: size:mtime of every water-level file and separation grid that was read, as loaded', () => {
+  const dir = wlDir({ 'B/B_wl_native.grb2': [level(1)], 'A_wl_lat.grb2': [level(2)], [SEP]: [level(0.5)] });
+  const data = loadWaterLevelDir(dir, {
+    installs: [waterInstall('B/B_wl_native.grb2', { verticalDatum: 'model_native', datumMethod: 'raw' }), sepInstall(SEP)],
+  })!;
+  assert.deepEqual([...data.fileSigs.keys()].sort(), ['A_wl_lat.grb2', 'B/B_wl_native.grb2', SEP]);
+  const st = fs.statSync(path.join(dir, SEP));
+  assert.equal(data.fileSigs.get(SEP), `${st.size}:${st.mtimeMs}`);
+  fs.utimesSync(path.join(dir, SEP), new Date(Date.now() + 9000), new Date(Date.now() + 9000));
+  assert.equal(data.fileSigs.get(SEP), `${st.size}:${st.mtimeMs}`, 'the signature is the one recorded at load, not the live disk');
+});
+
+test('a water-level file replaced during the read is re-read; one that keeps changing gets an unstable signature', () => {
+  const dir = wlDir({ 'A_wl_lat.grb2': [level(1)] });
+  const abs = path.join(dir, 'A_wl_lat.grb2');
+  const bump = (v: number, mtime: number): void => {
+    fs.writeFileSync(abs, encodeGrib2File([level(v)]));
+    fs.utimesSync(abs, mtime, mtime);
+  };
+  // Replaced once during the first read: read again, the signature describes the new bytes.
+  let reads = 0;
+  const once = loadWaterLevelDir(dir, {
+    readFile: (p) => {
+      const buf = fs.readFileSync(p);
+      if (++reads === 1) bump(2, 1_700_000_000);
+      return buf;
+    },
+  })!;
+  assert.equal(reads, 2);
+  near(once.series[0].slots[0].values[0], 2);
+  const st = fs.statSync(abs);
+  assert.equal(once.fileSigs.get('A_wl_lat.grb2'), `${st.size}:${st.mtimeMs}`);
+  // Replaced during every read: the last bytes are used, the signature can never equal a real one.
+  let n = 0;
+  const always = loadWaterLevelDir(dir, {
+    readFile: (p) => {
+      const buf = fs.readFileSync(p);
+      bump(3 + n, 1_700_000_100 + n++);
+      return buf;
+    },
+  })!;
+  assert.ok(always.fileSigs.get('A_wl_lat.grb2')!.startsWith('unstable:'), String(always.fileSigs.get('A_wl_lat.grb2')));
+});

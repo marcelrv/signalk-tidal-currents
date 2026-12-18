@@ -441,13 +441,42 @@ interface TidalCurrentsS100ApiV1 {
         destroy(): void;
       }
   >;
+  s104(
+    bbox: { west: number; south: number; east: number; north: number },
+    opts?: {
+      start?: string; // as s111
+      end?: string;
+      source?: string; // 'merged' (default) or a water-level source id from coverage()
+      verticalDatum?: number; // S-100 code from coverage().files[]: picks the datum group
+      res?: number; // node stride
+      ifNoneMatch?: string;
+      signal?: AbortSignal;
+    },
+  ): Promise<
+    | { notModified: true; etag: string; fileName: string }
+    | {
+        notModified: false;
+        etag: string; // weak: W/"s104-..."
+        fileName: string;
+        size: number;
+        source: string;
+        layout: 'grid';
+        dataCodingFormat: 2;
+        verticalDatum: number; // S-100 code of the file's values (23 LAT, 12 MLLW, 3 MSL)
+        servedDatum: string; // 'lat' | 'mllw' | 'msl'
+        datumValidated: false; // no datum is checked against tide-gauge data yet
+        pipeTo(w: Writable): Promise<void>;
+        chunks(): AsyncIterable<Uint8Array>;
+        bytes(): Promise<Uint8Array>;
+        destroy(): void;
+      }
+  >;
   // Change events: one diff event per coalesced (500 ms) download / delete / priority change / reload.
   // Feature-detect: `typeof handle.onChange === 'function'` (older providers report apiVersion 1 without it).
   onChange(
     listener: (event: S100ChangeEvent) => void,
     opts?: { onReady?(info: { instance: string; seq: number }): unknown },
   ): () => void; // returns unsubscribe (idempotent)
-  // s104(...) is reserved for a later version and not on the handle yet.
 }
 ```
 
@@ -470,7 +499,7 @@ interface TidalCurrentsS100ApiV1 {
   503 takes precedence over parameter validation: an invalid box or quantity
   gets 503 while no current data is loaded, and 400 once data is loaded.
   The route exists on the plugin path only, not on `/signalk/v2/api/currents`.
-  The OpenAPI document (`/coverage` and `/s111` implemented, `/s104` still a draft) is in [docs/s100-openapi.json](https://github.com/marcelrv/signalk-tidal-currents/blob/main/docs/s100-openapi.json).
+  The OpenAPI document (`/coverage`, `/s111` and `/s104`) is in [docs/s100-openapi.json](https://github.com/marcelrv/signalk-tidal-currents/blob/main/docs/s100-openapi.json).
 - `s111` returns the S-111 (surface currents) HDF5 file for a box and a window,
   the same answer as `GET /plugins/signalk-tidal-currents/s111?bbox=...` (one
   code path behind both). `layout: 'grid'` (default) holds the gridded sources
@@ -498,9 +527,25 @@ interface TidalCurrentsS100ApiV1 {
   }
   ```
 
+- `s104` returns the S-104 (water level) HDF5 file for a box and a window, the
+  same answer as `GET /plugins/signalk-tidal-currents/s104?bbox=...` (grid
+  only; no `step` or `depth`). A file holds ONE vertical datum, never mixed:
+  `source: 'merged'` takes the highest-priority datum group that has a value in
+  the box and window (LAT, then MLLW, then MSL), `verticalDatum` picks another
+  group (codes as `coverage().files[]`), and an explicit `source` is a
+  water-level source id of `coverage()` (a 400 when it is unknown, a current
+  source, not eligible, or served as another datum than `verticalDatum`).
+  Heights are metres above that datum, taken straight from the loaded fields.
+  No water level loaded rejects with 503 whatever the current data; 404 is a
+  valid request with no value in the box and window. The ETag, `fileName`,
+  `notModified`, errors, budget (413 with `suggestion` / `bound` for `res` and
+  `end`) and the body are as for `s111`, and `/s104` shares its generation
+  queue (one file at a time across both). An aborted `signal` rejects with an
+  `AbortError` (not a `CurrentsApiError`) and ends an unfinished body with an
+  `AbortError`.
 - No cost for users who do not use S-100: the handle is a tiny object created
   with the plugin instance and emitted at start; the S-100 code loads on the
-  first `coverage()` / `s111()` (or `/coverage`, `/s111`) call.
+  first `coverage()` / `s111()` / `s104()` (or `/coverage`, `/s111`, `/s104`) call.
 
 ## Plugin configuration
 

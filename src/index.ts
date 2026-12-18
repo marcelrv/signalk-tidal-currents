@@ -459,7 +459,8 @@ function pluginConstructor(app: any) {
         updateStatus();
       };
       // S-100 change events: before each snapshot (only when somebody listens) the loaders are brought up to date with the
-      // disk, since the snapshot's ETags come from live file stats while the loaders re-stat at most once a minute.
+      // disk, since the snapshot's current ETags come from live file stats while the loaders re-stat at most once a minute
+      // (water level: the snapshot refreshes the holder itself, and its ETags hash the load signatures).
       // Note: a broken harmonic pair, or a GRIB/UTCEF directory with an unstable file (pendingRetry), is re-parsed on each run
       // while somebody listens (a run is at most one per debounce window and only after a trigger); accepted.
       state.refreshSources = () => {
@@ -789,7 +790,7 @@ function pluginConstructor(app: any) {
 
 /** What was agreed with the charts provider (tidal-currents#19); carried on every S-100 operation as `x-decisions`. */
 const S100_DECISIONS = [
-  'Transport: the charts provider reads the in-process PropertyValue `tidalCurrentsS100` (`{ apiVersion, coverage(), s111(), onChange() }` today; `s104()` is added with its endpoint, which is still a draft), which returns the same answers as these routes. HTTP stays for other clients and tests.',
+  'Transport: the charts provider reads the in-process PropertyValue `tidalCurrentsS100` (`{ apiVersion, coverage(), s111(), s104(), onChange() }`), which returns the same answers as these routes. HTTP stays for other clients and tests.',
   'Files: grid and station data are separate files (one dataCodingFormat per file), as /coverage `files[]` splits them. The provider keys datasets by FILE NAME: every file answer must carry a distinct file name (see `Content-Disposition` on /s111 and /s104; `fileName` in the in-process answer).',
   "Time axes: instances with different time steps (GRIB 1 h, UTCEF 30 min) in one file, and an instance that is FILL at a step where another has data, are fine for the provider's reader.",
   'Bounds: a file whose box crosses +-180 states ISO 19115 bounds, west > east within -180..180 (as /coverage reports them). @dirkwa/s-100 1.4.1 writes that, root bounds included.',
@@ -817,74 +818,10 @@ const S100_SOURCE_PARAM = (description: string) => ({
   description,
 });
 
-const S100_FILE_PARAMS = [
-  S100_BBOX_PARAM,
-  {
-    name: 'start',
-    in: 'query',
-    schema: { type: 'string', format: 'date-time' },
-    description: 'First time. Default: the current UTC hour.',
-  },
-  {
-    name: 'end',
-    in: 'query',
-    schema: { type: 'string', format: 'date-time' },
-    description: 'Last time, inclusive. Default follows from start.',
-  },
-  {
-    name: 'step',
-    in: 'query',
-    schema: { type: 'string', example: 'PT30M', default: 'PT30M' },
-    description:
-      'layout=stations only: step between times as an ISO 8601 duration, a whole number of seconds (e.g. PT30M, PT1H; default PT30M). ' +
-      'Copy one from /coverage `time.defaultStep` or `time.steps`. Grid files use the source own valid times and have no step.',
-  },
-  {
-    name: 'res',
-    in: 'query',
-    schema: { type: 'integer', minimum: 1, default: 1 },
-    description: 'Opt-in thinning by a whole node stride (every res-th node of the source grid from its index 0). Never resamples.',
-  },
-];
-
-const S100_FILE_RESPONSES = (product: string, badRequest: string) => ({
-  '200': {
-    description: `An ${product} HDF5 file (IHO S-100 Part 10c).`,
-    headers: {
-      ETag: {
-        description:
-          'Weak ETag of the answer (as /s111): the contributing datasets (ids, versions, file sizes and mtimes), the source priority, ' +
-          'the station reach and the normalised query. Changes right after a download, delete or priority change.',
-        schema: { type: 'string' },
-      },
-      'Content-Disposition': {
-        description:
-          'REQUIRED, DRAFT: `attachment; filename="<name>.h5"` with a name that is DISTINCT per file (product, layout, depth, source and window, ' +
-          'so the files of one /coverage `files[]` split never share a name): the charts provider keys datasets by file name. ' +
-          'The in-process answer carries the same name as `fileName`.',
-        schema: { type: 'string' },
-      },
-    },
-    content: { 'application/x-hdf5': { schema: { type: 'string', format: 'binary' } } },
-  },
-  '304': { description: 'If-None-Match matched the ETag; no body.' },
-  '400': S100_ERROR_RESPONSE(badRequest),
-  '413': {
-    description: 'More values (nodes x steps) than the budget, or more than the step cap in one instance. Nothing was sampled.',
-    content: { 'application/json': { schema: { $ref: '#/components/schemas/BudgetError' } } },
-  },
-  '501': S100_ERROR_RESPONSE('The S-100 writer (optional dependency @dirkwa/s-100) is missing or unusable, or Node is older than 22.18.'),
-  '503': {
-    description: 'No data loaded, the plugin is stopped, or the generation queue is full (Retry-After says when to retry).',
-    headers: { 'Retry-After': { description: 'Seconds.', schema: { type: 'integer' } } },
-    content: { 'application/json': { schema: { $ref: '#/components/schemas/Error' } } },
-  },
-});
-
 /**
  * The S-100 part of the API as a standalone OpenAPI document (`npm run openapi:dump` writes it to
  * docs/s100-openapi.json for tidal-currents#19) and, merged, of the plugin's `getOpenApi`.
- * Importing this runs nothing: it is a plain object. `/coverage` and `/s111` are implemented; `/s104` is a DRAFT, not mounted yet.
+ * Importing this runs nothing: it is a plain object. `/coverage`, `/s111` and `/s104` are implemented.
  */
 const s100OpenApi = {
   openapi: '3.0.0',
@@ -892,8 +829,8 @@ const s100OpenApi = {
     title: 'Tidal Currents S-100 API (draft)',
     version: '0.1.0',
     description:
-      'S-111 surface currents and S-104 water level from the Tidal Currents plugin. `/coverage`, `/s111` and the change feed `/s100/events` are implemented ' +
-      '(plugin router only, and in process on `tidalCurrentsS100`); `/s104` is a draft (x-status: draft) and is NOT mounted yet. Vertical datum mapping is provisional (router-data#29).',
+      'S-111 surface currents and S-104 water level from the Tidal Currents plugin. `/coverage`, `/s111`, `/s104` and the change feed `/s100/events` are implemented ' +
+      '(plugin router only, and in process on `tidalCurrentsS100`). Vertical datum mapping is provisional (router-data#29).',
   },
   'x-decisions': S100_DECISIONS,
   // The standalone document is served on its own, so its paths are relative to the plugin router.
@@ -1073,7 +1010,7 @@ const s100OpenApi = {
                   '`attachment; filename="S111_tidal-currents_<grid|stations>_<depth>_<source>_<hash>.h5"`. The name is DISTINCT per layout, depth, source, box, res / step and an EXPLICIT window, ' +
                   'so the files of one /coverage `files[]` split never share a name (the charts provider keys datasets by file name). ' +
                   'A defaulted `start` or `end` is left out of the name, so it stays the same from hour to hour and the provider replaces the dataset. ' +
-                  'The in-process answer carries the same name as `fileName`.',
+                  'The 304 and the 200 carry the same name; the in-process answer carries it as `fileName`.',
                 schema: { type: 'string' },
               },
               'Content-Type': { description: '`application/x-hdf5`.', schema: { type: 'string' } },
@@ -1087,6 +1024,14 @@ const s100OpenApi = {
             content: { 'application/x-hdf5': { schema: { type: 'string', format: 'binary' } } },
           },
           '304': {
+            headers: {
+              ETag: { description: 'The same weak ETag as the 200.', schema: { type: 'string' } },
+              'Content-Disposition': {
+                description: 'The same `attachment; filename="..."` as the 200 (the 304 carries no body).',
+                schema: { type: 'string' },
+              },
+              'Cache-Control': { description: '`no-cache, no-transform`.', schema: { type: 'string' } },
+            },
             description:
               'If-None-Match matched the ETag (weak comparison); no body, nothing generated. Carries ETag and Cache-Control. `If-None-Match: *` (only as the whole field value; `*` inside a list never matches) answers 304 whenever an answer could exist: a plan-only pre-check (no sampling, nothing written) runs first, so an empty plan is a 404 and an over-budget request skips the shortcut and ends in the normal 413. Emptiness that depends on cell ownership is only found by sampling, so such a request can still get the 304 (or HEAD 200).',
           },
@@ -1122,27 +1067,142 @@ const s100OpenApi = {
     },
     '/s104': {
       get: {
-        summary: 'S-104 water level file (DRAFT, not mounted)',
-        'x-status': 'draft',
+        summary: 'S-104 water level file',
+        'x-status': 'implemented',
         'x-decisions': S100_DECISIONS,
         description:
-          'DRAFT: not mounted yet (subproject 8c, after router-data#27 and #28). Grid only; one vertical datum per file (merged: the ' +
-          'highest-priority datum group, `/coverage` lists the others). Heights in metres above the datum. Mixed datums are refused.',
+          "One HDF5 file of water level (heights in metres above the file's vertical datum) for a box and a window. Grid only, on the water-level " +
+          "sources' own nodes cut to the box, no resampling: one instance per source, grid geometry and contiguous column run (a grid split at " +
+          '+-180 gives two), each carrying the source id; values are the stored values of the source slots (already in the served datum, after a ' +
+          'separation grid where `/coverage` says `via`), never interpolated, FILL where a node has no value. The times of an instance are its own ' +
+          'valid times inside [start, end] plus the two bracketing ones.\n\n' +
+          'ONE vertical datum per file, never mixed (the root attribute `verticalDatum` is the S-100 code, as /coverage `files[].verticalDatum`). ' +
+          'merged (default) picks the highest-priority datum group that has at least one value in the box AND the window; the groups are ordered by ' +
+          'the served datum (lat, then mllw, then msl, other datums after, ties by code), derived, never configured: a fine MSL grid does not outrank ' +
+          'a LAT chart-datum grid. `verticalDatum` picks a group instead. Inside the group the first series (direct before converted, finest grid, id) ' +
+          'that has a value at a node and time owns it, lower ones are FILL there (an explicit `source=` skips this). A `404` is a valid request with ' +
+          'no value in the box or window (the message says when water level without a served datum is present in the box: see /coverage ' +
+          '`notEligibleReason`); a source that cannot be answered at all is a `400`.\n\n' +
+          'The ETag is WEAK and the answer carries a file name distinct per request (`Content-Disposition`), as for /s111. ' +
+          'GET generates the file through the SAME queue and buffer pool as /s111 (one generation at a time across both routes, up to 4 more ' +
+          'requests wait, requests with the same ETag share one run; a full queue is a 503 with `Retry-After`). HEAD runs the same checks and answers ' +
+          'the headers of the 200 without generating (no `Content-Length`). Registered on `/plugins/signalk-tidal-currents` only. ' +
+          'No datum is checked against tide-gauge data yet: the in-process answer says `datumValidated: false` (as /coverage). ' +
+          'Also available in process: `s104(bbox, opts)` on the separate `tidalCurrentsS100` PropertyValue (`apiVersion` 1), with the same answers from the same code: ' +
+          'the options are `start`, `end`, `source`, `verticalDatum` and `res` plus `ifNoneMatch` and `signal`; it resolves with ' +
+          '`{ notModified: true, etag, fileName }` on a match, otherwise `{ notModified: false, etag, fileName, size, source, layout: "grid", dataCodingFormat: 2, verticalDatum, servedDatum, datumValidated, pipeTo(writable), chunks(), bytes(), destroy() }` ' +
+          '(the body is consumed once, as for `s111`). Every request failure rejects with a `CurrentsApiError` carrying the HTTP status and body of the table below. An aborted `signal` rejects with an `AbortError` (not a `CurrentsApiError`) and ends an unfinished body with an `AbortError`.',
         parameters: [
-          ...S100_FILE_PARAMS.filter((p) => p.name !== 'step'),
+          S100_BBOX_PARAM,
+          {
+            name: 'start',
+            in: 'query',
+            schema: { type: 'string', format: 'date-time' },
+            description:
+              'First time, an ISO 8601 date-time with Z or an offset (calendar-checked). In a URL a `+hh:mm` offset must be encoded as `%2B`. Default: the current UTC hour. Give it once: a repeated parameter is a 400.',
+          },
+          {
+            name: 'end',
+            in: 'query',
+            schema: { type: 'string', format: 'date-time' },
+            description: 'Last time, inclusive, same format as `start`. Default: start + 96 h. Not before start.',
+          },
+          {
+            name: 'res',
+            in: 'query',
+            schema: { type: 'integer', minimum: 1, default: 1 },
+            description: 'Opt-in thinning by a whole node stride (every res-th node of the source grid from its index 0). Never resamples.',
+          },
           S100_SOURCE_PARAM(
-            '"merged" (default): the highest-priority datum group, as /vector decides ownership. ' +
-              'Or the `id` of an eligible water-level source from /coverage (an entry with quantity waterLevel and `s104Eligible` true; ' +
-              '`files[]` groups them by vertical datum, one datum per file). Ids of current sources and depth selection apply to /s111 only.',
+            '"merged" (default, reserved): the highest-priority datum group that has a value in the box and window, with ownership inside the group only by series that have a value in the box and window (a series without one never blanks a lower one). ' +
+              'Or the `id` of a water-level source from /coverage (an entry with quantity waterLevel and `s104Eligible` true): that source alone, wherever it has values. ' +
+              'A 400 for an unknown id, for the id of a current source (use /s111), for a source that is not eligible (the body is its `notEligibleReason`), ' +
+              'and for a source whose served datum differs from `verticalDatum`. A 404 when it has no value in the box and window.',
           ),
+          {
+            name: 'verticalDatum',
+            in: 'query',
+            required: false,
+            schema: { type: 'integer', minimum: 0 },
+            description:
+              'The S-100 vertical datum code of the file (`/coverage` `files[].verticalDatum`, e.g. 23 LAT, 12 MLLW, 3 MSL): picks that datum group, to get a file for a datum that is not the highest priority. ' +
+              'Without it merged takes the highest-priority group that has a value. A non-negative integer (a 400 otherwise); a group with no value in the box and window (or no such group) is a 404. ' +
+              'With an explicit `source` it must equal the code that source is served as, else 400.',
+          },
           {
             name: 'layout',
             in: 'query',
             schema: { type: 'string', enum: ['grid'], default: 'grid' },
-            description: 'Grid only.',
+            description: 'Grid only: `stations` is a 400 (no station-based water level).',
           },
         ],
-        responses: S100_FILE_RESPONSES('S-104', 'Bad bbox, time, source, layout or res.'),
+        responses: {
+          '200': {
+            description:
+              'An S-104 HDF5 file (IHO S-100 Part 10c) of ONE vertical datum. HEAD answers the same status and headers without a body and without `Content-Length`.',
+            headers: {
+              ETag: {
+                description:
+                  'WEAK ETag `W/"s104-<hex>"` (HDF5 stamps 1-second times, so equal data is not byte-identical). It covers the plugin and writer (`@dirkwa/s-100`) versions, the chosen datum group, ' +
+                  'the order of the groups and of the series in it, the `/coverage` ETag of every EXAMINED series (the chosen datum group plus the groups ranked before it: so the size and mtime of their water-level files and separation grid as the loader read them) ' +
+                  'and the normalised query. Changes when the water-level data reloads (file signatures taken at load time): a folder change is seen at the next check, at most every 60 s, or at once after a download or delete through the plugin. `If-None-Match` is compared weakly.',
+                schema: { type: 'string' },
+              },
+              'Content-Disposition': {
+                description:
+                  '`attachment; filename="S104_tidal-currents_grid_<datum>_<source>_<hash>.h5"`. The name is DISTINCT per served datum, source, box, `verticalDatum`, `res` and an EXPLICIT window; a defaulted `start` or `end` is left out, so it is stable from hour to hour. ' +
+                  'The 304 and the 200 carry the same name; the in-process answer carries it as `fileName`.',
+                schema: { type: 'string' },
+              },
+              'Content-Type': { description: '`application/x-hdf5`.', schema: { type: 'string' } },
+              'Content-Length': { description: 'Bytes of the file (GET only).', schema: { type: 'integer' } },
+              'Cache-Control': {
+                description: '`no-cache, no-transform`: revalidate with the ETag (also on 304 and HEAD).',
+                schema: { type: 'string' },
+              },
+            },
+            content: { 'application/x-hdf5': { schema: { type: 'string', format: 'binary' } } },
+          },
+          '304': {
+            headers: {
+              ETag: { description: 'The same weak ETag as the 200.', schema: { type: 'string' } },
+              'Content-Disposition': {
+                description: 'The same `attachment; filename="..."` as the 200 (the 304 carries no body).',
+                schema: { type: 'string' },
+              },
+              'Cache-Control': { description: '`no-cache, no-transform`.', schema: { type: 'string' } },
+            },
+            description:
+              'If-None-Match matched the ETag (weak comparison); no body, nothing generated. Carries ETag and Cache-Control. A plan-only pre-check runs first (an empty plan is a 404, an over-budget request goes to the normal 413).',
+          },
+          '400': S100_ERROR_RESPONSE(
+            'Bad or repeated bbox, start, end, res, source, layout or verticalDatum; `step` or `depth` (they belong to /s111); `layout=stations`; an unknown source, the id of a current source, a source that is not eligible (`notEligibleReason`), or a `source` served as another datum than `verticalDatum`.',
+          ),
+          '404': S100_ERROR_RESPONSE(
+            'A valid request that holds no value: no eligible water level in the box and window (for the requested `verticalDatum`, if given), or the selected source has none there. Nothing is generated.',
+          ),
+          '413': {
+            description:
+              'More values (nodes x steps) than the budget, or more than the step cap in one instance. Nothing was sampled. `suggestion` (keys `res` and `end` only) says what would fit and is only offered when a probe found a value in it; `bound` holds the keys whose retry fits the budget but would hold no values.',
+            content: { 'application/json': { schema: { $ref: '#/components/schemas/BudgetError' } } },
+          },
+          '500': S100_ERROR_RESPONSE(
+            'The water level could not be loaded or the file could not be produced. Fixed message `s104 unavailable`: no internal detail (the cause is logged).',
+          ),
+          '501': S100_ERROR_RESPONSE(
+            'The S-100 writer (optional dependency @dirkwa/s-100) is missing or unusable, or Node is older than 22.18.',
+          ),
+          '503': {
+            description:
+              'The plugin is stopped, no water-level data is loaded (`no water-level data loaded`, whatever the current data), or the generation queue is full (shared with /s111): then `Retry-After` and `retryAfterSec` say when to retry.',
+            headers: { 'Retry-After': { description: 'Seconds (queue full only).', schema: { type: 'integer' } } },
+            content: {
+              'application/json': {
+                schema: { anyOf: [{ $ref: '#/components/schemas/Error' }, { $ref: '#/components/schemas/QueueFullError' }] },
+              },
+            },
+          },
+        },
       },
     },
   },
@@ -1468,6 +1528,7 @@ function coverageComponents(): { schemas: Record<string, unknown> } {
   visit(s100OpenApi.paths['/coverage']);
   visit(s100OpenApi.paths['/s111']);
   visit(s100OpenApi.paths['/s100/events']);
+  visit(s100OpenApi.paths['/s104']);
   return { schemas: out };
 }
 
@@ -1480,10 +1541,9 @@ const openApiSpec = {
       'Tidal current predictions from OpenCPN/XTide harmonic files (station-based), GRIB2 ' +
       'current fields (gridded, positional), and UTCEF datasets (station-based 2D harmonic ' +
       'currents). Legacy station samples: signed speed along the flood/ebb axis (+ = flood). ' +
-      'UTCEF and GRIB samples: speed is a magnitude. /coverage and /s111 are the S-100 part (plugin router only); ' +
-      '/s104 is not mounted yet and is drafted in docs/s100-openapi.json.',
+      'UTCEF and GRIB samples: speed is a magnitude. /coverage, /s111 and /s104 are the S-100 part (plugin router only).',
   },
-  // Only what is mounted: /coverage, /s111 and the schemas they reference (copies, not shared with the standalone S-100 document).
+  // Only what is mounted: /coverage, /s111, /s104 and the schemas they reference (copies, not shared with the standalone S-100 document).
   components: coverageComponents(),
   paths: {
     '/': { get: { summary: 'Dataset summary (harmonics + GRIB + UTCEF sources)', responses: { '200': { description: 'OK' } } } },
@@ -1710,6 +1770,7 @@ const openApiSpec = {
     '/coverage': structuredClone(s100OpenApi.paths['/coverage']),
     '/s111': structuredClone(s100OpenApi.paths['/s111']),
     '/s100/events': structuredClone(s100OpenApi.paths['/s100/events']),
+    '/s104': structuredClone(s100OpenApi.paths['/s104']),
   },
 };
 
