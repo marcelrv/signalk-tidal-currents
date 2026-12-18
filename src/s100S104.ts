@@ -18,7 +18,7 @@ import { seriesNodesInBox, waterLevelSeriesMtime, waterLevelSourceEtag } from '.
 import { levelHasValueInBoxWindow } from './s100SampleLevel.js';
 import { MAX_EPOCH_MS, S100_DEFAULT_BUDGET, S100_MAX_STEPS } from './s100Sample.js';
 import { S111QueryError, S111_DEFAULT_WINDOW_MS, parseTime, s111Versions, sourceSlug } from './s100S111.js';
-import { S104_PRECISION } from './s100Types.js';
+import { S100_PRODUCER_CODE, S104_PRECISION, s100NameSlug } from './s100Types.js';
 
 /** Bump only when the file layout logic changes (what is written for the same samples). Part of every ETag. */
 export const S104_SCHEMA = 1;
@@ -266,14 +266,11 @@ export function s104Issued(data: WaterLevelData, c: S104Contributing, fallbackMs
 
 // ── File name ──
 
-const datumSlug = (d: string): string =>
-  d
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, '-')
-    .replace(/^-+|-+$/g, '') || 'datum';
+const datumSlug = (d: string): string => s100NameSlug(d) || 'DATUM';
 
 /**
- * `S104_tidal-currents_grid_<datum>_<source>_<hash8>.h5`. Built from the request and the served datum of the chosen group
+ * `104TCSK_GRID_<DATUM>_<SOURCE>_<HASH8>.h5` (S-100 dataset naming: product number, producer code, then upper case
+ * `A-Z 0-9 _`). Built from the request and the served datum of the chosen group
  * only (nothing sampled), so a 304 and a 200 carry the same name. A window the caller did not give stays out of the hash:
  * the name is stable from hour to hour, and a client's next download replaces the file.
  */
@@ -287,6 +284,8 @@ export function s104FileName(req: S104Request, servedDatum: string): string {
       req.startDefaulted ? null : req.start,
       req.endDefaulted ? null : req.end,
     ]),
-  ).slice(0, 8);
-  return `S104_tidal-currents_grid_${datumSlug(servedDatum)}_${sourceSlug(req.source)}_${hash}.h5`;
+  )
+    .slice(0, 8)
+    .toUpperCase();
+  return `104${S100_PRODUCER_CODE}_GRID_${datumSlug(servedDatum)}_${s100NameSlug(sourceSlug(req.source))}_${hash}.h5`;
 }

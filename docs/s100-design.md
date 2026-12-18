@@ -283,8 +283,10 @@ Order: OpenAPI and the in-process contract first, then `/coverage`, then
        instead (same keys): "fits the budget, but the retry was not verified"
        (applying it may answer 404, 400 or 413, as the OpenAPI says). This replaces the old limitation that the suggested
        shorter `end` could be empty.
-     - **File name** `S111_tidal-currents_<grid|stations>_<depth>_<source>_<hash8>.h5`:
-       distinct per layout, depth, source, box, res / step and an EXPLICIT window.
+     - **File name** `111TCSK_<GRID|STATIONS>_<depth>_<SOURCE>_<HASH8>.h5`, S-100
+       dataset naming (S-100 Part 17-4.3: product number, producer code `TCSK`,
+       then upper case `A-Z 0-9 _`, which S-100 exchange set readers expect). Depth is `SURFACE`, `DAUTO` or `D<metres>` with `P` for the point.
+       Distinct per layout, depth, source, box, res / step and an EXPLICIT window.
        A defaulted `start` / `end` is left out of the hash, so a client polling
        without a window gets the same name from hour to hour and the provider
        replaces the dataset instead of accumulating files. A 304 and a 200 carry
@@ -454,7 +456,7 @@ so both answer identically by construction); apiVersion stays 1.
   because a changed file can turn a non-contributor into a contributor. It is
   built from `WaterLevelData.fileSigs` (size:mtime of every water-level file and
   separation grid as read at load), never the live disk. File name
-  `S104_tidal-currents_grid_<datum>_<source>_<hash8>.h5`; a defaulted window is
+  `104TCSK_GRID_<DATUM>_<SOURCE>_<HASH8>.h5` (S-100 dataset naming, as `/s111`); a defaulted window is
   left out of the hash.
 - **Shared machinery.** The generation queue and answer pool moved to
   `s100Generation.ts`: ONE generation at a time across `/s111` and `/s104`,

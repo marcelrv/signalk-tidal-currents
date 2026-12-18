@@ -25,7 +25,7 @@ import { sourceTypeOrder } from './s100Coverage.js';
 import { MAX_EPOCH_MS, S100_DEFAULT_BUDGET, S100_MAX_STEPS } from './s100Sample.js';
 import { S100_DEFAULT_STEP_MS, ranksIn } from './s100SampleStations.js';
 import { selectExplicitSource } from './s100Source.js';
-import { S111_PRECISION, legacyHarmonicLabel } from './s100Types.js';
+import { S100_PRODUCER_CODE, S111_PRECISION, legacyHarmonicLabel, s100NameSlug } from './s100Types.js';
 
 /** Bump only when the file layout logic changes (what is written for the same samples). Part of every ETag. */
 export const S111_SCHEMA = 1;
@@ -391,10 +391,10 @@ export function s111Etag(state: ApiState, req: S111Request, pre?: S111Contributi
 
 // ── File name ──
 
-/** Metres, compact and filename-safe: 10 -> `10`, 2.5 -> `2.5`. */
-const compactMetres = (m: number): string => String(Number(m.toFixed(3))).replace(/[^0-9.]/g, '-');
+/** Metres with the decimal point as `P` (12.5 → `12P5`), so the name keeps to `A-Z 0-9 _`. */
+const compactMetres = (m: number): string => s100NameSlug(String(Number(m.toFixed(3))).replace('.', 'P'));
 
-const depthSlug = (m: number): string => (m === 0 ? 'surface' : `d${compactMetres(m)}`);
+const depthSlug = (m: number): string => (m === 0 ? 'SURFACE' : `D${compactMetres(m)}`);
 
 export function sourceSlug(source: string): string {
   if (source === 'merged') return 'merged';
@@ -408,19 +408,20 @@ export function sourceSlug(source: string): string {
 }
 
 /**
- * `S111_tidal-currents_<grid|stations>_<depth>_<source>_<hash8>.h5`. Built from the request and the candidate depth entries
+ * `111TCSK_<GRID|STATIONS>_<depth>_<SOURCE>_<HASH8>.h5` (S-100 dataset naming: product number, producer code, then
+ * upper case `A-Z 0-9 _`). Built from the request and the candidate depth entries
  * only (nothing sampled), so a 304 and a 200 carry the same name. A window the caller did not give stays out of the hash:
  * the name is stable from hour to hour, and a client's next download replaces the file.
- * (`depths` includes claim-only grids, so a merged request may give `dauto` where the written file has one depth:
+ * (`depths` includes claim-only grids, so a merged request may give `DAUTO` where the written file has one depth:
  * deliberate, stable and conservative.)
  */
 export function s111FileName(req: S111Request, depthEntries: readonly number[]): string {
   let slug: string;
-  if (req.layout === 'stations') slug = 'surface';
+  if (req.layout === 'stations') slug = 'SURFACE';
   else if (req.depth !== undefined) slug = depthSlug(req.depth);
   else {
     const distinct = new Set(depthEntries);
-    slug = distinct.size > 1 ? 'dauto' : distinct.size === 1 ? depthSlug([...distinct][0]) : 'surface';
+    slug = distinct.size > 1 ? 'DAUTO' : distinct.size === 1 ? depthSlug([...distinct][0]) : 'SURFACE';
   }
   const hash = sha(
     JSON.stringify([
@@ -433,8 +434,10 @@ export function s111FileName(req: S111Request, depthEntries: readonly number[]):
       req.startDefaulted ? null : req.start,
       req.endDefaulted ? null : req.end,
     ]),
-  ).slice(0, 8);
-  return `S111_tidal-currents_${req.layout}_${slug}_${sourceSlug(req.source)}_${hash}.h5`;
+  )
+    .slice(0, 8)
+    .toUpperCase();
+  return `111${S100_PRODUCER_CODE}_${s100NameSlug(req.layout)}_${slug}_${s100NameSlug(sourceSlug(req.source))}_${hash}.h5`;
 }
 
 // ── If-None-Match ──
