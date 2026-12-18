@@ -47,14 +47,16 @@ import * as path from 'node:path';
 
 import type { ApiState, DatasetVersion, Req, Res } from './api.js';
 import { BboxWrap, createResolveCtxForBox, normalizeLon, parseBboxWrap } from './bbox.js';
+import { CURRENTS_API_PROVIDER_ID } from './currentsApi.js';
 import type { CoverageBboxDto, CoverageDepthDto, CoverageDto, CoverageFileDto, CoverageSourceDto } from './currentsS100Api.js';
 import { GridSeries, gribSubsetSeries } from './gribcurrents.js';
 import { isVectorCapable } from './predict.js';
 import { CtxLayer, ResolveCtx, stationReachKm } from './resolve.js';
-import { S100_DEFAULT_BUDGET, S100_MAX_STEPS, gridHasValueInBox, gridNodesInBox } from './s100Sample.js';
+import { S100_DEFAULT_BUDGET, S100_MAX_STEPS, gridHasValueInBox, gridNodesInBox, gridValuedNodesInBox } from './s100Sample.js';
 import { S100_DEFAULT_STEP_MS, ranksIn } from './s100SampleStations.js';
 import { isUnselectableSourceId, legacyHarmonicLabel } from './s100Types.js';
-import { waterLevelEligibility } from './waterLevelDatum.js';
+import type { LevelSeries, WaterLevelData } from './gribwaterlevel.js';
+import { ServedDatum, resolveServedDatum } from './waterLevelDatum.js';
 
 /** Version of the `/coverage` body shape; part of the top-level ETag so an upgrade that changes the body changes it. */
 export const COVERAGE_SCHEMA = 1;
@@ -68,9 +70,16 @@ export { WATER_LEVEL_DATUMS, WATER_LEVEL_DATUM_METHODS, waterLevelEligibility } 
 export type { WaterLevelEligibility } from './waterLevelDatum.js';
 
 /**
- * A water-level source for the builder. Nothing in the plugin supplies one yet (the loader in
- * `gribwaterlevel.ts` is not wired into the plugin state); tests and later subprojects pass these.
- * The caller has already restricted them to the box.
+ * `datumValidated` of every water-level source: no datum is checked against tide-gauge data yet, so a converted or
+ * tagged level is eligible for S-104 but not validated. Flip (per source) when router-data#56 lands.
+ */
+export const WATER_LEVEL_DATUM_VALIDATED = false as const;
+
+/**
+ * A water-level source for the builder: `waterLevelSourcesOf` makes them from the loaded water-level data (the lazy
+ * store of `waterLevelStore.ts`); tests pass them directly. The caller has already restricted them to the box.
+ * `datum` / `datumMethod` are the file's own. `served` (the result of `resolveServedDatum`, the loader's rule) decides
+ * eligibility and the served datum; without it the file's own datum is judged directly.
  */
 export interface WaterLevelSourceInput {
   id: string;
@@ -82,6 +91,7 @@ export interface WaterLevelSourceInput {
   lastUpdated: string | null;
   datum: string | null;
   datumMethod: string | null;
+  served?: ServedDatum<string>;
   /** Default: a hash of the other fields. */
   etag?: string;
 }
@@ -677,8 +687,8 @@ export function buildCoverage(state: ApiState, box: BboxWrap, opts: CoverageOpti
   }
   if (quantity !== 'current') {
     for (const w of opts.waterLevelSources ?? []) {
-      const { datum, datumMethod, etag, ...rest } = w;
-      const eligibility = waterLevelEligibility(datum, datumMethod);
+      const { datum, datumMethod, served: given, etag, ...rest } = w;
+      const served = given ?? resolveServedDatum(datum, datumMethod);
       sources.push({
         ...rest,
         kind: 'gribForecast',
@@ -690,9 +700,12 @@ export function buildCoverage(state: ApiState, box: BboxWrap, opts: CoverageOpti
         etag: etag ?? `"s-${sha(JSON.stringify({ ...w, nodesInBox: undefined }))}"`,
         datum,
         datumMethod,
-        s100VerticalDatum: eligibility.s100VerticalDatum,
-        s104Eligible: eligibility.s104Eligible,
-        ...(eligibility.notEligibleReason !== undefined ? { notEligibleReason: eligibility.notEligibleReason } : {}),
+        servedDatum: served.fileDatum === null ? null : served.servedDatum,
+        ...(served.via ? { via: { toDatum: served.via.toDatum, grid: served.via.grid } } : {}),
+        datumValidated: WATER_LEVEL_DATUM_VALIDATED,
+        s100VerticalDatum: served.s100VerticalDatum,
+        s104Eligible: served.eligible,
+        ...(served.reason !== undefined ? { notEligibleReason: served.reason } : {}),
       });
     }
   }
@@ -732,21 +745,121 @@ export function noCurrentData(state: ApiState): boolean {
 /** A fixed public message: `state.error` can carry file paths. The plugin status already reports it server-side. */
 export const NO_CURRENT_DATA = 'no current data loaded';
 
-/** The route handler behind the `api.ts` stub: parameter checks, the 503 rule, and the JSON answer. */
-export function handleCoverageRequest(state: ApiState, req: Req, res: Res): void {
+/**
+ * Valued nodes of a series in the box: for a series whose values were dropped (`valuedMask`, not eligible) the nodes
+ * valued in ANY slot; otherwise the count at the first slot that has a valued node in the box (so a series is not
+ * omitted because one slot is NaN there). 0 = nothing in the box.
+ */
+function seriesNodesInBox(series: LevelSeries, box: BboxWrap): number {
+  if (series.valuedMask) return gridValuedNodesInBox(series.grid, box, series.valuedMask);
+  for (const slot of series.slots) {
+    const n = gridValuedNodesInBox(series.grid, box, slot.values);
+    if (n > 0) return n;
+  }
+  return 0;
+}
+
+/**
+ * The water-level sources of the loaded data that reach the box: one per series (grid geometry x served datum), in the
+ * loader's order (finest first). Ids come from `WaterLevelData.seriesIds` (the manifest install id, `wl:<file>` for a
+ * hand-dropped file) and are assigned before the box filter, so a box never changes them. A series with no valued node
+ * in the box is not listed. The datum fields come from the series' `ServedDatum`, i.e. from the loader's own rule, so
+ * `/coverage` and the later `/s104` cannot disagree. ETag and `lastUpdated` cover the series' files and the separation
+ * grid applied to it (size and mtime), extent, resolution, time and datum.
+ */
+export function waterLevelSourcesOf(data: WaterLevelData, box: BboxWrap): WaterLevelSourceInput[] {
+  const statMemo: StatMemo = new Map();
+  const ids = data.seriesIds;
+  const out: WaterLevelSourceInput[] = [];
+  // Eligible series in the order of `waterLevelGroups` (datum group by group, ranked inside), the others after, in loader order.
+  const grouped = data.groups.flatMap((g) => g.series);
+  const inGroup = new Set(grouped);
+  for (const series of [...grouped, ...data.series.filter((x) => !inGroup.has(x))]) {
+    const g = series.grid;
+    if (series.slots.length === 0) continue;
+    const id = ids.get(series)!;
+    const nodes = seriesNodesInBox(series, box);
+    if (nodes === 0) continue;
+    const lonSpan = (g.ni - 1) * g.di;
+    const span = unionArcs([{ start: g.lon0, width: g.globalLon || lonSpan >= 360 - g.di / 2 ? 360 : lonSpan }]);
+    if (!span) continue;
+    const times = series.slots.map((s) => s.time);
+    const d = series.datum;
+    const files = d.via ? [...series.files, d.via.grid] : series.files;
+    const ident: Ident = { id, dir: data.dir, files, version: undefined, stats: statMemo };
+    const extent = { west: span.west, south: floor6(g.lat0), east: span.east, north: ceil6(g.lat0 + (g.nj - 1) * g.dj) };
+    const resolution = { dLon: round6(g.di), dLat: round6(g.dj) };
+    const time = {
+      start: new Date(times[0]).toISOString(),
+      end: new Date(times[times.length - 1]).toISOString(),
+      steps: stepsOf([times]).map(isoDuration),
+      count: times.length,
+    };
+    out.push({
+      id,
+      extent,
+      resolution,
+      time,
+      nodesInBox: nodes,
+      lastUpdated: lastUpdated(ident),
+      datum: d.fileDatum,
+      datumMethod: d.method,
+      served: d,
+      etag: `"s-${sha([id, ...files.map((f) => statSig(ident, f)), JSON.stringify([extent, resolution, time, d])].join('\n'))}"`,
+    });
+  }
+  return out;
+}
+
+/** Holders whose failure was already logged (one line per holder, not per request). */
+const loggedLevelFailures = new WeakSet<object>();
+
+/**
+ * The route handler behind the `api.ts` stub: parameter checks, the 503 rule, and the JSON answer. `stillRunning` is
+ * checked again after the water-level load (it is async, the plugin may have stopped meanwhile). A water-level load
+ * that fails is logged once and treated as no water level: it never breaks the answer for currents.
+ */
+export async function handleCoverageRequest(state: ApiState, req: Req, res: Res, stillRunning?: () => boolean): Promise<void> {
+  const q = req.query.quantity;
+  // Water-level data is loaded on the first request that asks for it (and only when a `waterlevel/` folder exists).
+  const level = async (): Promise<WaterLevelData | null> => {
+    const holder = state.waterLevel;
+    if (!holder) return null;
+    try {
+      return await holder.get();
+    } catch (e) {
+      if (!loggedLevelFailures.has(holder)) {
+        loggedLevelFailures.add(holder);
+        console.warn(
+          `[${CURRENTS_API_PROVIDER_ID}] water level could not be loaded, left out of /coverage: ${e instanceof Error ? (e.stack ?? e.message) : String(e)}`,
+        );
+      }
+      return null;
+    }
+  };
+  const stopped = (): boolean => {
+    if (!stillRunning || stillRunning()) return false;
+    res.status(503).json({ error: `${CURRENTS_API_PROVIDER_ID} is not running` });
+    return true;
+  };
   if (noCurrentData(state)) {
-    res.status(503).json({ error: NO_CURRENT_DATA });
-    return;
+    const first = q === undefined || q === 'waterLevel' ? await level() : null;
+    if (stopped()) return;
+    if (!first) {
+      res.status(503).json({ error: NO_CURRENT_DATA });
+      return;
+    }
   }
   const box = parseBboxWrap(req.query.bbox);
   if ('error' in box) {
     res.status(400).json({ error: box.error });
     return;
   }
-  const q = req.query.quantity;
   if (q !== undefined && q !== 'current' && q !== 'waterLevel') {
     res.status(400).json({ error: 'quantity must be "current" or "waterLevel" (omit it for both)' });
     return;
   }
-  res.json(buildCoverage(state, box, { quantity: q }));
+  const data = q === 'current' ? null : await level();
+  if (stopped()) return;
+  res.json(buildCoverage(state, box, { quantity: q, waterLevelSources: data ? waterLevelSourcesOf(data, box) : [] }));
 }

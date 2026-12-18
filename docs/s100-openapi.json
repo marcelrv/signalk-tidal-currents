@@ -27,7 +27,7 @@
           "Time axes: instances with different time steps (GRIB 1 h, UTCEF 30 min) in one file, and an instance that is FILL at a step where another has data, are fine for the provider's reader.",
           "Bounds: a file whose box crosses +-180 states ISO 19115 bounds, west > east within -180..180 (as /coverage reports them). @dirkwa/s-100 1.4.1 writes that, root bounds included."
         ],
-        "description": "Metadata only: nothing is sampled. One `sources[]` entry per dataset that has data inside the box (a dataset with nothing in the box is not listed), in the user priority order (`rank` is the position), with the dataset's full extent, native resolution, time range and steps (ISO 8601 durations), depth, `nodesInBox`, version and ETag. A grid dataset whose slots have different depths is listed once per depth (same `id`, own `depth`, `time` (only the slots of that depth) and `nodesInBox`, filed in the matching `files[]` group): select a depth with the `depth` parameter of /s111; `depth` is required only when more than one depth would contribute values to the /s111 response (a depth whose values are all shadowed, or all land/NaN in the response, does not count: only depths that contribute values count; with an explicit `source=` there is no ownership step, all of that dataset's values in the window count; the window and its bracketing slots, the last at or before start and the first at or after end, are considered, across all datasets); otherwise that single depth is returned. Only the shallowest complete level per valid time of a file is loaded, so a deeper entry lacks the times at which a shallower level exists (known limitation). `files[]` says how the sources split into files: S-111 by layout (grid, stations) and depth, S-104 by vertical datum; a source that cannot be served (`s104Eligible: false`) is in no file. Data coding format: 2 = regular grid, 1 = fixed stations. Manager actions (download, delete, priority change) show at once. A file replaced outside the manager is picked up when the loader re-reads it (the GRIB/UTCEF sources re-stat their directory about every 60 s), and in that window a source ETag may change before the body does. The ETag contract is the body `etag`; the route sets no HTTP ETag or conditional handling itself, but the host's HTTP layer (Express) may add its own weak HTTP ETag and answer 304 to If-None-Match, which clients should not rely on. Also available in process: `coverage(bbox, { quantity })` on the separate `tidalCurrentsS100` PropertyValue (`apiVersion` 1), with the same JSON. Registered on `/plugins/signalk-tidal-currents` only, not on `/signalk/v2/api/currents`. With data loaded, a box without sources answers 200 with empty `files` and `sources`.\n\nWater level (S-104) is schema only for now: no source supplies it yet. Vertical datum vocabulary (router-data#45), with the S-100 code each maps to (PROVISIONAL, router-data#29): `msl` = 3, `lat` = 23, `mllw` = 12; `model_native`, `chs_cd`, `igld85`, `lwd` have no code yet (null, not eligible). `datum_method`: `raw`, `model_mdt`, `model_mean`, `provider_field`, `official_grid`, `tide_model_grid`. A source is S-104 eligible only when its datum has a code, is not `model_native` and the method is not `raw` (model level is refused until router-data#28). A missing datum is never defaulted.",
+        "description": "Metadata only: nothing is sampled. One `sources[]` entry per dataset that has data inside the box (a dataset with nothing in the box is not listed), in the user priority order (`rank` is the position), with the dataset's full extent, native resolution, time range and steps (ISO 8601 durations), depth, `nodesInBox`, version and ETag. A grid dataset whose slots have different depths is listed once per depth (same `id`, own `depth`, `time` (only the slots of that depth) and `nodesInBox`, filed in the matching `files[]` group): select a depth with the `depth` parameter of /s111; `depth` is required only when more than one depth would contribute values to the /s111 response (a depth whose values are all shadowed, or all land/NaN in the response, does not count: only depths that contribute values count; with an explicit `source=` there is no ownership step, all of that dataset's values in the window count; the window and its bracketing slots, the last at or before start and the first at or after end, are considered, across all datasets); otherwise that single depth is returned. Only the shallowest complete level per valid time of a file is loaded, so a deeper entry lacks the times at which a shallower level exists (known limitation). `files[]` says how the sources split into files: S-111 by layout (grid, stations) and depth, S-104 by vertical datum; a source that cannot be served (`s104Eligible: false`) is in no file. Data coding format: 2 = regular grid, 1 = fixed stations. Manager actions (download, delete, priority change) show at once. A file replaced outside the manager is picked up when the loader re-reads it (the GRIB/UTCEF sources re-stat their directory about every 60 s), and in that window a source ETag may change before the body does. The ETag contract is the body `etag`; the route sets no HTTP ETag or conditional handling itself, but the host's HTTP layer (Express) may add its own weak HTTP ETag and answer 304 to If-None-Match, which clients should not rely on. Also available in process: `coverage(bbox, { quantity })` on the separate `tidalCurrentsS100` PropertyValue (`apiVersion` 1), with the same JSON. Registered on `/plugins/signalk-tidal-currents` only, not on `/signalk/v2/api/currents`. With data loaded, a box without sources answers 200 with empty `files` and `sources`.\n\nWater level (S-104): the plugin lists the water-level files of its `waterlevel/` folder (downloaded by the manager, or dropped there), loaded on the first request that asks for water level; nothing is loaded without that folder. One entry per grid geometry and served datum. Each FILE has its own vertical datum, taken from the install manifest, else from the `_wl_<tag>` of its name (router-data rule R1); none, an unknown tag, or the two disagreeing = unknown, never defaulted (listed, not eligible, with the reason). Vertical datum vocabulary (router-data#45), with the S-100 code each maps to (PROVISIONAL, router-data#29): `msl` = 3, `lat` = 23, `mllw` = 12; `model_native`, `chs_cd`, `igld85`, `lwd` have no code yet (null, not eligible). `datum_method`: `raw`, `model_mdt`, `model_mean`, `provider_field`, `official_grid`, `tide_model_grid`. A file is S-104 eligible when its datum has a code, is not `model_native` and the method is not `raw`; otherwise through a datum-separation grid of the same region with the identical grid (`level_to = level_from + separation`, chart datum preferred): `datum` / `datumMethod` stay the file's own, `servedDatum` / `via` / `s100VerticalDatum` describe what is served. `datumValidated` is always false until the tide-gauge validation of router-data#56. `nodesInBox` counts the box's nodes with a value (in the first slot that has one; for a not-eligible series, in any slot); a series with none is not listed. A water-level source id is the manifest install id (suffixed `@<datum>:<grid>` when one install yields several series), or `wl:<file>` for a hand-dropped file. A water-level load that fails is logged and left out: the currents answer is unaffected.",
         "parameters": [
           {
             "name": "bbox",
@@ -66,7 +66,7 @@
             "description": "No body. Not produced by the plugin: it can only come from the host HTTP layer (the Express weak ETag) answering If-None-Match. Clients must not rely on it; the body `etag` is the contract."
           },
           "400": {
-            "description": "Bad or repeated bbox, or a quantity other than current / waterLevel. Only answered once current data is loaded: while none is, the same request gets 503.",
+            "description": "Bad or repeated bbox, or a quantity other than current / waterLevel. Only answered once data the request can use is loaded (current data, or water level for the default and `quantity=waterLevel`; an invalid quantity never counts water level): while none is, the same request gets 503.",
             "content": {
               "application/json": {
                 "schema": {
@@ -86,7 +86,7 @@
             }
           },
           "503": {
-            "description": "The plugin is stopped, or no data is loaded at all (no GRIB, UTCEF or harmonic data). Takes precedence over parameter validation: an invalid bbox or quantity gets 503 while no current data is loaded, and 400 once it is. Fixed messages: no internal detail.",
+            "description": "The plugin is stopped, or no data is loaded at all (no GRIB, UTCEF or harmonic current data and, unless `quantity=current`, no water-level data either: water level alone answers the default and `quantity=waterLevel` with 200). Takes precedence over parameter validation: an invalid bbox or quantity gets 503 while no data the request can use is loaded, and 400 once it is. Water level counts only for the default and `quantity=waterLevel`, so with water level alone an invalid quantity gets 503. Fixed messages: no internal detail.",
             "content": {
               "application/json": {
                 "schema": {
@@ -802,10 +802,40 @@
             "nullable": true,
             "description": "Water level: raw, model_mdt, model_mean, provider_field, official_grid, tide_model_grid."
           },
+          "servedDatum": {
+            "type": "string",
+            "nullable": true,
+            "description": "Water level: the datum of the values /s104 would serve. Equal to `datum` unless `via` is set; null when the file's own datum is unknown."
+          },
+          "via": {
+            "type": "object",
+            "required": [
+              "toDatum",
+              "grid"
+            ],
+            "description": "Water level, only when the level is served through a datum-separation grid (`level_to = level_from + separation`, applied only while both grids are identical).",
+            "properties": {
+              "toDatum": {
+                "type": "string",
+                "description": "The datum the separation grid lands on (= `servedDatum`)."
+              },
+              "grid": {
+                "type": "string",
+                "description": "The separation grid file, a path under the plugin's `waterlevel/` folder."
+              }
+            }
+          },
+          "datumValidated": {
+            "type": "boolean",
+            "enum": [
+              false
+            ],
+            "description": "Water level: always false for now. The datum comes from the catalog and the file name, not from a check against tide-gauge data (router-data#56)."
+          },
           "s100VerticalDatum": {
             "type": "integer",
             "nullable": true,
-            "description": "Water level: S-100 code (3 MSL, 23 LAT, 12 MLLW); PROVISIONAL (router-data#29)."
+            "description": "Water level: S-100 code of the SERVED level (3 MSL, 23 LAT, 12 MLLW); PROVISIONAL (router-data#29)."
           },
           "s104Eligible": {
             "type": "boolean",

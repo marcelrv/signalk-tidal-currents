@@ -340,6 +340,20 @@ export function gridNodesInBox(g: GridSeries['grid'], box: BboxWrap, stride = 1)
 }
 
 /**
+ * Nodes of one grid inside a box (the same rows and columns as `gridNodesInBox`) whose value in `values` (one field of
+ * the grid, row-major) is not NaN. One pass over the box's nodes, no time axis; used by `/coverage` for the
+ * `nodesInBox` of a water-level source (counted on its first field: the sea mask does not change from slot to slot).
+ */
+export function gridValuedNodesInBox(g: GridSeries['grid'], box: BboxWrap, values: ArrayLike<number>, stride = 1): number {
+  const rows = rowIndexes(g, box, stride);
+  if (rows.length === 0) return 0;
+  const runs = columnRuns(g, box, stride);
+  let n = 0;
+  for (const j of rows) for (const run of runs) for (const c of run) if (!Number.isNaN(values[j * g.ni + c.k])) n++;
+  return n;
+}
+
+/**
  * Would the sampler write a value at some node of this grid in the box? True exactly when one of the nodes it plans
  * (the same rows and columns as `gridNodesInBox`) has BOTH its own stored u and v non-NaN in at least one of
  * `series.slots` (pass a series whose `slots` are the entry's depth: `{ ...series, slots }`). The sampler writes a

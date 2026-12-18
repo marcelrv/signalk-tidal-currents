@@ -70,6 +70,90 @@ export function waterLevelEligibility(datum: string | null | undefined, datumMet
   return { s100VerticalDatum: code, s104Eligible: true };
 }
 
+// ── Served datum: the file's own datum, or one reached through a separation grid ──
+
+/** The datum a conversion is preferred to land on: chart datum first. */
+export const WATER_LEVEL_CONVERSION_PREFERENCE: readonly string[] = ['lat', 'mllw', 'msl'];
+
+function conversionRank(datum: string): number {
+  const i = WATER_LEVEL_CONVERSION_PREFERENCE.indexOf(datum);
+  return i === -1 ? WATER_LEVEL_CONVERSION_PREFERENCE.length : i;
+}
+
+/**
+ * One way found to reach another datum from a water-level file's own: a separation grid (`grid` identifies it, the
+ * caller's own type: a catalog reference for the planner, a file name for the loader). `unusableReason` set = the grid
+ * exists but cannot be applied (e.g. a different grid geometry); it is never applied then.
+ */
+export interface ConversionCandidate<G = string> {
+  toDatum: string;
+  /** The grid's `datum_method`; null/undefined = not recorded (not refused, as for a file). */
+  method: string | null | undefined;
+  grid: G;
+  unusableReason?: string;
+}
+
+/** What a water-level file is served as. `servedDatum` is the datum of the values handed out (after a conversion). */
+export interface ServedDatum<G = string> {
+  eligible: boolean;
+  /** S-100 vertical datum code of the SERVED level; null when not eligible and the file's own datum has none. */
+  s100VerticalDatum: number | null;
+  /** Catalog datum name of the served values; `'unknown'` when the file's datum is missing or refused. */
+  servedDatum: string;
+  /** The file's own datum; null = unknown / refused (never defaulted). */
+  fileDatum: string | null;
+  /** The file's own datum method; null = none recorded. */
+  method: string | null;
+  /** Set when the level is served through a separation grid. */
+  via?: { toDatum: string; grid: G };
+  /** Why it is not eligible. */
+  reason?: string;
+}
+
+/** A file whose datum is missing or refused: not eligible, never defaulted. */
+export function unknownServedDatum<G = string>(reason: string): ServedDatum<G> {
+  return { eligible: false, s100VerticalDatum: null, servedDatum: 'unknown', fileDatum: null, method: null, reason };
+}
+
+/**
+ * The ONE rule for "can this water-level file be served as S-104, and as which datum": the loader, `/coverage` and the
+ * download planner all call it. Pure. Direct eligibility of the file's own datum first; else the first usable
+ * conversion in `WATER_LEVEL_CONVERSION_PREFERENCE` order (chart datum first, unlisted datums last, ties keep the
+ * order given) whose own datum/method pair is eligible; else not eligible, with the reason of the first conversion
+ * that was found but unusable when there is one (more informative), else the direct reason. A datum is never defaulted.
+ */
+export function resolveServedDatum<G = string>(
+  fileDatum: string | null | undefined,
+  fileMethod: string | null | undefined,
+  candidates: readonly ConversionCandidate<G>[] = [],
+): ServedDatum<G> {
+  const datum = fileDatum === undefined || fileDatum === '' ? null : fileDatum;
+  const method = fileMethod === undefined || fileMethod === '' ? null : fileMethod;
+  const direct = waterLevelEligibility(datum, method);
+  const base = { fileDatum: datum, method, servedDatum: datum ?? 'unknown' };
+  if (direct.s104Eligible) return { ...base, eligible: true, s100VerticalDatum: direct.s100VerticalDatum };
+
+  // A conversion starts from the file's own datum: with none known there is nothing to convert from.
+  if (datum === null) return { ...base, eligible: false, s100VerticalDatum: null, reason: direct.notEligibleReason };
+  let unusable: string | undefined;
+  for (const c of [...candidates].sort((a, b) => conversionRank(a.toDatum) - conversionRank(b.toDatum))) {
+    if (c.unusableReason !== undefined) {
+      unusable ??= c.unusableReason;
+      continue;
+    }
+    const converted = waterLevelEligibility(c.toDatum, c.method);
+    if (!converted.s104Eligible) continue;
+    return {
+      ...base,
+      eligible: true,
+      s100VerticalDatum: converted.s100VerticalDatum,
+      servedDatum: c.toDatum,
+      via: { toDatum: c.toDatum, grid: c.grid },
+    };
+  }
+  return { ...base, eligible: false, s100VerticalDatum: direct.s100VerticalDatum, reason: unusable ?? direct.notEligibleReason };
+}
+
 /**
  * Top-level folder of the Data Directory that holds water-level and
  * datum-separation downloads. Every GRIB-CURRENTS directory walk skips it (a

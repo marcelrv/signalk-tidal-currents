@@ -4,11 +4,15 @@
 import { strict as assert } from 'node:assert';
 import { test } from 'node:test';
 
+import { UTCEF_CHART_DATUMS } from '../dist/utcef.js';
+
 import {
   WATER_LEVEL_DATUMS,
   WATER_LEVEL_FILE_TAGS,
   WATER_LEVEL_METHOD_DATUMS,
   datumMethodPairAllowed,
+  resolveServedDatum,
+  unknownServedDatum,
   waterLevelEligibility,
   waterLevelFileName,
 } from '../dist/waterLevelDatum.js';
@@ -54,4 +58,60 @@ test('waterLevelFileName builds <region>_wl_<tag>.grb2 and refuses an unknown da
   assert.equal(waterLevelFileName('ibi', 'model_native'), 'ibi_wl_native.grb2');
   assert.equal(waterLevelFileName('ibi', 'nope'), null);
   assert.equal(waterLevelFileName('ibi', 'constructor'), null);
+});
+
+test('resolveServedDatum: direct eligibility first, a conversion only when the file itself is not eligible', () => {
+  const grid = { toDatum: 'lat', method: 'tide_model_grid', grid: 'g1' };
+  assert.deepEqual(resolveServedDatum('msl', 'model_mdt', [grid]), {
+    eligible: true,
+    s100VerticalDatum: 3,
+    servedDatum: 'msl',
+    fileDatum: 'msl',
+    method: 'model_mdt',
+  });
+  const converted = resolveServedDatum('model_native', 'raw', [grid]);
+  assert.equal(converted.eligible, true);
+  assert.equal(converted.s100VerticalDatum, 23);
+  assert.equal(converted.servedDatum, 'lat');
+  assert.equal(converted.fileDatum, 'model_native');
+  assert.deepEqual(converted.via, { toDatum: 'lat', grid: 'g1' });
+});
+
+test('resolveServedDatum: chart datum is preferred, a conversion that lands on an ineligible datum is skipped', () => {
+  const msl = { toDatum: 'msl', method: 'official_grid', grid: 'msl-grid' };
+  const lat = { toDatum: 'lat', method: 'official_grid', grid: 'lat-grid' };
+  const mllw = { toDatum: 'mllw', method: 'official_grid', grid: 'mllw-grid' };
+  assert.equal(resolveServedDatum('model_native', 'raw', [msl, mllw, lat]).via?.grid, 'lat-grid');
+  assert.equal(resolveServedDatum('model_native', 'raw', [msl, mllw]).via?.grid, 'mllw-grid');
+  const noCode = { toDatum: 'chs_cd', method: 'official_grid', grid: 'cd' };
+  assert.equal(resolveServedDatum('model_native', 'raw', [noCode, msl]).via?.grid, 'msl-grid');
+  // A conversion with no recorded method is not refused (only raw / unknown methods are).
+  assert.equal(resolveServedDatum('model_native', 'raw', [{ toDatum: 'lat', method: undefined, grid: 'x' }]).via?.grid, 'x');
+  assert.equal(resolveServedDatum('model_native', 'raw', [{ toDatum: 'lat', method: 'raw', grid: 'x' }]).eligible, false);
+});
+
+test('resolveServedDatum: not eligible keeps the direct reason, or the unusable grid reason when there is one; a datum is never defaulted', () => {
+  const none = resolveServedDatum('model_native', 'raw', []);
+  assert.equal(none.eligible, false);
+  assert.match(none.reason!, /router-data#28/);
+  const bad = resolveServedDatum('model_native', 'raw', [
+    { toDatum: 'lat', method: 'tide_model_grid', grid: 'g', unusableReason: 'separation grid does not match the water-level grid' },
+  ]);
+  assert.equal(bad.eligible, false);
+  assert.equal(bad.reason, 'separation grid does not match the water-level grid');
+  assert.equal(bad.via, undefined);
+  for (const d of [null, undefined, '']) {
+    const r = resolveServedDatum(d, 'official_grid', [{ toDatum: 'lat', method: 'official_grid', grid: 'g' }]);
+    assert.equal(r.fileDatum, null);
+    assert.equal(r.servedDatum, 'unknown');
+    assert.equal(r.eligible, false);
+  }
+  assert.equal(unknownServedDatum('why').eligible, false);
+});
+
+test('the catalog datum codes and the UTCEF chart datum codes agree on the shared datums', () => {
+  assert.equal(WATER_LEVEL_DATUMS.lat, UTCEF_CHART_DATUMS.LAT);
+  assert.equal(WATER_LEVEL_DATUMS.msl, UTCEF_CHART_DATUMS.MSL);
+  assert.equal(WATER_LEVEL_DATUMS.mllw, UTCEF_CHART_DATUMS.MLLW);
+  assert.deepEqual([UTCEF_CHART_DATUMS.LAT, UTCEF_CHART_DATUMS.MSL, UTCEF_CHART_DATUMS.MLLW], [23, 3, 12]);
 });

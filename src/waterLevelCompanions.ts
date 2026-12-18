@@ -23,7 +23,7 @@ import { CatalogDocument, CatalogSource, DatumConversion, StaticCatalogFile, Tem
 import { DownloadEngine, DownloadJob, FileSelector, templateInstallId } from './downloads.js';
 import { InstallManifest, InstallOrigin, ManifestInstall, readManifest, writeManifestAtomic } from './manifest.js';
 import { DiskBudget, createDiskBudget } from './storage.js';
-import { WATERLEVEL_DIR, waterLevelEligibility } from './waterLevelDatum.js';
+import { ConversionCandidate, WATERLEVEL_DIR, resolveServedDatum } from './waterLevelDatum.js';
 
 export interface CompanionEligibility {
   eligible: boolean;
@@ -44,14 +44,6 @@ export interface CompanionItem {
   origin: Exclude<InstallOrigin, 'user'>;
   /** The installs that make this one needed: the currents installs of a companion, the water-level install of a grid. */
   forInstallIds: string[];
-}
-
-/** The datum a conversion is preferred to land on: chart datum first. */
-const CONVERSION_PREFERENCE = ['lat', 'mllw', 'msl'];
-
-function preferenceRank(datum: string): number {
-  const i = CONVERSION_PREFERENCE.indexOf(datum);
-  return i === -1 ? CONVERSION_PREFERENCE.length : i;
 }
 
 export { templateInstallId };
@@ -93,24 +85,23 @@ function findGrid(doc: CatalogDocument, entry: DatumConversion, file: TemplateCa
 export function companionEligibility(wlSource: CatalogSource, file: TemplateCatalogFile, doc: CatalogDocument): CompanionEligibility {
   const datum = file.vertical_datum ?? wlSource.vertical_datum ?? '';
   const method = file.datum_method ?? wlSource.datum_method ?? '';
-  const direct = waterLevelEligibility(datum, method);
-  if (direct.s104Eligible) return { eligible: true, datum, method, s100VerticalDatum: direct.s100VerticalDatum };
-
-  const conversions = [...(file.datum_conversions ?? [])].sort((a, b) => preferenceRank(a.to_datum) - preferenceRank(b.to_datum));
-  for (const entry of conversions) {
+  const candidates: ConversionCandidate<{ sourceId: string; filename: string }>[] = [];
+  for (const entry of file.datum_conversions ?? []) {
     const grid = findGrid(doc, entry, file, datum);
-    if (!grid || !grid.datum_method) continue;
-    const converted = waterLevelEligibility(entry.to_datum, grid.datum_method);
-    if (!converted.s104Eligible) continue;
-    return {
-      eligible: true,
-      datum,
-      method,
-      s100VerticalDatum: converted.s100VerticalDatum,
-      via: { toDatum: entry.to_datum, gridSourceId: entry.source_id, gridFilename: grid.filename },
-    };
+    if (grid)
+      candidates.push({ toDatum: entry.to_datum, method: grid.datum_method, grid: { sourceId: entry.source_id, filename: grid.filename } });
   }
-  return { eligible: false, datum, method, s100VerticalDatum: direct.s100VerticalDatum, reason: direct.notEligibleReason };
+  const served = resolveServedDatum(datum, method, candidates);
+  if (!served.eligible) return { eligible: false, datum, method, s100VerticalDatum: served.s100VerticalDatum, reason: served.reason };
+  return {
+    eligible: true,
+    datum,
+    method,
+    s100VerticalDatum: served.s100VerticalDatum,
+    ...(served.via
+      ? { via: { toDatum: served.via.toDatum, gridSourceId: served.via.grid.sourceId, gridFilename: served.via.grid.filename } }
+      : {}),
+  };
 }
 
 /** The catalog water-level source and file an installed water-level install was made from. */

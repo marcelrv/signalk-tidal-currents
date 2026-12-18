@@ -335,7 +335,7 @@ function validateSeparationFile(raw: any, sourceId: string, warnings: string[]):
  * `${sourceId}:${region_id}:${fileType}`, so a source with id `grib` would yield `grib:north:forecast`, which looks
  * like a reserved prefix form and would be skipped by /coverage.
  */
-export const RESERVED_SOURCE_ID = /^(merged|grib|utcef|orphan|legacy)$|^(grib|utcef|orphan|legacy):/;
+export const RESERVED_SOURCE_ID = /^(merged|grib|utcef|orphan|legacy|wl)$|^(grib|utcef|orphan|legacy|wl):/;
 
 function validateSource(raw: any, warnings: string[]): CatalogSource | null {
   const id = raw?.id;
@@ -345,7 +345,7 @@ function validateSource(raw: any, warnings: string[]): CatalogSource | null {
   }
   if (RESERVED_SOURCE_ID.test(id)) {
     warnings.push(
-      `source "${id}": id is reserved ("merged", "grib", "utcef", "orphan", "legacy" or a grib:/utcef:/orphan:/legacy: prefix) — dropped`,
+      `source "${id}": id is reserved ("merged", "grib", "utcef", "orphan", "legacy", "wl" or a grib:/utcef:/orphan:/legacy:/wl: prefix) — dropped`,
     );
     return null;
   }
