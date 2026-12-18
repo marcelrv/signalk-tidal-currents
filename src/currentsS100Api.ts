@@ -193,7 +193,8 @@ export interface S100OnChangeOptions {
   /**
    * Called once the plugin holds its baseline (at once when it already does), with the `instance` and the `seq` of the last
    * event emitted so far: an event with a higher `seq` (same `instance`) is newer than anything you read after this call.
-   * The same moment as the `ready` frame of `GET /s100/events`.
+   * The same moment as the `ready` frame of `GET /s100/events`. Called asynchronously, also across a plugin stop/start (it
+   * fires at the next held baseline, with the new `instance`); an exception it throws is logged.
    */
   onReady?(info: { instance: string; seq: number }): void;
 }
@@ -238,8 +239,9 @@ export interface TidalCurrentsS100ApiV1 {
    * Subscribing is the only cost: with no listener the plugin computes nothing. Listeners survive stop/start of the
    * plugin; nothing fires while it is stopped; on each start (when a listener exists) `instance` changes, `seq` restarts
    * at 1 and one event with reasons ['restart'] lists everything current as `added`: resync from that.
-   * Ordering rule (one): events received while your first `/coverage` read is pending are queued and applied after you
-   * install the response; applying them is idempotent revalidation (If-None-Match), so order does not matter beyond that.
+   * Consumer flow: subscribe, wait for `onReady` (in process) or `ready` (SSE), THEN read `/coverage`; on each event, revalidate the
+   * cached files whose box intersects a change `bbox` (keep one revalidation per file in flight, repeat it if another event
+   * for that box arrives meanwhile).
    * `opts.onReady` says when the baseline is held, with the `instance` and the last `seq`, as the SSE `ready` frame does.
    * The same events are served as SSE at `GET /plugins/signalk-tidal-currents/s100/events`.
    */
@@ -275,8 +277,29 @@ export function createS100Api(
       if (typeof listener !== 'function') throw new TypeError('onChange: listener must be a function');
       const unsubscribe = hub.subscribe(listener);
       const onReady = opts?.onReady;
-      const unReady = typeof onReady === 'function' ? hub.onBaseline(() => onReady({ instance: hub.instance, seq: hub.seq })) : null;
+      let off = false;
+      // Never inside this call (a throwing callback must not leak the listener), and kept across a stop/start.
+      const unReady =
+        typeof onReady === 'function'
+          ? hub.onBaseline(
+              () => {
+                const info = { instance: hub.instance, seq: hub.seq };
+                queueMicrotask(() => {
+                  if (off) return;
+                  try {
+                    onReady(info);
+                  } catch (e) {
+                    console.warn(
+                      `[${CURRENTS_API_PROVIDER_ID}] an onChange onReady callback threw: ${e instanceof Error ? e.message : String(e)}`,
+                    );
+                  }
+                });
+              },
+              { keep: true },
+            )
+          : null;
       return () => {
+        off = true;
         unReady?.();
         unsubscribe();
       };

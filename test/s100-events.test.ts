@@ -1614,7 +1614,7 @@ test(
 // ── Review round 3 ──
 
 test(
-  'events: a trigger that arrives while the first baseline awaits the water-level read is reported (the snapshot already holds its effect)',
+  'events: a trigger that arrives while the first baseline awaits the water-level read stays pending: a follow-up run happens',
   withTimers(async () => {
     const r = rig({ 'a.grb2': A() }, [entry('a')]);
     let release: (() => void) | null = null;
@@ -1629,38 +1629,50 @@ test(
     r.hub.notify('download'); // arrives during the await
     (release as unknown as () => void)();
     await flush();
-    assert.equal(r.events.length, 1);
-    assert.deepEqual(r.events[0].reasons, ['download']);
-    assert.deepEqual(
-      r.events[0].changes.map((c) => [c.id, c.change]),
-      [
-        ['A', 'added'],
-        ['B', 'added'],
-      ],
-    );
+    assert.equal(r.events.length, 0, 'the baseline itself is silent');
     r.state.waterLevel = undefined;
-    await settle(2000);
-    assert.equal(r.events.length, 1, 'the follow-up does not re-emit it');
+    const runs = r.hub.stats.runs;
+    await settle(500); // the follow-up run diffs against the baseline (this change was already in it: nothing to report)
+    assert.equal(r.hub.stats.runs, runs + 1, 'the trigger was not swallowed by the baseline run');
+    assert.equal(r.events.length, 0);
   }),
 );
 
 test(
-  'events: a trigger during a later run is reported by that run, with its reasons',
+  'events: a water-level change whose trigger arrives while a run reads the level is reported by a follow-up run',
   withTimers(async () => {
-    const r = rig({ 'a.grb2': A() }, [entry('a')]);
-    await listen(r);
+    const { r, put, holder, dataDir } = levelRig();
+    put('A_wl_lat.grb2', level(1));
+    let slow = false;
     let release: (() => void) | null = null;
-    r.state.waterLevel = { get: () => new Promise((res) => (release = () => res(null))), invalidate() {} };
+    r.state.waterLevel = {
+      get: async () => {
+        const d = await holder.get();
+        if (slow) await new Promise<void>((res) => (release = res));
+        return d;
+      },
+      invalidate: () => holder.invalidate(),
+    };
+    await listen(r); // the baseline holds the water-level entry
+    slow = true;
     r.write('b.grb2', A());
     r.stack = [...r.stack, entry('b')];
     r.hub.notify('download');
-    await settle(500); // the run waits for the water-level read
-    r.hub.notify('priority'); // during the await
+    await settle(500); // the run waits in the level read (with the old level)
+    fs.rmSync(path.join(dataDir, 'waterlevel'), { recursive: true });
+    holder.invalidate();
+    r.hub.notify('delete');
+    slow = false;
     (release as unknown as () => void)();
     await flush();
-    r.state.waterLevel = undefined;
-    assert.equal(r.events.length, 1);
-    assert.deepEqual(r.events[0].reasons, ['download', 'priority']);
+    assert.ok(r.events[0].changes.some((c) => c.quantity === 'current' && c.change === 'added'));
+    await settle(500);
+    const last = r.events[r.events.length - 1];
+    assert.deepEqual(last.reasons, ['delete']);
+    assert.deepEqual(
+      last.changes.map((c) => [c.quantity, c.change, c.etag]),
+      [['waterLevel', 'removed', null]],
+    );
   }),
 );
 
@@ -1718,7 +1730,8 @@ test(
     assert.deepEqual(ready, [{ instance: r.hub.instance, seq: 0 }]);
     const later: unknown[] = [];
     api.onChange(() => {}, { onReady: (i) => later.push(i) });
-    assert.equal(later.length, 1, 'already held: at once');
+    await flush();
+    assert.equal(later.length, 1, 'already held: right away, never inside the call');
     un();
     const r2 = rig({ 'a.grb2': A() }, [entry('a')]);
     const api2 = createS100Api(r2.state, () => true, r2.hub);
@@ -1726,5 +1739,62 @@ test(
     api2.onChange(() => {}, { onReady: () => never++ })();
     await settle(1);
     assert.equal(never, 0);
+  }),
+);
+
+// ── Review round 4 ──
+
+test(
+  'events: in-process onReady survives a stop/start and a restart before the baseline, and fires once with the new instance',
+  withTimers(async () => {
+    // Subscribed while stopped: it fires at the baseline the start takes.
+    const r = rig({ 'a.grb2': A() }, [entry('a')]);
+    r.running.value = false;
+    const api = createS100Api(r.state, () => r.running.value, r.hub);
+    const ready: Array<{ instance: string; seq: number }> = [];
+    api.onChange(() => {}, { onReady: (i) => ready.push(i) });
+    await settle(1);
+    assert.deepEqual(ready, []);
+    r.running.value = true;
+    r.hub.onStart();
+    await settle(1);
+    assert.deepEqual(ready, [{ instance: r.hub.instance, seq: 0 }], 'once, at the baseline (the restart event follows it)');
+    // A restart before the baseline was held.
+    const r2 = rig({ 'a.grb2': A() }, [entry('a')]);
+    const api2 = createS100Api(r2.state, () => r2.running.value, r2.hub);
+    const ready2: Array<{ instance: string; seq: number }> = [];
+    api2.onChange(() => {}, { onReady: (i) => ready2.push(i) });
+    r2.hub.onStart(); // before the baseline run
+    await settle(1);
+    await settle(1);
+    assert.equal(ready2.length, 1);
+    assert.equal(ready2[0].instance, r2.hub.instance);
+  }),
+);
+
+test(
+  'events: a throwing onReady never makes onChange throw or leak the listener; it is logged',
+  withTimers(async () => {
+    const r = rig({ 'a.grb2': A() }, [entry('a')]);
+    const api = createS100Api(r.state, () => true, r.hub);
+    await listen(r); // the baseline is already held: onReady would run synchronously
+    const warn = mock.method(console, 'warn', () => {});
+    try {
+      let un: (() => void) | undefined;
+      assert.doesNotThrow(() => {
+        un = api.onChange(() => {}, {
+          onReady: () => {
+            throw new Error('ready boom');
+          },
+        });
+      });
+      assert.equal(r.hub.stats.listeners, 2);
+      await flush();
+      assert.equal(warn.mock.calls.filter((c) => /onReady callback threw/.test(String(c.arguments[0]))).length, 1);
+      un!();
+      assert.equal(r.hub.stats.listeners, 1);
+    } finally {
+      warn.mock.restore();
+    }
   }),
 );

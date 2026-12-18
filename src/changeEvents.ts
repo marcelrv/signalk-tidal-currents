@@ -92,9 +92,10 @@ export interface ChangeHub {
   /**
    * Calls `cb` once the hub holds its baseline snapshot (at once when it already does), so anything that changes after it
    * arrives as an event. Returns the remover (no call after it). Dropped, uncalled, when the plugin stops or the last
-   * listener leaves.
+   * listener leaves, unless `opts.keep` (the in-process `onReady`): it then waits for the next held baseline, across a stop/start,
+   * and goes only with its own remover.
    */
-  onBaseline(cb: () => void): () => void;
+  onBaseline(cb: () => void, opts?: { keep?: boolean }): () => void;
   /** Registers a callback for stop() (the SSE connections end themselves with it); returns the remover. */
   onStopped(cb: () => void): () => void;
   readonly instance: string;
@@ -148,7 +149,7 @@ export function createChangeHub(state: ApiState, isRunning: () => boolean, opts:
   let runs = 0;
   let retryMs = RETRY_MS;
   let failureLogged = false;
-  let baselineWaiters: Set<{ cb: () => void; active: boolean }> | null = null;
+  let baselineWaiters: Set<{ cb: () => void; active: boolean; keep: boolean }> | null = null;
 
   const count = (): number => listeners?.size ?? 0;
 
@@ -214,6 +215,9 @@ export function createChangeHub(state: ApiState, isRunning: () => boolean, opts:
       const mod = await load();
       if (myEpoch !== epoch) return;
       // The (async) water-level read first: a reload it reports is a new trigger, not part of this run.
+      // Triggers that arrived up to here are covered by the snapshot of THIS run (the level is read after them); one that
+      // arrives during the level read stays pending: a follow-up run reads the level again.
+      const early = [...pending].filter((r) => r !== 'reload');
       const level = await mod.loadLevel(state);
       if (myEpoch !== epoch) return;
       reloadDuringRun = false;
@@ -227,10 +231,8 @@ export function createChangeHub(state: ApiState, isRunning: () => boolean, opts:
       } finally {
         computing = false;
       }
-      // Triggers that arrived while this run awaited (the import, the water-level read) are in the snapshot just taken:
-      // this run reports them (a 'reload' stays pending: it re-arms a follow-up).
-      for (const r of [...pending]) {
-        if (r === 'reload') continue;
+      // The triggers that arrived while this run awaited the import are in the snapshot just taken: this run reports them.
+      for (const r of early) {
         reasons.add(r);
         pending.delete(r);
       }
@@ -305,7 +307,7 @@ export function createChangeHub(state: ApiState, isRunning: () => boolean, opts:
 
   const cancel = (): void => {
     epoch++;
-    baselineWaiters = null;
+    if (baselineWaiters) for (const w of baselineWaiters) if (!w.keep) baselineWaiters.delete(w);
     retryMs = RETRY_MS;
     failureLogged = false;
     clearTimers();
@@ -355,12 +357,12 @@ export function createChangeHub(state: ApiState, isRunning: () => boolean, opts:
         }
       }
     },
-    onBaseline(cb) {
+    onBaseline(cb, o) {
       if (snapshot !== null) {
         cb();
         return () => {};
       }
-      const w = { cb, active: true };
+      const w = { cb, active: true, keep: o?.keep === true };
       (baselineWaiters ??= new Set()).add(w);
       return () => {
         w.active = false; // also while the callbacks are being dispatched
