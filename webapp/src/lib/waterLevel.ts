@@ -116,7 +116,7 @@ export const TYPE_QUALIFIER: Record<DatasetType, string> = {
 
 /** One-line explanation for tooltips. */
 export const TYPE_DETAIL: Record<DatasetType, string> = {
-  grib2: 'Forecast currents (GRIB2): model output with tide and weather, refreshed daily',
+  grib2: 'Forecast currents (GRIB2): ocean model output, refreshed daily; most models include tide and weather',
   utcef: 'Astronomical currents (UTCEF): tidal stream predictions, no weather; valid for years',
   harmonic: 'Tidal current stations (legacy harmonic files): astronomical predictions at fixed points',
   'grib2-waterlevel': 'Water level forecast (GRIB2): model water level, a separate layer from currents',
