@@ -537,10 +537,10 @@ chunks(), bytes(), destroy()}`; the body is consumed ONCE (a second consume reje
   synchronous block (alias when the ETag changed), samples, sets `issued` (newest loaded mtime), `writeS104Shared`,
   releases the pool lease in a `finally`. Loaded only by the `api.ts` stubs `handleS104` / `s104InProcess`.
 - `src/s100S104Levels.ts` — the in-process `s104Levels(points, start, end, opts?)`: water levels at <= 400 points as JSON, no
-  file, no writer, queue or pool (imports none of them; the test pins it). One snapshot (`holder.get()` captured at entry;
+  file, no writer, queue or pool (it imports none of them directly; the test pins the direct imports only). One snapshot (`holder.get()` captured at entry;
   stop/restart = 503), ONE datum group (`verticalDatum`, else the first group in which a point gets a source), per point ONE
   source: the first series whose nearest VALUED cell corner has a value after ownership (`levelClaimedByHigher` at the node,
-  as `/s104`). Heights rounded as the writer (`S104_PRECISION`); > 1000 distinct times = 413 with a re-computed
+  as `/s104`, which holds for a `/s104` box covering the group's contributing series; only series with a window slot and a valued node shadow). Heights rounded as the writer (`S104_PRECISION`); > 1000 distinct times = 413 with a re-computed
   `suggestion.end`; ETag `s104l-<hex20>` over the `/coverage` source ETags of the examined series; time-sliced
   (`S100_DEFAULT_YIELD_MS`, then `setImmediate`). Stub `s104LevelsInProcess` in `api.ts`; `capabilities` (deep-frozen) on the
   handle announces additive options/fields, `apiVersion` stays 1.

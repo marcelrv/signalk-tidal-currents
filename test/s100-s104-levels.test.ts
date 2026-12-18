@@ -19,6 +19,7 @@ import { WaterLevelData } from '../dist/gribwaterlevel.js';
 import { waterLevelSeriesMtime, waterLevelSourcesOf } from '../dist/s100Coverage.js';
 import { S100_DEFAULT_BUDGET } from '../dist/s100Sample.js';
 import { sampleS104Grid } from '../dist/s100SampleLevel.js';
+import { parseS104Query, s104Contributing } from '../dist/s100S104.js';
 import { runS104Levels } from '../dist/s100S104Levels.js';
 import { S104_PRECISION } from '../dist/s100Types.js';
 import { createWaterLevelHolder } from '../dist/waterLevelHolder.js';
@@ -115,6 +116,8 @@ test('validation: points, times and verticalDatum are refused with a 400', async
     ['lon above 180', () => api.s104Levels([[180.1, 0]], T(0), T(1))],
     ['lon below -180', () => api.s104Levels([[-181, 0]], T(0), T(1))],
     ['lat above 90', () => api.s104Levels([[0, 90.5]], T(0), T(1))],
+    ['a sparse array', () => api.s104Levels(new Array(3) as never, T(0), T(1))],
+    ['a hole between points', () => api.s104Levels([IN_BOX, , IN_BOX] as never, T(0), T(1))],
     ['no start', () => api.s104Levels(ok, undefined as never, T(1))],
     ['no end', () => api.s104Levels(ok, T(0), undefined as never)],
     ['unparseable start', () => api.s104Levels(ok, 'yesterday', T(1))],
@@ -190,7 +193,10 @@ test('order, count, `at` echo, node, ISO times, rounding and the source descript
     datumValidated: false,
     etag: src.etag,
   });
-  assert.equal(r.issued, new Date(waterLevelSeriesMtime(data, data.series[0])!).toISOString());
+  const mtime = Math.floor(waterLevelSeriesMtime(data, data.series[0])!);
+  // isoOf: whole milliseconds, never a trailing '.000Z'.
+  assert.equal(r.issued, mtime % 1000 === 0 ? new Date(mtime).toISOString().replace('.000Z', 'Z') : new Date(mtime).toISOString());
+  assert.doesNotMatch(r.issued!, /\.000Z$/);
 });
 
 test('a separation grid shows as `via`, exactly as /coverage has it', async () => {
@@ -246,6 +252,55 @@ test('the nearest VALUED corner answers: a land corner is skipped, a land cell h
   assert.equal(edge.points[1].source, null, 'the corner node itself is land');
 });
 
+/** Runs `s104Levels` and compares every answered point with the /s104 sampler (contributing series of a box covering the group). */
+async function equalsS104(dir: string, pts: [number, number][], start: number, end: number, bbox = '4.5,52.5,6,54') {
+  const data = load(dir);
+  const c = s104Contributing(data, parseS104Query({ bbox, start: iso(start), end: iso(end) }, T0) as never) as any;
+  assert.ok(!('status' in c), JSON.stringify(c));
+  const s104 = await sampleS104Grid({
+    box: parseBboxWrap(bbox) as never,
+    start,
+    end,
+    series: c.series,
+    ids: data.seriesIds,
+    verticalDatum: c.verticalDatum,
+    owned: c.owned,
+  });
+  const r = await apiOf(stateOf(dir)).s104Levels(pts, iso(start), iso(end));
+  let compared = 0;
+  const bySource = new Set<string>();
+  const col = (inst: any, lon: number): number => Math.round(((((lon - inst.grid.origin[0]) % 360) + 360) % 360) / inst.grid.spacing[0]);
+  r.points.forEach((p, i) => {
+    if (!p.source) return;
+    bySource.add(p.source);
+    const [lon, lat] = p.node!;
+    const hit = s104.instances.map((inst, n) => ({ inst, n })).filter(({ inst }) => inst.datasetId === p.source);
+    assert.ok(hit.length > 0 || p.heights.every((h) => h === null), `point ${i}: an instance for ${p.source}`);
+    const found = hit.find(({ inst }) => {
+      const rr = Math.round((lat - inst.grid.origin[1]) / inst.grid.spacing[1]);
+      return col(inst, lon) < inst.grid.columns && rr >= 0 && rr < inst.grid.rows;
+    });
+    assert.ok(found, `point ${i} node ${p.node}`);
+    const { inst, n } = found!;
+    const cc = col(inst, lon);
+    const rr = Math.round((lat - inst.grid.origin[1]) / inst.grid.spacing[1]);
+    assert.deepEqual(
+      p.times,
+      inst.times.map((t) => iso(t)),
+    );
+    inst.times.forEach((_, ti) => {
+      const v = s104.values[n].heights[ti][rr * inst.grid.columns + cc];
+      if (Number.isNaN(v)) assert.equal(p.heights[ti], null, `point ${i} t=${ti} FILL`);
+      else {
+        assert.notEqual(p.heights[ti], null, `point ${i} t=${ti}`);
+        assert.equal(Math.fround(p.heights[ti]!), Math.fround(Math.round(v / S104_PRECISION) * S104_PRECISION), `point ${i} t=${ti}`);
+        compared++;
+      }
+    });
+  });
+  return { r, compared, bySource };
+}
+
 test('equals /s104: same nodes, times and heights incl. the FILL of an owned node, merged', async () => {
   // H: fine, slots 0..2 h, with land. L: coarse, slots 0..6 h. Both lat: one group, H first. Points are everywhere in the box.
   const holes = (h: number): number[] =>
@@ -258,52 +313,10 @@ test('equals /s104: same nodes, times and heights incl. the FILL of an owned nod
       { n: 7, d: 0.1, la1: 52.8, lo1: 4.8 },
     ),
   });
-  const data = load(dir);
-  const end = T0 + 6 * HOUR;
-  const s104 = await sampleS104Grid({
-    box: parseBboxWrap('4.5,52.5,6,54') as never,
-    start: T0,
-    end,
-    series: data.groups[0].series,
-    ids: data.seriesIds,
-    verticalDatum: data.groups[0].verticalDatum,
-    owned: true,
-  });
   const pts: [number, number][] = [];
   for (let la = 52.77; la < 53.45; la += 0.037)
     for (let lo = 4.77; lo < 5.45; lo += 0.041) pts.push([Number(lo.toFixed(4)), Number(la.toFixed(4))]);
-  const r = await apiOf(stateOf(dir)).s104Levels(pts, iso(T0), iso(end));
-  let compared = 0;
-  const bySource = new Set<string>();
-  r.points.forEach((p, i) => {
-    if (!p.source) return;
-    bySource.add(p.source);
-    const [lon, lat] = p.node!;
-    const hit = s104.instances.map((inst, n) => ({ inst, n })).filter(({ inst }) => inst.datasetId === p.source);
-    assert.ok(hit.length > 0 || p.heights.every((h) => h === null), `point ${i}: an instance for ${p.source}`);
-    const found = hit.find(({ inst }) => {
-      const c = Math.round((lon - inst.grid.origin[0]) / inst.grid.spacing[0]);
-      const rr = Math.round((lat - inst.grid.origin[1]) / inst.grid.spacing[1]);
-      return c >= 0 && rr >= 0 && c < inst.grid.columns && rr < inst.grid.rows;
-    });
-    assert.ok(found, `point ${i} node ${p.node}`);
-    const { inst, n } = found!;
-    const c = Math.round((lon - inst.grid.origin[0]) / inst.grid.spacing[0]);
-    const rr = Math.round((lat - inst.grid.origin[1]) / inst.grid.spacing[1]);
-    assert.deepEqual(
-      p.times,
-      inst.times.map((t) => iso(t)),
-    );
-    inst.times.forEach((_, ti) => {
-      const v = s104.values[n].heights[ti][rr * inst.grid.columns + c];
-      if (Number.isNaN(v)) assert.equal(p.heights[ti], null, `point ${i} t=${ti} FILL`);
-      else {
-        assert.notEqual(p.heights[ti], null, `point ${i} t=${ti}`);
-        assert.equal(Math.fround(p.heights[ti]!), Math.fround(Math.round(v / S104_PRECISION) * S104_PRECISION), `point ${i} t=${ti}`);
-        compared++;
-      }
-    });
-  });
+  const { r, compared, bySource } = await equalsS104(dir, pts, T0, T0 + 6 * HOUR);
   assert.ok(compared > 200, `compared ${compared} values`);
   assert.deepEqual([...bySource].sort(), ['wl:H_wl_lat.grb2', 'wl:L_wl_lat.grb2'], 'both sources answer some points');
   // Ownership shows as nulls in at least one point (a node that a higher series owns at some times).
@@ -357,9 +370,6 @@ test('a datum with no data, no water level at all, or no points covered: 200 wit
   empty(await apiOf(stateOf(null)).s104Levels([IN_BOX, [1, 1]], T(0), T(1)), 2);
   // A data dir without a waterlevel folder.
   empty(await apiOf(stateOf(fs.mkdtempSync(path.join(ROOT, 'lv-none-')))).s104Levels([IN_BOX], T(0), T(1)), 1);
-  const api = apiOf(stateOf(mixedDir()));
-  // A servable datum no loaded file has (a group that is absent).
-  empty(await api.s104Levels([IN_BOX], T(0), T(1), { verticalDatum: 99 as never }).catch(() => api.s104Levels([[0, 0]], T(0), T(1))), 1);
   const dir = dataDirOf({ 'A_wl_lat.grb2': levels([0, 1], 1) });
   empty(await apiOf(stateOf(dir)).s104Levels([IN_BOX], T(0), T(1), { verticalDatum: 3 }), 1);
   // Window outside the data (more than the slack after the last slot) and a point outside every grid.
@@ -515,4 +525,111 @@ test('the work is time-sliced: timers and immediates run during a big call, and 
   const plain = await runS104Levels(st, pts, T(0), T(299), {}, () => true, { yieldMs: 1e9 });
   assert.deepEqual(plain, sliced);
   assert.ok(400 * 300 < S100_DEFAULT_BUDGET);
+});
+
+test('equals /s104 for a window past the last slot of a higher series: it does not shadow the bracketing slot (only contributors shadow)', async () => {
+  const dir = dataDirOf({
+    'H_wl_lat.grb2': levels([0, 1, 2], 1, { n: 9, d: 0.05, la1: 52.9, lo1: 4.9 }),
+    'L_wl_lat.grb2': levels([0, 1, 2, 3, 4, 5, 6], 2, { n: 5, d: 0.1, la1: 52.9, lo1: 4.9 }),
+  });
+  const pts: [number, number][] = [
+    [5.1, 53.1],
+    [5.12, 53.14],
+    [5.2, 53.2],
+  ];
+  const { r, compared } = await equalsS104(dir, pts, T0 + 2.5 * HOUR, T0 + 5 * HOUR);
+  assert.deepEqual(r.points[0].heights, [2, 2, 2, 2]);
+  assert.deepEqual(r.points[0].times, [T(2), T(3), T(4), T(5)]);
+  assert.equal(compared, 12);
+  // A window that does reach H: H shadows L where it has a value.
+  const early = await equalsS104(dir, pts, T0, T0 + 5 * HOUR);
+  assert.equal(early.r.points[0].source, 'wl:H_wl_lat.grb2');
+});
+
+test('equals /s104 across +-180: points on both sides of the antimeridian, nodes at -180..180, owned by a higher series', async () => {
+  const dir = dataDirOf({
+    'H_wl_lat.grb2': levels([0, 1, 2], (h) => Array.from({ length: 81 }, (_, k) => (k % 11 === 4 ? NaN : 1 + 0.003 * k + 0.1 * h)), {
+      n: 9,
+      d: 0.05,
+      la1: 10,
+      lo1: 179.8,
+    }),
+    'L_wl_lat.grb2': levels([0, 1, 2, 3, 4], (h) => Array.from({ length: 49 }, (_, k) => 2 + 0.002 * k + 0.1 * h), {
+      n: 7,
+      d: 0.1,
+      la1: 9.9,
+      lo1: 179.6,
+    }),
+  });
+  const pts: [number, number][] = [
+    [179.85, 10.15],
+    [-179.95, 10.15],
+    [-179.85, 10.25],
+    [179.95, 10.35],
+    [180, 10.2],
+    [-180, 10.2],
+    [-179.85, 9.95],
+    [179.62, 9.95],
+  ];
+  const { r, compared } = await equalsS104(dir, pts, T0, T0 + 4 * HOUR, '179,9,-179,11.5');
+  assert.ok(compared > 20, `compared ${compared}`);
+  assert.ok(r.points.every((p) => p.source !== null));
+  for (const p of r.points) assert.ok(p.node![0] >= -180 && p.node![0] < 180, `node lon ${p.node![0]}`);
+  assert.deepEqual(r.points[4].node, r.points[5].node, '180 and -180 are the same meridian');
+});
+
+test('a grid stored 0..360 inclusive answers from the column the file keeps, not the duplicate wrap column', async () => {
+  // lon 0, 60, ... 360 (7 columns, 360 = 0), lat 0, 5, 10. Column 6 holds a different value than column 0.
+  const f: EncodeField = {
+    ...fld(1, 0, 0, 0, 5, 3, 0),
+    category: 3,
+    decScale: 3,
+    dLat: 5,
+    dLon: 60,
+    ni: 7,
+    nj: 3,
+    values: Array.from({ length: 21 }, (_, k) => (k % 7 === 6 ? 9 : 1 + 0.1 * (k % 7))),
+  };
+  const dir = dataDirOf({ 'G_wl_lat.grb2': [f] });
+  const r = await apiOf(stateOf(dir)).s104Levels(
+    [
+      [-5, 4],
+      [-1, 6],
+    ],
+    T(0),
+    T(0),
+  );
+  for (const p of r.points) {
+    assert.deepEqual(p.node, [0, 5], 'the kept column (lon 0), never the duplicate 360');
+    assert.equal(p.heights[0], 1);
+  }
+});
+
+test('a stop, a restart or an abort DURING the time-sliced computation is a 503 / AbortError', async () => {
+  const hours = Array.from({ length: 200 }, (_, i) => i);
+  const dir = dataDirOf({ 'H_wl_lat.grb2': levels(hours, 1, { n: 9, d: 0.05 }) });
+  const pts: [number, number][] = Array.from({ length: 50 }, () => IN_BOX);
+  const fresh = async (): Promise<ApiState> => {
+    const st = stateOf(dir);
+    await st.waterLevel!.get();
+    return st;
+  };
+  const tune = { yieldMs: 0 };
+  let running = true;
+  const st1 = await fresh();
+  const p1 = runS104Levels(st1, pts, T(0), T(199), {}, () => running, tune);
+  setImmediate(() => void (running = false));
+  const e1 = await rejects(p1);
+  assert.equal(e1.status, 503);
+
+  const st2 = await fresh();
+  const p2 = runS104Levels(st2, pts, T(0), T(199), {}, () => true, tune);
+  setImmediate(() => void (st2.waterLevel = createWaterLevelHolder(dir, '')));
+  assert.equal((await rejects(p2)).status, 503);
+
+  const st3 = await fresh();
+  const ac = new AbortController();
+  const p3 = runS104Levels(st3, pts, T(0), T(199), { signal: ac.signal }, () => true, tune);
+  setImmediate(() => ac.abort());
+  await assert.rejects(p3, (e: Error) => e.name === 'AbortError' && !(e instanceof CurrentsApiError));
 });

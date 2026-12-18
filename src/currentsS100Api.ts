@@ -386,7 +386,7 @@ export interface TidalCurrentsS100ApiV1 {
    * Water levels at points as JSON (no file): `points` are `[lon, lat]` (1..400), `start` / `end` ISO 8601 date-time strings.
    * Each point is answered by ONE source (the first of the datum group that has a value at the nearest valued corner of
    * its cell; no stitching), with that source's own times in the window plus the bracketing ones, and heights equal to
-   * what `s104()` would write there (same datum groups, same ownership), rounded to 0.01 m. ONE datum group answers the
+   * what `s104()` would write there (same datum groups, same ownership; equal for a `/s104` box that covers the group's contributing series, as its shadow set and group choice depend on its box), rounded to 0.01 m. ONE datum group answers the
    * whole call, never mixed: `opts.verticalDatum` picks it, else the first group (lat, mllw, msl) in which a point gets a
    * source. A point nothing covers has `source: null` and empty `times` / `heights`.
    *

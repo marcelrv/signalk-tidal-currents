@@ -570,7 +570,7 @@ interface TidalCurrentsS100ApiV1 {
   options and fields (`apiVersion` stays 1 for additions).
 - No cost for users who do not use S-100: the handle is a tiny object created
   with the plugin instance and emitted at start; the S-100 code loads on the
-  first `coverage()` / `s111()` / `s104()` (or `/coverage`, `/s111`, `/s104`) call.
+  first `coverage()` / `s111()` / `s104()` / `s104Levels()` (or `/coverage`, `/s111`, `/s104`) call.
 
 ## Plugin configuration
 

@@ -498,7 +498,7 @@ queue, no pool, and the work is time-sliced so the event loop keeps running.
   source. Inside it, a point is answered by ONE source: the first series whose
   nearest valued corner of the point's cell has a value. A higher series that
   has a value at that node and time owns it (`levelClaimedByHigher`), so the
-  heights equal what `/s104` writes at that node, `null` where it has FILL.
+  heights equal what `/s104` writes at that node, `null` where it has FILL (for a `/s104` box that covers the group's contributing series: its shadow set and group choice depend on its box). Only series with a valued node in the window shadow, as in `/s104`.
 - **Shape.** `points[]` in the order asked, each `{ at, node?, source, times,
   heights }` (`node` = the grid node read, lon -180..180), and `sources[]` once
   per source used with the `/coverage` fields (`servedDatum`, `via`,

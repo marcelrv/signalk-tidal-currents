@@ -48,7 +48,7 @@ const DECIMALS = Math.max(0, Math.ceil(-Math.log10(S104_PRECISION) - 1e-9));
 const roundHeight = (v: number): number => Number((Math.round(v / S104_PRECISION) * S104_PRECISION).toFixed(DECIMALS));
 
 /** ISO 8601 UTC, without milliseconds when they are zero. */
-const isoOf = (ms: number): string => (ms % 1000 === 0 ? new Date(ms).toISOString().replace('.000Z', 'Z') : new Date(ms).toISOString());
+const isoOf = (ms: number): string => new Date(Math.floor(ms)).toISOString().replace(/\.000Z$/, 'Z');
 
 const bad = (error: string, extra: Record<string, unknown> = {}): CurrentsApiError => new CurrentsApiError(400, { error, ...extra });
 /** The 503 body of every S-100 route. Not imported from s100Generation.ts: that module pulls in the writer, the queue and the pool. */
@@ -68,7 +68,8 @@ function validate(points: unknown, startRaw: unknown, endRaw: unknown, opts: S10
   if (points.length > S104_LEVELS_MAX_POINTS)
     throw bad(`at most ${S104_LEVELS_MAX_POINTS} points per call (got ${points.length})`, { limit: S104_LEVELS_MAX_POINTS });
   const pts: [number, number][] = [];
-  points.forEach((p: unknown, i) => {
+  for (let i = 0; i < points.length; i++) {
+    const p: unknown = points[i];
     if (
       !Array.isArray(p) ||
       p.length !== 2 ||
@@ -81,7 +82,7 @@ function validate(points: unknown, startRaw: unknown, endRaw: unknown, opts: S10
     if (p[0] < -180 || p[0] > 180) throw bad(`points[${i}]: lon must be within -180..180`);
     if (p[1] < -90 || p[1] > 90) throw bad(`points[${i}]: lat must be within -90..90`);
     pts.push([p[0], p[1]]);
-  });
+  }
   const time = (raw: unknown, name: string): number => {
     if (typeof raw !== 'string') throw bad(`${name} is required: an ISO 8601 date-time with a time zone, such as 2026-01-01T00:00:00Z`);
     const t = parseTime(raw, name);
@@ -120,8 +121,15 @@ function nearestValuedNode(series: LevelSeries, lat: number, lon: number, slotId
   const g = series.grid;
   const cell = locateGridCell(g, lat, lon);
   if (!cell) return null;
+  // A grid stored 0..360 inclusive holds the wrap meridian twice; `columnRuns` (so the file) keeps the first column.
+  const period = Math.round(360 / Math.abs(g.di));
+  const wraps = period < g.ni && Math.abs(period * g.di - 360) < 1e-6;
   const ks = new Map<number, [number, number]>();
-  for (const j of [cell.j0, cell.j1]) for (const i of [cell.i0, cell.i1]) ks.set(j * g.ni + i, [i, j]);
+  for (const j of [cell.j0, cell.j1])
+    for (const i0 of [cell.i0, cell.i1]) {
+      const i = wraps ? i0 % period : i0;
+      ks.set(j * g.ni + i, [i, j]);
+    }
   const cosLat = Math.cos((lat * Math.PI) / 180);
   let best: Node | null = null;
   let bestD = Infinity;
@@ -157,6 +165,8 @@ interface Env {
   turn(): Promise<void>;
   /** Slot indexes of a series for the window (cached per run). */
   slots(series: LevelSeries): number[];
+  /** Does the series CONTRIBUTE as `/s104` sees it (a window slot and a valued node in it)? Only such series shadow lower ones. Cached per run. */
+  contributes(series: LevelSeries): Promise<boolean>;
 }
 
 /**
@@ -178,7 +188,8 @@ async function answerGroup(
       if (slotIdx.length === 0) continue;
       const node = nearestValuedNode(series, lat, lon, slotIdx);
       if (!node) continue;
-      const higher = group.series.slice(0, s);
+      const higher: LevelSeries[] = [];
+      for (const h of group.series.slice(0, s)) if (await env.contributes(h)) higher.push(h);
       const times: number[] = [];
       const heights: (number | null)[] = [];
       let any = false;
@@ -218,6 +229,7 @@ async function solve(req: Request, end: number, data: WaterLevelData | null, tur
   const none = (examined: LevelSeries[]): Solution => ({ group: null, examined, served: req.points.map(() => null), over: false });
   if (!data) return none([]);
   const cache = new Map<LevelSeries, number[]>();
+  const contrib = new Map<LevelSeries, boolean>();
   const env: Env = {
     data,
     start: req.start,
@@ -227,6 +239,25 @@ async function solve(req: Request, end: number, data: WaterLevelData | null, tur
       let v = cache.get(s);
       if (!v) cache.set(s, (v = levelWindowSlots(s, req.start, end)));
       return v;
+    },
+    contributes: async (s) => {
+      let p = contrib.get(s);
+      if (p === undefined) {
+        const idx = env.slots(s);
+        let any = false;
+        scan: for (const si of idx) {
+          const v = s.slots[si].values;
+          for (let k = 0; k < v.length; k++) {
+            if (!Number.isNaN(v[k])) {
+              any = true;
+              break scan;
+            }
+            if ((k & 0xffff) === 0xffff) await turn();
+          }
+        }
+        contrib.set(s, (p = any));
+      }
+      return p;
     },
   };
   const examined: LevelSeries[] = [];
