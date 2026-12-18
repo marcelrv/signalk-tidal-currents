@@ -31,15 +31,16 @@ export interface ExplicitSourceError {
 
 /**
  * The strict-subset series of one unstacked GRIB file (`gribSubsetSeries` reuses the canonical series when the file is the
- * whole series), built once per resolve context: the ETag step, the sampler and its budget probes share one ctx, so the
- * subset and its cell mask are not rebuilt for each of them.
+ * whole series), built once per loaded GRIB data snapshot: the ETag step, the pre-check, the job and the budget probes
+ * share it whatever resolve context they hold, and it is freed with the data.
  */
-const subsets = new WeakMap<ResolveCtx, Map<string, ReturnType<typeof gribSubsetSeries>>>();
+const subsets = new WeakMap<object, Map<string, ReturnType<typeof gribSubsetSeries>>>();
 function subsetOf(ctx: ResolveCtx, file: string): ReturnType<typeof gribSubsetSeries> {
-  let m = subsets.get(ctx);
-  if (!m) subsets.set(ctx, (m = new Map()));
+  const data = ctx.grib!;
+  let m = subsets.get(data);
+  if (!m) subsets.set(data, (m = new Map()));
   let s = m.get(file);
-  if (!s) m.set(file, (s = gribSubsetSeries(ctx.grib!, new Set([file]))));
+  if (!s) m.set(file, (s = gribSubsetSeries(data, new Set([file]))));
   return s;
 }
 

@@ -157,9 +157,11 @@ mean and median, in ms. Same machine, Node v24.24.0.
 | /stations?bbox Europe, maxPoints 500        | 47.5 / 44.4               | 47.2 / 44.2             |
 | /stations?bbox harbour, maxPoints 2000      | 2.08 / 1.88               | 2.12 / 1.91             |
 
-**Verdict: within noise.** No row differs by more than the 1-3% run-to-run spread plus the rounding of
-the 0.01 ms columns (`/vector harbour` +0.01 ms on 0.225 is one print step); the branch is, if anything, a
-few percent faster on `/grid` and `/timeline`. The loaders and `resolve.ts` changed only by per-file load
+**Verdict: within noise.** No row is slower beyond noise: the slower-looking ones (`/vector harbour`
++0.01 ms on 0.225) are one print step of the 0.01 ms columns. Several rows are faster on the branch, some by
+more than a few percent (`/grid` Europe 7.84 to 7.05 ms, about -10 %; `/timeline` harbour 0.455 to 0.355 ms,
+about -22 % on the second figure). The branch does not touch those paths, so these are run-to-run
+variance, not a gain. The loaders and `resolve.ts` changed only by per-file load
 signatures and a helper, `bbox.ts` by a refactor. The RSS deltas of the sweeps match too (e.g.
 `/stations?bbox` Europe peak 531.9 against 532.2 MB).
 
@@ -340,7 +342,7 @@ One run per cell, so single-digit MB differences are noise.
 
 On memory-tight installs (Pi, Cerbo) setting `MALLOC_MMAP_THRESHOLD_=131072` in the server environment
 reduces the residue further (optional, not required). A user who never uses S-100
-sees nothing (nothing is loaded; the no-cost tests above).  Not measured:
+sees nothing (nothing is loaded; the no-cost tests above). Not measured:
 the same on a Pi (armv7 is still open), and disk traffic: each job writes about
 input + output bytes (here 11 MB + 3.8 MB; about 16 MB for a 4 M-value job) to
 the temp directory, which is RAM on a tmpfs and storage writes on a Pi's SD card.

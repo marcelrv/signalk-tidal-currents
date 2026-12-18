@@ -876,8 +876,9 @@ export const s100WriterTestHooks = {
  * is destroyed and the promise rejects; on a stream error the destination is left to the caller.
  * A stall, abort or destroy of the source also ends a write that never calls back (the destination stays connected but
  * stops reading); the write of the LAST chunk is not covered by that, because the stream has finished by then.
- * An optional `signal` covers it: once aborted (also during the last write or `end`) the copy rejects with an AbortError
- * and never ends the destination.
+ * An optional `signal` covers it, in two cases: aborted before `end()` was called, the copy rejects with an AbortError
+ * and never calls `end()`; aborted while the `end()` callback is pending, it rejects too, but `end()` was already called,
+ * so the destination may still finish.
  */
 // Contract: only `write(chunk, cb)` and `end(cb)` are used and the next chunk is pulled after the write callback. The
 // destination must call that callback for every write: a wrapper that does not (`compression` drops it when it actually

@@ -23,7 +23,7 @@ import type { ApiState, Req, Res } from './api.js';
 import { createResolveCtxForBox } from './bbox.js';
 import { CURRENTS_API_PROVIDER_ID, CurrentsApiError } from './currentsApi.js';
 import type { CoverageDepthDto, S100Bbox, S111InProcessOptions, S111InProcessResult } from './currentsS100Api.js';
-import { stationReachKm } from './resolve.js';
+import { ResolveCtx, stationReachKm } from './resolve.js';
 import { NO_CURRENT_DATA, isoDuration, noCurrentData } from './s100Coverage.js';
 import { AnswerPool, createAnswerPool } from './s100Pool.js';
 import { QueueFullError, createGenerationQueue, type GenerationQueue, type JobContext } from './s100Queue.js';
@@ -240,17 +240,21 @@ async function generate(
 // ── The core ──
 
 /** The plan-only check behind the 304 / HEAD shortcuts: throws as the sampler would (404 / 400), true when it fits the budget. */
-function precheck(state: ApiState, req: S111Request): boolean {
+function precheck(state: ApiState, req: S111Request, ctx: ResolveCtx): boolean {
   return req.layout === 'grid'
-    ? precheckS111Grid(state, {
-        box: req.box,
-        start: req.start,
-        end: req.end,
-        source: req.source,
-        stride: req.res,
-        ...(req.depth !== undefined ? { depth: req.depth } : {}),
-      }).fits
-    : precheckS111Stations(state, { box: req.box, start: req.start, end: req.end, source: req.source, stepMs: req.stepMs }).fits;
+    ? precheckS111Grid(
+        state,
+        {
+          box: req.box,
+          start: req.start,
+          end: req.end,
+          source: req.source,
+          stride: req.res,
+          ...(req.depth !== undefined ? { depth: req.depth } : {}),
+        },
+        { ctx },
+      ).fits
+    : precheckS111Stations(state, { box: req.box, start: req.start, end: req.end, source: req.source, stepMs: req.stepMs }, { ctx }).fits;
 }
 
 /**
@@ -283,8 +287,11 @@ export async function runS111(state: ApiState, query: Record<string, unknown>, o
 
   let etag: string;
   let fileName: string;
+  let ctx: ResolveCtx;
   try {
-    const c = s111Contributing(state, req);
+    // The ETag and the pre-check read the same resolve context (one snapshot of the data).
+    ctx = createResolveCtxForBox(state, stationReachKm(state), req.box);
+    const c = s111Contributing(state, req, ctx);
     if ('status' in c) return { kind: 'error', status: c.status, body: { error: c.error } };
     etag = s111Etag(state, req, c);
     fileName = s111FileName(req, c.depths);
@@ -299,7 +306,7 @@ export async function runS111(state: ApiState, query: Record<string, unknown>, o
   if (matched || opts.headOnly) {
     let fits: boolean;
     try {
-      fits = precheck(state, req);
+      fits = precheck(state, req, ctx);
     } catch (e) {
       return mapS111Failure(e);
     }
@@ -324,7 +331,7 @@ export async function runS111(state: ApiState, query: Record<string, unknown>, o
   const ownName = s111FileName(req, depths);
   // The job may have produced a different ETag than the one this request queued under (data changed meanwhile): the
   // waiter's own If-None-Match is checked against what was actually made.
-  if (!matched && ifNoneMatch(opts.ifNoneMatch, answer.etag)) {
+  if (ifNoneMatch(opts.ifNoneMatch, answer.etag)) {
     answer.reader.destroy();
     return { kind: 'notModified', etag: answer.etag, fileName: ownName };
   }
@@ -467,6 +474,11 @@ export async function runS111InProcess(
   isRunning?: () => boolean,
 ): Promise<S111InProcessResult> {
   const out = await runS111(state, queryOf(bbox, opts), { ifNoneMatch: opts.ifNoneMatch, signal: opts.signal, isRunning });
+  // Aborted while the core ran: whatever it answered (even a 304 or an error) is not for this caller.
+  if (opts.signal?.aborted) {
+    if (out.kind === 'file') out.reader.destroy();
+    throw abortError();
+  }
   if (out.kind === 'error') throw new CurrentsApiError(out.status, JSON.parse(JSON.stringify(out.body)));
   if (out.kind === 'notModified') return { notModified: true, etag: out.etag, fileName: out.fileName };
 
