@@ -16,6 +16,8 @@ const TYPES: Array<{ value: CatalogSourceType; color: keyof ThemePalette }> = [
   { value: 'harmonic', color: 'typeHarmonic' },
 ];
 
+const datasetCount = (n: number): string => `${n} ${n === 1 ? 'dataset' : 'datasets'}`;
+
 /** Water level has its own pill (and colour) and is NOT part of "All": it only shows while selected. */
 const WATER_LEVEL: CatalogSourceType = 'grib2-waterlevel';
 
@@ -27,8 +29,8 @@ const WATER_LEVEL: CatalogSourceType = 'grib2-waterlevel';
  * chip, the currently-active tag chips, and — last, pushed to the right so it
  * doesn't read as a fourth kind of current — the Water level pill. Counts
  * follow the other active filters (tags, search, Installed), so a pill's
- * number is what the list shows when that pill alone is selected. On narrow
- * screens the pills drop the "(GRIB2)" part to keep Water level in view.
+ * number is what the list shows when that pill alone is selected. Below 1280px
+ * (incl. 1024×600 helm panels) the pills drop the "(GRIB2)" part to keep Water level in view.
  *
  * The full tag vocabulary (a dozen+ entries in the real catalog) opens in a
  * bottom sheet instead of being splashed across the screen — on a 7" helm
@@ -86,7 +88,7 @@ export function QuickFilters({ availableTags }: { availableTags: string[] }) {
         onClick={() => setFilters({ types: new Set() })}
         className={pillClass(filters.types.size === 0)}
         aria-pressed={filters.types.size === 0}
-        aria-label={`All currents, ${allCount} datasets`}
+        aria-label={catalog?.document ? `All currents, ${datasetCount(allCount)}` : 'All currents'}
         title="All currents datasets (water level is a separate layer)"
       >
         All
@@ -101,7 +103,7 @@ export function QuickFilters({ availableTags }: { availableTags: string[] }) {
             onClick={() => toggleType(value)}
             className={`flex items-center gap-1.5 ${pillClass(active)}`}
             aria-pressed={active}
-            aria-label={`${typeLabelLong(value)}, ${countOf(value)} datasets`}
+            aria-label={`${typeLabelLong(value)}, ${datasetCount(countOf(value))}`}
             title={TYPE_DETAIL[value]}
           >
             {/* The ring keeps the dot visible on the accent background (Forecast blue ≈ accent) and on dark red-mode pills. */}
@@ -112,7 +114,7 @@ export function QuickFilters({ availableTags }: { availableTags: string[] }) {
             />
             <span>
               {TYPE_BADGE[value]}
-              <span className="hidden lg:inline"> ({TYPE_QUALIFIER[value]})</span>
+              <span className="hidden xl:inline"> ({TYPE_QUALIFIER[value]})</span>
             </span>
             <span className="tabular-nums opacity-80">{countOf(value)}</span>
           </button>
@@ -169,7 +171,7 @@ export function QuickFilters({ availableTags }: { availableTags: string[] }) {
             type="button"
             onClick={() => toggleType(WATER_LEVEL)}
             aria-pressed={waterLevelActive}
-            aria-label={`Water level, ${countOf(WATER_LEVEL)} datasets`}
+            aria-label={`Water level, ${datasetCount(countOf(WATER_LEVEL))}`}
             title={TYPE_DETAIL[WATER_LEVEL]}
             className={`flex items-center gap-1.5 border ${pillClass(false)} ${waterLevelActive ? 'font-semibold text-bg' : 'text-muted'}`}
             style={{ borderColor: waterLevelColor, backgroundColor: waterLevelActive ? waterLevelColor : undefined }}
