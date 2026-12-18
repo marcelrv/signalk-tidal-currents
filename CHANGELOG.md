@@ -1,14 +1,26 @@
 # Changelog
 
-## Unreleased
+## 0.7.0 — 2026-12-19
 
 ### Added
 
-- In-process `s104Levels()`: water levels at points as JSON, no file (#35).
+- S-111 (currents) and S-104 (water level) chart files for other plugins,
+  such as a chart provider (#23, #33, #37, #38). Needs Node 22.18 or newer.
+- Water-level downloads: a switch in the Download Manager adds water level
+  to the currents regions you already have (#24, #34).
+- Water levels at given positions for other plugins (#39).
+- Support for UTCEF 1.1.0 files (#29).
 
 ### Changed
 
-- `/s111` and `/s104` file names now follow S-100 dataset naming (`111TCSK_…`, `104TCSK_…`).
+- The Download Manager has clearer type names (Forecast, Astronomical,
+  Stations). The filter buttons now also act as the map legend (#36).
+
+### Fixed
+
+- Downloads and deletes now show up in the chart and the API right away (#21).
+- The catalog refreshes after a plugin upgrade (#25).
+- Dialogs are easier to see in the dark and red themes (#31).
 
 ## 0.6.3 — 2026-12-03
 
