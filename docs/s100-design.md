@@ -388,12 +388,69 @@ Order: OpenAPI and the in-process contract first, then `/coverage`, then
      A failing water-level load is logged and left out of `/coverage`; a
      kept result is re-checked against the folder at most every 60 s.
    - One file per datum: `source=merged` groups the instances by datum
-     and answers with the highest-priority group; `/coverage` lists the
-     others.
+     and answers with the highest-priority group that has a value in the box
+     and window; `/coverage` lists the others (see "`/s104` as implemented
+     (8c)").
    - Model water level relative to model mean is refused until the
      reference-level grids of router-data#28 convert it.
    - Same pipeline, child process, budget and ETag rules as `/s111`,
      `precision` 0.01 m.
+
+### `/s104` as implemented (8c)
+
+One core (`runS104`) behind `GET`/`HEAD /s104` (plugin router only) and the
+in-process `tidalCurrentsS100.s104()`, mirroring `/s111` (same outcome kinds,
+so both answer identically by construction); apiVersion stays 1.
+
+- **Parameters.** `bbox`, `start`, `end` (as `/s111`, the window defaults to
+  the current UTC hour + 96 h), `res` (node stride, never resamples), `source`
+  (`merged`, or a water-level source id exactly as `/coverage` lists it),
+  `layout` (`grid` only), and the new optional **`verticalDatum`** (S-100
+  code, as `/coverage` `files[].verticalDatum`) to get a file for a datum
+  group that is not the top one. `step` and `depth` are a 400 (they belong to
+  `/s111`); repeated parameters are a 400.
+- **Datum group, derived order.** `rankGroups` orders the groups by the served
+  datum in `WATER_LEVEL_CONVERSION_PREFERENCE` order (lat, mllw, msl; other
+  datums after, then by code); inside a group direct before converted, finest
+  grid, id. Nothing is stored or configured: a fine MSL grid can no longer
+  outrank a LAT chart-datum grid, and `/coverage` sources and `files[]` follow
+  the same order.
+- **Which group answers.** ONE function (`s104Contributing`) serves the
+  304 / HEAD shortcut, the file name and the job: merged takes the first group
+  with at least one value in the box AND the window (the planned nodes of the
+  slots inside it plus both bracketing ones, the `/s111` window rule), so 304
+  and 200 always agree on group and name. With `verticalDatum` that group alone
+  (no value: 404). Datums are never mixed in a file.
+- **Status codes.** 400: bad or repeated parameters; an unknown source id; the
+  id of a current source ("use /s111"); a known source that is not eligible,
+  with exactly the `notEligibleReason` `/coverage` shows; an explicit source
+  with a `verticalDatum` different from the code it is served as. 404: a valid
+  request with no value in the box and window (the message points to
+  `/coverage` when water level without a served datum is present in the box).
+  503 `no water-level data loaded` when none is loaded, independent of the
+  current data; a failing load is a fixed 500 `s104 unavailable`, the cause
+  logged. 413 carries `suggestion` / `bound` for `res` and `end` only.
+- **Values and ownership.** Straight from the series' slot arrays (already in
+  the served datum), never interpolated, NaN is FILL. One instance per
+  (series, column run) on the series' own nodes. Inside a merged group the
+  first series with a value at (node, time) owns it ("has a value" = in range
+  with the loader's clamp slack and a non-null `waterLevelSeriesSample`);
+  lower series are FILL there. Computed once per range key from a lazy
+  per-series cell mask (module `WeakMap`, freed with the data); only nodes in
+  partially defined cells are re-sampled per step. An explicit source skips it.
+- **ETag and file name.** Weak `W/"s104-<hex>"` over the schema, plugin and
+  writer versions, precision, budget, the chosen group, the order of the groups
+  and of its series, the normalised request and the `/coverage` ETag of every
+  contributing series (`waterLevelSourceEtag`, one function for both). It is
+  built from `WaterLevelData.fileSigs` (size:mtime of every water-level file and
+  separation grid as read at load), never the live disk. File name
+  `S104_tidal-currents_grid_<datum>_<source>_<hash8>.h5`; a defaulted window is
+  left out of the hash.
+- **Shared machinery.** The generation queue and answer pool moved to
+  `s100Generation.ts`: ONE generation at a time across `/s111` and `/s104`,
+  one 32 MiB slab. The HTTP streaming and in-process body adapters are shared
+  (`s100Http.ts`). No cost for users who never call S-100: nothing here loads
+  at startup.
 
 ### Tests
 
@@ -411,7 +468,9 @@ Order: OpenAPI and the in-process contract first, then `/coverage`, then
   the priority changes (no 5 s window).
 - Same-ETag requests in flight share one generation; a fifth queued
   request gets `503`.
-- `/s104` refuses a source without a datum and never mixes datums.
+- `/s104` refuses a source without a datum and never mixes datums; merged
+  prefers lat over a finer msl grid; ownership equals the naive per-node
+  definition.
 - In-process `s111` returns the same bytes as `GET /s111`.
 - Writer missing or old Node → `501`, the rest of the plugin unaffected.
 - Round trip through Dirk's reader (and GDAL/s100py in CI if cheap).
@@ -508,7 +567,7 @@ numbers refer to "Plugin implementation plan" above.
 | 7   | Change events (implemented)      | `onChange` and SSE from `onDataChanged`; no work without a listener (step 6).                                                                                                                                                                                                                                                                                    | Events after download, delete, priority change; nothing computed without a listener.                                                                                     | 1, 3                                   |
 | 8a  | Water-level GRIB loader          | Own loader for discipline 10 / category 3; `loadGribDir` skips those files without a warning (step 7).                                                                                                                                                                                                                                                           | Synthetic GRIB tests; current tests unchanged.                                                                                                                           | none                                   |
 | 8b  | Datum from the data              | Datum per file from the manifest or the R1 name tag; separation grids applied at load (identical grid only); lazy store; `/coverage` served datum (step 7). Hand-off to 8c: `waterLevelGroups`.                                                                                                                                                                  | Fixtures: conversion, grid mismatch, missing grid, unknown/contradicting datum, shared grid parsed once, `waterlevel/datum/` never a level.                              | 8a, router-data#27/#28                 |
-| 8c  | `/s104` endpoint                 | Reuses 4 to 6; grid only, one datum per file (step 7).                                                                                                                                                                                                                                                                                                           | Mixed datums refused; values equal the water-level source.                                                                                                               | 6, 8b                                  |
+| 8c  | `/s104` endpoint                 | Reuses 4 to 6; grid only, one datum per file (step 7). Implemented, with `verticalDatum` and the derived group order.                                                                                                                                                                                                                                            | Mixed datums refused; values equal the water-level source.                                                                                                               | 6, 8b                                  |
 | 8d  | Water-level downloads and UI     | Opt-in `includeWaterLevel` (off); 1.1.0 `grib2-waterlevel`/`grib2-datum-separation` sources; water level queued with its currents region and removed with it; grids reference-counted; stored under `waterlevel/`, never scanned by the currents loader; refreshed by `runAutoUpdateSweep`; webapp toggle, pill, datum badge (see "Water-level downloads (8d)"). | Synthetic 1.1.0 catalog: toggle off adds no job or scan; eligibility matrix; add, delete, ownership, grid reference counts; sweep pick-up; loader ignores `waterlevel/`. | 8a; eligible data after router-data#28 |
 
 Order and parallel work:

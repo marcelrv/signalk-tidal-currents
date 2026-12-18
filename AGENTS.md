@@ -138,10 +138,10 @@ harmonic currents — see `specs/utcef-specification.md` in `router-data`).
   only: `waterLevelEligibility` is the pure rule (datum vocabulary of
   router-data#45; codes provisional, router-data#29), `buildCoverage` takes
   optional `waterLevelSources`; nothing supplies them yet. The S-100 OpenAPI
-  document (`/coverage`, `/s111` and `/s100/events` implemented, `/s104` still `x-status: draft`, with Dirk's settled decisions from #19) is the
+  document (`/coverage`, `/s111`, `/s104` and `/s100/events` implemented, with Dirk's settled decisions from #19) is the
   exported `s100OpenApi` in `index.ts`; `npm run openapi:dump` writes it to
-  `docs/s100-openapi.json` (a test pins them equal). The plugin's served spec (`getOpenApi`) carries `/coverage`, `/s111` and `/s100/events`
-  as independent copies, with the schemas they reference (`coverageComponents`); the `/s111` 413 body is `BudgetError`
+  `docs/s100-openapi.json` (a test pins them equal). The plugin's served spec (`getOpenApi`) carries `/coverage`, `/s111`, `/s104` and `/s100/events`
+  as independent copies, with the schemas they reference (`coverageComponents`); the `/s111` and `/s104` 413 body is `BudgetError`
   (`suggestion`, optional `bound`), its 503 queue body `QueueFullError`.
 - `src/s100Sample.ts` — `sampleS111Grid(state, {box, start, end, source?,
 stride?, depth?}, {budget?, yieldMs?, signal?, now?, counters?})` → `S111Data`, GRIB
@@ -294,7 +294,16 @@ stepMs?, source?}, opts)` → `S111Data` with `layout: 'stations'` (4b): one
   time: newest `refTime`, then later file name), `bracketIndex` and the same
   time slack, bilinear with NaN corners dropped. **Not loaded at plugin
   start** (no cost for non-S-104 users); `loadWaterLevelDir` has no per-file
-  cache or cell mask yet.
+  cache; the `/s104` cell masks live in `s100SampleLevel.ts` (see there).
+  `WaterLevelData.fileSigs` = `size:mtimeMs` (path under `waterlevel/` ->
+  signature, taken just before each read) of every water-level file AND every
+  separation grid read: the `/coverage` source ETag / `lastUpdated`
+  (`waterLevelSourceEtag`, `waterLevelSeriesMtime` in `s100Coverage.ts`, the ONE
+  function `/coverage` and the `/s104` ETag share) use these, never a live stat.
+  **Group order is derived** (`rankGroups`, the one place; nothing stored):
+  groups by served datum in `WATER_LEVEL_CONVERSION_PREFERENCE` order (lat, mllw,
+  msl; other datums after, then by S-100 code), inside a group direct before
+  converted, finest grid, then id; `/coverage` sources and `files[]` follow it.
 - `src/astro.ts` — dependency-free astronomical engine for UTCEF. UTCEF
   carries only amplitude + Greenwich phase; this derives ω (catalog
   speeds), V₀ (Greenwich equilibrium arg from the mean-longitude
@@ -422,8 +431,11 @@ lon, limit?), getTimeline(id, startIso, endIso, stepMinutes?) }`; both
   a consumer; adding a method or a JSON field is not one.
 - `src/currentsS100Api.ts` — the SEPARATE in-process handle for S-100, property
   **`tidalCurrentsS100`** (`S100_API_PROPERTY`, `apiVersion` 1): `{ apiVersion,
-providerId, coverage(bbox, {quantity?}), s111(bbox, opts?), onChange(listener) }` (`s104` is types only, not on the object: subproject 8c).
-  `onChange` registers on the change hub (`src/changeEvents.ts`). `coverage` calls `handleCoverage` (the api.ts stub: lazy import of `s100Coverage.js`,
+providerId, coverage(bbox, {quantity?}), s111(bbox, opts?), s104(bbox, opts?), onChange(listener) }`.
+  `onChange` registers on the change hub (`src/changeEvents.ts`). `s104` calls the `s104InProcess` stub (lazy import of `s100S104Route.js`; options
+  `{start?, end?, source?, verticalDatum?, res?, ifNoneMatch?, signal?}`, result `{notModified: true, etag, fileName}` |
+  `{notModified: false, etag, fileName, size, source, layout: 'grid', dataCodingFormat: 2, verticalDatum, servedDatum,
+  datumValidated, pipeTo, chunks, bytes, destroy}`; `datumValidated` comes from the route module, so this file imports no S-100 code). `coverage` calls `handleCoverage` (the api.ts stub: lazy import of `s100Coverage.js`,
   `running` re-check after it) through `invoke`, so the JSON is the HTTP JSON. `s111` calls the `s111InProcess` stub
   (lazy import of `s100S111Route.js`) and is additive (apiVersion stays 1); see `src/s100S111Route.ts`.
   Same lifecycle as `currentsApi`: ONE frozen object per plugin instance,
@@ -431,7 +443,7 @@ providerId, coverage(bbox, {quantity?}), s111(bbox, opts?), onChange(listener) }
   in its own try/catch; a failed emit is retried on the next start). It must
   import NO S-100 runtime code and is deliberately not named `s100*` (the
   zero-cost test's S-100 module pattern; the test asserts it loads at start).
-  The `Coverage*Dto` and `S111InProcess*` types live here. `currentsApi` has no S-100 methods.
+  The `Coverage*Dto`, `S111InProcess*` and `S104InProcess*` types live here. `currentsApi` has no S-100 methods.
 - `src/changeEvents.ts` — S-100 change events, the ALWAYS-LOADED half (not named `s100*`, imports no S-100 code at load;
   the zero-cost tests cover it): `createChangeHub(state, isRunning)` = the listener registry (one registration per
   `subscribe`), `notify(reason)` (a counter read when nobody listens: no timer, no import), the debounce (500 ms after the
@@ -486,7 +498,39 @@ chunks(), bytes(), destroy()}`; the body is consumed ONCE (a second consume reje
   destroys the reader. **Plugin stop**: new calls answer 503 (both adapters; the core re-checks after the writer
   availability await and again in the job); an in-flight generation is not cancelled by stop (no static import in
   index.ts to do it): it finishes, or is aborted when its clients leave. `s111Stats()` exposes queue / pool / counters
-  to tests.
+  to tests (it is `generationStats` of `s100Generation.ts`: the numbers cover both routes). Refactor (8c, no behaviour
+  change): the queue, the answer pool, the failure mapping (`mapGenerationFailure(e, tag)`, `S100Reject`) and the stats
+  moved to `s100Generation.ts`; the HTTP streaming adapter (`serveStreamRequest`), the in-process outcome / body helpers
+  (`inProcessOutcome`, `inProcessBody`) and `plainDecimal` to `s100Http.ts`; this module keeps the `/s111` core, job and
+  query mapping, and re-exports `plainDecimal` / `S111_RESPONSE_TIMEOUT_MS`.
+- `src/s100Generation.ts` — the generation machinery `/s111` and `/s104` SHARE: ONE queue (one generation at a time across
+  both routes; `runGeneration(key, job, signal)`), ONE answer pool (`thePool()`, one 32 MiB slab), `generationStats()`,
+  `S100Reject` and `mapGenerationFailure`. Lazy, module state created on first use, no timers beyond the unref'd ones of
+  the queue and pool.
+- `src/s100Http.ts` — shared adapters: `serveStreamRequest(tag, req, res, run)` (200 / 304 / HEAD / errors, idle socket
+  timeout, client-close handling, `pipeS100Stream`), `inProcessOutcome` / `inProcessBody` and `plainDecimal` / `plainOrBad`.
+- `src/s100S104.ts` — the pure pieces of `/s104`: `parseS104Query` (bbox, start, end, res, source, layout `grid` only,
+  `verticalDatum` non-negative integer; `step` / `depth` are a 400), `s104Contributing(data, req, isCurrentSource?)`
+  (ONE function for the 304 / HEAD shortcut, the file name and the job: merged = first group of `waterLevelGroups` with a
+  value in the box AND window, or the `verticalDatum` group; series = the group's up to the last valued one; explicit =
+  400 unknown / current source / not eligible (exactly `notEligibleReason`) / datum mismatch, 404 no value),
+  `s104Etag` (weak `W/"s104-<20 hex>"`: `S104_SCHEMA`, versions, precision, budget, step cap, group code, order of groups
+  and of the group's series, the request, `waterLevelSourceEtag` of every contributing series), `s104FileName`
+  (`S104_tidal-currents_grid_<datum>_<source>_<hash8>.h5`, defaulted window left out), `s104Issued`.
+- `src/s100SampleLevel.ts` — `sampleS104Grid(req, opts)` -> `S104Data`, `precheckS104Grid`, `levelHasValueInBoxWindow`,
+  `levelCellMask`, `levelClaimedByHigher` (the naive ownership definition the tests compare with). Plans reuse
+  `columnRuns` / `rowIndexes` / `windowIndexes` and the budget helpers (`shapesFit`, `suggestBounds`, `verifySuggestion`)
+  of `s100Sample.ts`, so `/s104` boxes, strides, windows and 413 suggestions mean what they mean for `/s111`. Values come
+  straight from the slot arrays. Ownership (merged only): the cell mask (bit 0 some corner defined in some slot, bit 1 all
+  corners in every slot) is a module-level `WeakMap` keyed by the `LevelSeries` (freed with the data, no other cache);
+  claims per range key, partially defined cells re-checked per step with `waterLevelSeriesSample`.
+- `src/s100S104Route.ts` — `GET`/`HEAD /s104` and the in-process `s104()`: `runS104(state, query, opts)` mirrors `runS111`
+  (same outcome kinds). Order: stopped 503 -> parse 400 -> writer 501 -> `state.waterLevel?.get()` null = 503 `no
+  water-level data loaded` (independent of current data; a throwing load = 500 `s104 unavailable`, logged) -> re-check
+  running -> `s104Contributing` (400 / 404) -> ETag + file name -> 304 / HEAD (plan-only pre-check) -> the shared queue
+  (503 + Retry-After when full). The job reloads the data (`holder.get()`) and recomputes group, series and ETag in one
+  synchronous block (alias when the ETag changed), samples, sets `issued` (newest loaded mtime), `writeS104Shared`,
+  releases the pool lease in a `finally`. Loaded only by the `api.ts` stubs `handleS104` / `s104InProcess`.
 - `src/api.ts` — REST routes, express-free (`RouterLike` shim). Mounted at
   `/plugins/signalk-tidal-currents` (via `registerWithRouter`) **and**
   `/signalk/v2/api/currents` (via an app.get prefix shim in `start()`).
