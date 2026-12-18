@@ -396,7 +396,7 @@ const compactMetres = (m: number): string => String(Number(m.toFixed(3))).replac
 
 const depthSlug = (m: number): string => (m === 0 ? 'surface' : `d${compactMetres(m)}`);
 
-function sourceSlug(source: string): string {
+export function sourceSlug(source: string): string {
   if (source === 'merged') return 'merged';
   const s = source
     .toLowerCase()
