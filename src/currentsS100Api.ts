@@ -224,7 +224,7 @@ export interface TidalCurrentsS100ApiV1 {
    * Change events: `listener` is called (asynchronously, never inside the trigger's call stack, each listener in its own
    * try/catch) with one {@link S100ChangeEvent} after a download, delete, priority/stack change or hand-dropped file
    * changed what `/coverage` lists. Events are DIFFS of the box-independent listing (added / updated / removed / reranked
-   * per entry with the affected `bbox`), coalesced over 500 ms, never empty. Returns an idempotent `unsubscribe`.
+   * per entry with the affected `bbox`), coalesced (500 ms after the last trigger, at most 2 s), never empty (except the 'restart' event, which may list no entry). Returns an idempotent `unsubscribe`.
    * Subscribing is the only cost: with no listener the plugin computes nothing. Listeners survive stop/start of the
    * plugin; nothing fires while it is stopped; on each start (when a listener exists) `instance` changes, `seq` restarts
    * at 1 and one event with reasons ['restart'] lists everything current as `added`: resync from that.

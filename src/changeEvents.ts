@@ -5,11 +5,12 @@
  * S-100 change events (design: docs/s100-design.md, step 6 and subproject 7): the always-loaded CORE half.
  * A listener registry and `notify(reason)`; the snapshot / diff code (src/s100Events.ts) is imported dynamically the first
  * time a debounced run happens, so a user without a listener loads, allocates and runs nothing:
- * with no listener `notify` is one `Set.size` read. Deliberately not named `s100*` (the zero-cost test's "S-100 module"
+ * with no listener `notify` is one counter read (the registry, the instance id and the callbacks are allocated lazily). Deliberately not named `s100*` (the zero-cost test's "S-100 module"
  * pattern): this file imports no S-100 code at load.
  *
  * Flow: a trigger calls `notify(reason)` (download, delete, priority, reload) -> reasons accumulate and a 500 ms trailing
- * one-shot timer (unref'd, armed only while a listener exists) is (re)armed -> when it fires the snapshot is taken (async,
+ * timer (unref'd, armed only while a listener exists) is re-armed on every notify, with a 2 s max wait from the first
+ * pending one so a steady stream cannot starve it -> when it fires the snapshot is taken (async,
  * off the caller's stack: it may run the loaders' synchronous reload), diffed against the last one, and ONE event is
  * handed to the listeners, each in its own microtask and try/catch. An empty diff emits nothing. Runs are serialized: a
  * notify during a run re-arms the debounce for after it.
@@ -67,6 +68,10 @@ export interface S100ChangeEvent {
 
 /** Debounce window: coalesces multi-file downloads and rapid priority drags into one event. */
 export const CHANGE_DEBOUNCE_MS = 500;
+/** A steady stream of triggers cannot postpone the event longer than this from the first pending one. */
+export const CHANGE_MAX_WAIT_MS = 2000;
+/** Retry delay after a failed run (a snapshot that threw). */
+const RETRY_MS = 5000;
 
 const REASON_ORDER: S100ChangeReason[] = ['restart', 'download', 'delete', 'priority', 'reload'];
 
@@ -96,22 +101,32 @@ export interface ChangeHubOptions {
   /** Defaults to a dynamic `import('./s100Events.js')`. */
   load?: () => Promise<S100EventsModule>;
   debounceMs?: number;
+  /** Max wait from the first pending notify (default 2 s). */
+  maxWaitMs?: number;
   /** Logs a warning (default console.warn). */
   warn?: (msg: string) => void;
 }
 
 const newInstanceId = (): string => randomBytes(8).toString('hex');
 
+type Listener = (event: S100ChangeEvent) => void;
+
 export function createChangeHub(state: ApiState, isRunning: () => boolean, opts: ChangeHubOptions = {}): ChangeHub {
   const load = opts.load ?? (() => import('./s100Events.js'));
   const debounceMs = opts.debounceMs ?? CHANGE_DEBOUNCE_MS;
+  const maxWaitMs = opts.maxWaitMs ?? CHANGE_MAX_WAIT_MS;
   const warn = opts.warn ?? ((m: string) => console.warn(`[signalk-tidal-currents] ${m}`));
 
-  const listeners = new Set<(event: S100ChangeEvent) => void>();
-  const stopCallbacks = new Set<() => void>();
-  let instance = newInstanceId();
+  /** One registration per subscribe() call (a function subscribed twice is two registrations). Allocated on the first one. */
+  let listeners: Map<object, Listener> | null = null;
+  let stopCallbacks: Set<() => void> | null = null;
+  let instance: string | null = null; // made on first read
   let seq = 0;
+  /** The trailing debounce timer, and the max-wait timer started by the first pending notify. */
   let timer: ReturnType<typeof setTimeout> | null = null;
+  let maxTimer: ReturnType<typeof setTimeout> | null = null;
+  /** The armed timer is an immediate one (baseline / restart): notifies do not postpone it. */
+  let immediate = false;
   let pending = new Set<S100ChangeReason>();
   /** The last snapshot (a Map built by s100Events.ts); exists only while a listener exists and the plugin runs. */
   let snapshot: Snapshot | null = null;
@@ -120,54 +135,88 @@ export function createChangeHub(state: ApiState, isRunning: () => boolean, opts:
   let restartOwed = false;
   /** Bumped by stop and by the last unsubscribe: a run that sees a different value drops its result. */
   let epoch = 0;
-  /** True only around the snapshot build, where a loader's reload calls notify('reload') itself. */
+  /** True only around the synchronous part of the snapshot build, where a loader's reload calls notify('reload') itself. */
   let computing = false;
   let reloadDuringRun = false;
   let runs = 0;
 
-  const arm = (delay: number): void => {
-    if (timer || busy) return; // busy: the run re-arms when it ends if anything is pending
+  const count = (): number => listeners?.size ?? 0;
+
+  const clearTimers = (): void => {
+    if (timer) clearTimeout(timer);
+    if (maxTimer) clearTimeout(maxTimer);
+    timer = maxTimer = null;
+    immediate = false;
+  };
+
+  /** Run as soon as possible (the baseline, a restart event, a retry). */
+  const armNow = (delay: number): void => {
+    if (busy) return; // the running run re-arms when it ends
+    if (timer && immediate) return;
+    clearTimers();
+    immediate = true;
     timer = setTimeout(() => void run(), delay);
     timer.unref?.();
   };
 
+  /** Trailing debounce: 500 ms after the LAST notify, at most `maxWaitMs` after the first pending one. */
+  const armTrailing = (): void => {
+    if (busy || (timer && immediate)) return;
+    if (timer) clearTimeout(timer);
+    timer = setTimeout(() => void run(), debounceMs);
+    timer.unref?.();
+    if (!maxTimer) {
+      maxTimer = setTimeout(() => void run(), maxWaitMs);
+      maxTimer.unref?.();
+    }
+  };
+
   const emit = (event: S100ChangeEvent): void => {
-    const targets = [...listeners];
+    const targets = [...(listeners?.entries() ?? [])];
     queueMicrotask(() => {
-      for (const l of targets) {
-        if (!listeners.has(l)) continue;
+      for (const [token, l] of targets) {
+        if (!listeners?.has(token)) continue;
         try {
-          l(event);
+          const r = l(event) as unknown;
+          // An async listener's rejection must not become an unhandledRejection.
+          if (r && typeof (r as PromiseLike<unknown>).then === 'function') {
+            (r as PromiseLike<unknown>).then(undefined, (e: unknown) => warn(`an S-100 change listener rejected: ${errText(e)}`));
+          }
         } catch (e) {
-          warn(`an S-100 change listener threw: ${e instanceof Error ? (e.stack ?? e.message) : String(e)}`);
+          warn(`an S-100 change listener threw: ${errText(e)}`);
         }
       }
     });
   };
 
   async function run(): Promise<void> {
-    timer = null;
-    if (busy || listeners.size === 0 || !isRunning()) return;
+    clearTimers();
+    if (busy || count() === 0 || !isRunning()) return;
     busy = true;
     const myEpoch = epoch;
     const reasons = pending;
     pending = new Set();
     const restart = restartOwed;
     restartOwed = false;
+    let failed = false;
     runs++;
     try {
       const mod = await load();
+      if (myEpoch !== epoch) return;
+      // The (async) water-level read first: a reload it reports is a new trigger, not part of this run.
+      const level = await mod.loadLevel(state);
       if (myEpoch !== epoch) return;
       reloadDuringRun = false;
       computing = true;
       let next: Snapshot;
       try {
-        next = await mod.snapshotNow(state);
+        next = mod.takeSnapshot(state, level);
       } finally {
         computing = false;
       }
       if (reloadDuringRun && reasons.size === 0) reasons.add('reload');
-      if (myEpoch !== epoch) return;
+      // 'reload' means a change the plugin did not cause itself: a manager action reads the sources right after it.
+      if (reasons.has('download') || reasons.has('delete') || reasons.has('priority')) reasons.delete('reload');
       const prev = snapshot;
       snapshot = next;
       if (restart) {
@@ -179,11 +228,22 @@ export function createChangeHub(state: ApiState, isRunning: () => boolean, opts:
       }
       // prev === null: this run was the baseline; whatever triggered before it is in it by definition.
     } catch (e) {
-      warn(`S-100 change detection failed: ${e instanceof Error ? (e.stack ?? e.message) : String(e)}`);
+      failed = true;
+      warn(`S-100 change detection failed: ${errText(e)}`);
+      if (myEpoch === epoch) {
+        // Nothing was emitted: what this run took is still owed.
+        if (restart) restartOwed = true;
+        for (const r of reasons) pending.add(r);
+      }
     } finally {
       busy = false;
-      // cancel() empties `pending` / `restartOwed`, so what is left here always belongs to the current epoch.
-      if (listeners.size > 0 && isRunning() && (pending.size > 0 || restartOwed)) arm(debounceMs);
+      if (count() > 0 && isRunning()) {
+        // cancel() empties the state, so what is owed here always belongs to the current epoch.
+        if (failed) armNow(RETRY_MS);
+        else if (restartOwed || snapshot === null)
+          armNow(0); // a restart event, or the baseline a cancelled run never took
+        else if (pending.size > 0) armTrailing();
+      }
     }
   }
 
@@ -191,17 +251,18 @@ export function createChangeHub(state: ApiState, isRunning: () => boolean, opts:
     seq++;
     emit({
       seq,
-      instance,
+      instance: instanceId(),
       at: new Date().toISOString(),
       reasons: REASON_ORDER.filter((r) => reasons.has(r)),
       changes,
     });
   }
 
+  const instanceId = (): string => (instance ??= newInstanceId());
+
   const cancel = (): void => {
     epoch++;
-    if (timer) clearTimeout(timer);
-    timer = null;
+    clearTimers();
     pending = new Set();
     restartOwed = false;
     snapshot = null;
@@ -209,7 +270,7 @@ export function createChangeHub(state: ApiState, isRunning: () => boolean, opts:
 
   return {
     notify(reason) {
-      if (listeners.size === 0) return; // the zero-cost path: nothing allocated, no timer, no import
+      if (count() === 0) return; // the zero-cost path: nothing allocated, no timer, no import
       if (computing && reason === 'reload') {
         // Our own snapshot build made a loader reload: part of the run in progress, not a new trigger.
         reloadDuringRun = true;
@@ -217,48 +278,51 @@ export function createChangeHub(state: ApiState, isRunning: () => boolean, opts:
       }
       if (!isRunning()) return;
       pending.add(reason);
-      arm(debounceMs);
+      armTrailing();
     },
     subscribe(listener) {
-      listeners.add(listener);
+      const token = {};
+      (listeners ??= new Map()).set(token, listener);
       // The first listener: take the baseline (deferred, through the same serialized path).
-      if (listeners.size === 1 && isRunning() && snapshot === null) arm(0);
+      if (listeners.size === 1 && isRunning() && snapshot === null) armNow(0);
       return () => {
-        if (!listeners.delete(listener)) return;
+        if (!listeners?.delete(token)) return;
         if (listeners.size === 0) cancel();
       };
     },
     onStart() {
       cancel();
-      instance = newInstanceId();
+      instance = null; // a new id on the next read
       seq = 0;
-      if (listeners.size > 0) {
+      if (count() > 0) {
         restartOwed = true;
-        arm(0);
+        armNow(0);
       }
     },
     onStop() {
       cancel();
-      for (const cb of [...stopCallbacks]) {
+      for (const cb of [...(stopCallbacks ?? [])]) {
         try {
           cb();
         } catch (e) {
-          warn(`a stop callback threw: ${e instanceof Error ? e.message : String(e)}`);
+          warn(`a stop callback threw: ${errText(e)}`);
         }
       }
     },
     onStopped(cb) {
-      stopCallbacks.add(cb);
-      return () => void stopCallbacks.delete(cb);
+      (stopCallbacks ??= new Set()).add(cb);
+      return () => void stopCallbacks?.delete(cb);
     },
     get instance() {
-      return instance;
+      return instanceId();
     },
     get seq() {
       return seq;
     },
     get stats() {
-      return { listeners: listeners.size, timerArmed: timer !== null, snapshotHeld: snapshot !== null, runs };
+      return { listeners: count(), timerArmed: timer !== null || maxTimer !== null, snapshotHeld: snapshot !== null, runs };
     },
   };
 }
+
+const errText = (e: unknown): string => (e instanceof Error ? (e.stack ?? e.message) : String(e));

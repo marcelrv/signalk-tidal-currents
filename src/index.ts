@@ -469,7 +469,15 @@ function pluginConstructor(app: any) {
           job,
           () => mgr.autoDownload.waterLevel(),
           (id) => mgr.autoDownload.undecline(id),
-        ).catch((e) => console.warn(`[${PLUGIN_ID}] water-level follow-up failed: ${e}`));
+        )
+          .then(() => {
+            // The follow-up may have rewritten the manifest (a datum grid recorded in `datumDeps`), which changes which
+            // grid a water-level source is served through and so its etag, after the debounce of the line above.
+            if (!running) return;
+            state.waterLevel?.invalidate();
+            changeHub.notify('download');
+          })
+          .catch((e) => console.warn(`[${PLUGIN_ID}] water-level follow-up failed: ${e}`));
       });
       mgr.onDataChanged = onDataChanged;
 
@@ -929,7 +937,7 @@ const s100OpenApi = {
           'The same events as `onChange(listener)` on the in-process `tidalCurrentsS100` handle. An event is a DIFF of what /coverage lists ' +
           '(box independent): per entry `added`, `updated` (its `etag` changed), `removed`, or `reranked` (same `etag`, the priority order moved), ' +
           'each with the area it affects (`bbox`, west > east crosses +-180, null = everything). Triggers: a download, a delete, a priority or stack change and a file ' +
-          'dropped in by hand, coalesced over 500 ms into one event; an event is never empty. Framing: `:connected`, then `event: ready` ' +
+          'dropped in by hand, coalesced into one event (500 ms after the last trigger, at most 2 s); an event is never empty, except the `restart` event, which may list no entry (it tells you the new `instance`). `rank` is the position in the full, box-independent listing (not the in-box rank of /coverage), and moving one entry can mark every entry whose relative place moved as `reranked`. The listing is built without counting nodes, so a dataset, depth or water-level series with no valued node in any box can appear as an extra `added` entry that /coverage never lists (harmless). Framing: `:connected`, then `event: ready` ' +
           '(`{instance, seq}`), then `event: change` with `id: <seq>` and the event as `data`; `:hb` every 15 s; `event: stopped` when the plugin stops, then the ' +
           'stream ends. No replay: after a reconnect, or when `instance` differs from the one you know, or `seq` skips, read /coverage again. ' +
           'On a plugin start with a listener the first event has reasons `["restart"]` and lists everything current as `added`. Same access rules and ' +

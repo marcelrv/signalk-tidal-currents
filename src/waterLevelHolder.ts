@@ -46,6 +46,8 @@ export function createWaterLevelHolder(
   let pending: Promise<WaterLevelData | null> | null = null;
   let stamp = '';
   let checkedAt = -Infinity;
+  /** get() has seen the folder missing: when it shows up later, subscribers are told (a hand-created folder). */
+  let seenAbsent = false;
 
   const stat = (p: string): string => {
     try {
@@ -65,6 +67,7 @@ export function createWaterLevelHolder(
     get() {
       if (!fs.existsSync(dir)) {
         if (pending) onReload?.();
+        seenAbsent = true;
         pending = null; // the folder went away: forget what was loaded from it
         return Promise.resolve(null);
       }
@@ -77,6 +80,10 @@ export function createWaterLevelHolder(
         }
       }
       if (pending) return pending;
+      if (seenAbsent) {
+        seenAbsent = false;
+        onReload?.(); // the folder appeared after get() saw it missing (not the first load, not invalidate())
+      }
       checkedAt = t;
       stamp = stampOf(); // before the load: a change during it shows at the next check
       const mine: Promise<WaterLevelData | null> = importStore().then((m) => m.loadWaterLevelStore(dataDir, manifestPath));

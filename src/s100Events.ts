@@ -44,25 +44,29 @@ export function takeSnapshot(state: ApiState, level: WaterLevelData | null = nul
 const loggedFailures = new WeakSet<object>();
 
 /**
- * The snapshot of the plugin's current state, water level included. The water-level holder is only asked here, i.e. only
+ * The loaded water-level data for a snapshot (the async part, kept apart so the caller can tell a reload the holder
+ * reports while it loads from one its own synchronous snapshot build causes). The holder is only asked here, i.e. only
  * once somebody listens. A load that fails (or a missing `waterlevel/` folder) leaves water level out: logged once, never thrown.
  */
-export async function snapshotNow(state: ApiState): Promise<Snapshot> {
-  let level: WaterLevelData | null = null;
+export async function loadLevel(state: ApiState): Promise<WaterLevelData | null> {
   const holder = state.waterLevel;
-  if (holder) {
-    try {
-      level = await holder.get();
-    } catch (e) {
-      if (!loggedFailures.has(holder)) {
-        loggedFailures.add(holder);
-        console.warn(
-          `[${CURRENTS_API_PROVIDER_ID}] water level could not be loaded, left out of the change events: ${e instanceof Error ? (e.stack ?? e.message) : String(e)}`,
-        );
-      }
+  if (!holder) return null;
+  try {
+    return await holder.get();
+  } catch (e) {
+    if (!loggedFailures.has(holder)) {
+      loggedFailures.add(holder);
+      console.warn(
+        `[${CURRENTS_API_PROVIDER_ID}] water level could not be loaded, left out of the change events: ${e instanceof Error ? (e.stack ?? e.message) : String(e)}`,
+      );
     }
+    return null;
   }
-  return takeSnapshot(state, level);
+}
+
+/** The snapshot of the plugin's current state, water level included. */
+export async function snapshotNow(state: ApiState): Promise<Snapshot> {
+  return takeSnapshot(state, await loadLevel(state));
 }
 
 /** Longitude width of an extent in degrees (west > east crosses +-180; -180..180 is the full circle). */

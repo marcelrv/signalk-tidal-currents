@@ -75,6 +75,7 @@ export interface Res {
   /** The SSE route (`/s100/events`) writes through these. */
   writeHead?(status: number, headers: Record<string, string>): unknown;
   write?(chunk: string): boolean;
+  readonly writableLength?: number;
   readonly writableFinished?: boolean;
   readonly headersSent?: boolean;
 }
@@ -577,6 +578,9 @@ export function registerS100Routes(
   if (events) registerS100EventsRoute(router, events.hub, events.admission, isRunning);
 }
 
+/** An `/s100/events` connection whose unsent output exceeds this is closed. */
+const S100_EVENTS_MAX_BUFFERED = 1024 * 1024;
+
 /** Heartbeat of an open `/s100/events` connection. */
 const S100_EVENTS_HEARTBEAT_MS = 15_000;
 
@@ -602,7 +606,10 @@ function registerS100EventsRoute(router: RouterLike, hub: ChangeHub, admission: 
     });
     let closed = false;
     const write = (chunk: string): void => {
-      if (!closed) res.write!(chunk);
+      if (closed) return;
+      res.write!(chunk);
+      // A client that does not read must not make the server buffer without bound: drop it (releases everything).
+      if ((res.writableLength ?? 0) > S100_EVENTS_MAX_BUFFERED) cleanup();
     };
     write(':connected\n\n');
     write(`event: ready\ndata: ${JSON.stringify({ instance: hub.instance, seq: hub.seq })}\n\n`);

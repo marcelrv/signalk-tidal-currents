@@ -8,9 +8,11 @@
 
 import { strict as assert } from 'node:assert';
 import * as fs from 'node:fs';
+import * as module from 'node:module';
 import * as path from 'node:path';
 import { mock, test } from 'node:test';
-import { fileURLToPath } from 'node:url';
+import { spawnSync } from 'node:child_process';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import { ApiState, registerRoutes, registerS100Routes } from '../dist/api.js';
 import { parseBboxWrap } from '../dist/bbox.js';
@@ -341,7 +343,7 @@ test('events: the snapshot etags and ranks equal /coverage for a box over the fi
 // ── Debounce, serialization, listeners ──
 
 test(
-  'events: a burst within the window is one event with the union of reasons; a notify during a run re-arms',
+  'events: the debounce is trailing: 500 ms after the LAST notify, with the union of reasons, capped at 2 s from the first',
   withTimers(async () => {
     const r = rig({ 'a.grb2': A(), 'b.grb2': A() }, [entry('a'), entry('b')]);
     await listen(r);
@@ -349,11 +351,22 @@ test(
     await settle(200);
     r.stack = [entry('b'), entry('a')];
     r.hub.notify('priority');
-    await settle(299);
-    assert.equal(r.events.length, 0, 'still inside the 500 ms window of the first notify');
+    await settle(499);
+    assert.equal(r.events.length, 0, '499 ms after the last notify');
     await settle(1);
     assert.equal(r.events.length, 1);
     assert.deepEqual(r.events[0].reasons, ['download', 'priority']);
+    // A steady stream (every 400 ms) cannot postpone the event beyond 2 s from the first pending notify.
+    r.stack = [entry('a'), entry('b')];
+    r.hub.notify('priority');
+    for (let i = 0; i < 4; i++) {
+      await settle(400);
+      r.hub.notify('priority');
+    }
+    await settle(399); // t = 1999
+    assert.equal(r.events.length, 1);
+    await settle(1); // t = 2000
+    assert.equal(r.events.length, 2);
   }),
 );
 
@@ -485,7 +498,7 @@ test(
   }),
 );
 
-test('events: the plugin lifecycle: onChange survives stop/start; a listener-less plugin loads nothing', async () => {
+test('events: the plugin lifecycle: onChange survives stop/start', async () => {
   const dir = fs.mkdtempSync(path.join(ROOT, 'ev-plugin-'));
   fs.writeFileSync(path.join(dir, 'a.grb2'), encodeGrib2File(A()));
   const emitted: Record<string, any> = {};
@@ -505,7 +518,7 @@ test('events: the plugin lifecycle: onChange survives stop/start; a listener-les
   const got: S100ChangeEvent[] = [];
   const un = api.onChange((e) => got.push(e));
   const until = async (n: number) => {
-    for (let i = 0; i < 100 && got.length < n; i++) await new Promise((res) => setTimeout(res, 20));
+    for (let i = 0; i < 1000 && got.length < n; i++) await new Promise((res) => setTimeout(res, 10)); // up to 10 s: slow runners
   };
   // Subscribing while running takes a baseline only: no event.
   await new Promise((res) => setTimeout(res, 100));
@@ -982,3 +995,353 @@ test('holder: onReload fires on a stamp change and when the folder goes away, no
   await holder.get();
   assert.equal(calls, 2);
 });
+
+// ── Review round 1 ──
+
+const waitFor = async (cond: () => boolean, ms = 10_000): Promise<void> => {
+  for (let i = 0; i < ms / 10 && !cond(); i++) await new Promise((res) => setTimeout(res, 10));
+};
+
+test(
+  'events: a last unsubscribe during a run followed by a new subscribe still takes the baseline (no swallowed first change)',
+  withTimers(async () => {
+    const r = rig({ 'a.grb2': A() }, [entry('a')]);
+    let gate: (() => void) | null = null;
+    let hold = false;
+    const hub = createChangeHub(r.state, () => true, {
+      load: async () => {
+        if (hold) await new Promise<void>((res) => (gate = res));
+        return import('../dist/s100Events.js') as Promise<S100EventsModule>;
+      },
+      warn: () => {},
+    });
+    const got: S100ChangeEvent[] = [];
+    const un1 = hub.subscribe(() => {});
+    await settle(1);
+    r.write('b.grb2', A());
+    r.stack = [entry('a'), entry('b')];
+    hold = true;
+    hub.notify('download');
+    mock.timers.tick(500); // the run starts and waits at the gate
+    await flush();
+    un1(); // cancels: epoch bump, snapshot dropped
+    hub.subscribe((e) => got.push(e)); // busy: cannot arm
+    hold = false;
+    (gate as unknown as () => void)();
+    await flush(); // the cancelled run ends and re-arms
+    await settle(1); // the finished run re-arms the owed baseline
+    assert.equal(hub.stats.snapshotHeld, true, 'the baseline was taken');
+    assert.equal(got.length, 0, 'and it is not an event');
+    r.write('c.grb2', A());
+    r.stack = [...r.stack, entry('c')];
+    hub.notify('download');
+    await settle(500);
+    assert.deepEqual(
+      got.map((e) => e.changes.map((c) => [c.id, c.change])),
+      [[['C', 'added']]],
+      'the next real change is an event, not the baseline',
+    );
+  }),
+);
+
+test(
+  'events: a failed run keeps the restart event (and the baseline) owed and retries',
+  withTimers(async () => {
+    const r = rig({ 'a.grb2': A() }, [entry('a')]);
+    let failures = 1;
+    const warnings: string[] = [];
+    const hub = createChangeHub(r.state, () => true, {
+      load: async () => {
+        if (failures-- > 0) throw new Error('import failed');
+        return import('../dist/s100Events.js') as Promise<S100EventsModule>;
+      },
+      warn: (m) => warnings.push(m),
+    });
+    const got: S100ChangeEvent[] = [];
+    hub.subscribe((e) => got.push(e));
+    await settle(1); // the baseline run failed
+    assert.equal(warnings.length, 1);
+    assert.equal(hub.stats.snapshotHeld, false);
+    await settle(5000); // the retry takes the baseline
+    assert.equal(hub.stats.snapshotHeld, true);
+    failures = 1;
+    hub.onStart(); // a restart event is owed; its first attempt fails too
+    await settle(1);
+    assert.equal(got.length, 0);
+    await settle(5000);
+    assert.equal(got.length, 1, 'the restart event was not lost');
+    assert.deepEqual(got[0].reasons, ['restart']);
+    assert.deepEqual(
+      got[0].changes.map((c) => c.id),
+      ['A'],
+    );
+  }),
+);
+
+test(
+  'events: an async listener that rejects is warned about, never an unhandledRejection',
+  withTimers(async () => {
+    const r = rig({ 'a.grb2': A() }, [entry('a')]);
+    const warnings: string[] = [];
+    const hub = createChangeHub(r.state, () => true, { warn: (m) => warnings.push(m) });
+    const seen: unknown[] = [];
+    const onUnhandled = (e: unknown) => seen.push(e);
+    process.on('unhandledRejection', onUnhandled);
+    try {
+      hub.subscribe(async () => {
+        throw new Error('async boom');
+      });
+      await settle(1);
+      r.write('b.grb2', A());
+      r.stack = [entry('a'), entry('b')];
+      hub.notify('download');
+      await settle(500);
+      await new Promise((res) => setImmediate(res));
+    } finally {
+      process.off('unhandledRejection', onUnhandled);
+    }
+    assert.deepEqual(seen, []);
+    assert.equal(warnings.filter((w) => /rejected/.test(w)).length, 1);
+  }),
+);
+
+test(
+  "events: 'reload' is only for changes the plugin did not cause: a manager reason drops it",
+  withTimers(async () => {
+    const r = rig({ 'a.grb2': A() }, [entry('a')]);
+    await listen(r);
+    r.write('b.grb2', A());
+    r.stack = [...r.stack, entry('b')];
+    r.hub.notify('download');
+    r.hub.notify('reload'); // what updateStatus()'s get() reports right after a manager action
+    await settle(500);
+    assert.deepEqual(r.events[0].reasons, ['download']);
+  }),
+);
+
+test(
+  'events: a reload the water-level holder reports while it loads is a new trigger (the run re-arms), not folded away',
+  withTimers(async () => {
+    const r = rig({ 'a.grb2': A() }, [entry('a')]);
+    let reportOnce = false;
+    r.state.waterLevel = {
+      get: async () => {
+        await Promise.resolve();
+        if (reportOnce) {
+          reportOnce = false;
+          r.hub.notify('reload');
+        }
+        return null;
+      },
+      invalidate() {},
+    };
+    await listen(r);
+    reportOnce = true;
+    r.hub.notify('download');
+    await settle(500);
+    const runs = r.hub.stats.runs;
+    assert.equal(r.hub.stats.timerArmed, true, 'a follow-up run is armed');
+    await settle(500);
+    assert.equal(r.hub.stats.runs, runs + 1);
+  }),
+);
+
+test(
+  'events: the same function subscribed twice is two registrations; each unsubscribe removes its own',
+  withTimers(async () => {
+    const r = rig({ 'a.grb2': A() }, [entry('a')]);
+    const got: S100ChangeEvent[] = [];
+    const fn = (e: S100ChangeEvent) => got.push(e);
+    const un1 = r.hub.subscribe(fn);
+    const un2 = r.hub.subscribe(fn);
+    await settle(1);
+    r.write('b.grb2', A());
+    r.stack = [...r.stack, entry('b')];
+    r.hub.notify('download');
+    await settle(500);
+    assert.equal(got.length, 2, 'called once per registration');
+    un1();
+    un1();
+    assert.equal(r.hub.stats.listeners, 1);
+    r.write('c.grb2', A());
+    r.stack = [...r.stack, entry('c')];
+    r.hub.notify('download');
+    await settle(500);
+    assert.equal(got.length, 3);
+    un2();
+    assert.equal(r.hub.stats.listeners, 0);
+  }),
+);
+
+test('events: the instance id is made lazily and changes on every start', () => {
+  const r = rig({ 'a.grb2': A() }, [entry('a')]);
+  const first = r.hub.instance;
+  assert.equal(r.hub.instance, first);
+  r.hub.onStart();
+  assert.notEqual(r.hub.instance, first);
+});
+
+test('holder: onReload fires when a waterlevel/ folder first appears after get() saw it missing, not on the first load', async () => {
+  const dataDir = fs.mkdtempSync(path.join(ROOT, 'evwl-'));
+  const manifestPath = path.join(dataDir, 'install-manifest.json');
+  let calls = 0;
+  const holder = createWaterLevelHolder(
+    dataDir,
+    manifestPath,
+    async () => ({ loadWaterLevelStore }),
+    undefined,
+    () => calls++,
+  );
+  assert.equal(await holder.get(), null);
+  assert.equal(calls, 0);
+  const f = path.join(dataDir, 'waterlevel', 'A_wl_lat.grb2');
+  fs.mkdirSync(path.dirname(f), { recursive: true });
+  fs.writeFileSync(f, encodeGrib2File([level(1)]));
+  assert.ok(await holder.get());
+  assert.equal(calls, 1, 'a hand-created folder is reported');
+  holder.invalidate();
+  await holder.get();
+  assert.equal(calls, 1, 'invalidate() is not');
+  const present = createWaterLevelHolder(
+    dataDir,
+    manifestPath,
+    async () => ({ loadWaterLevelStore }),
+    undefined,
+    () => calls++,
+  );
+  await present.get();
+  assert.equal(calls, 1, 'the very first load is not');
+});
+
+test(
+  'sse: a client that does not read (unsent output over 1 MiB) is dropped on the new route, releasing everything',
+  withTimers(async () => {
+    const { r, connect, admission } = sseRig({ secure: true });
+    const res = connect('readonly');
+    await settle(1);
+    Object.defineProperty(res, 'writableLength', { value: 2 * 1024 * 1024 });
+    r.write('c.grb2', A());
+    r.stack = [...r.stack, entry('c')];
+    r.hub.notify('download');
+    await settle(500);
+    assert.equal(res.ended, 1);
+    assert.equal(r.hub.stats.listeners, 0);
+    const slots = Array.from({ length: MAX_PUBLIC_SSE_CLIENTS }, () =>
+      admission.admit({ skPrincipal: { permissions: 'readonly' } }, new FakeRes()),
+    );
+    assert.ok(
+      slots.every((x) => typeof x === 'function'),
+      'the slot was released',
+    );
+  }),
+);
+
+test('events: through the plugin, a manager delete is ONE event with reasons [delete] (the status refresh adds no reload)', async () => {
+  const dir = fs.mkdtempSync(path.join(ROOT, 'ev-plugin-'));
+  fs.writeFileSync(path.join(dir, 'a.grb2'), encodeGrib2File(A()));
+  fs.writeFileSync(path.join(dir, 'b.grb2'), encodeGrib2File(A()));
+  for (const f of ['a.grb2', 'b.grb2']) fs.utimesSync(path.join(dir, f), new Date(Date.now() - 120_000), new Date(Date.now() - 120_000));
+  const emitted: Record<string, any> = {};
+  const plugin = pluginConstructor({
+    getDataDirPath: () => dir,
+    setPluginStatus() {},
+    setPluginError() {},
+    handleMessage() {},
+    emitPropertyValue(n: string, v: unknown) {
+      emitted[n] = v;
+    },
+  });
+  const routes = new Map<string, (req: any, res: any) => void>();
+  const rec = (m: string) => (p: string, h: (req: any, res: any) => void) => void routes.set(`${m} ${p}`, h);
+  const group = { get: rec('GET'), post: rec('POST'), put: rec('PUT'), delete: rec('DELETE') };
+  plugin.registerWithRouter({ ...group, access: () => group } as any);
+  plugin.start({ dataDir: dir, publishDelta: false, catalogUrl: 'http://127.0.0.1:9/catalog.json' });
+  const got: S100ChangeEvent[] = [];
+  const un = (emitted.tidalCurrentsS100 as ReturnType<typeof createS100Api>).onChange((e) => got.push(e));
+  await new Promise((res) => setTimeout(res, 300)); // the baseline
+  let code = 200;
+  const res = { status: (c: number) => ((code = c), res), json: () => {} };
+  routes.get('DELETE /datasets/:id')!({ params: { id: 'orphan:grib:b.grb2' }, query: {} }, res);
+  await waitFor(() => got.length > 0);
+  await new Promise((r2) => setTimeout(r2, 700)); // nothing else follows
+  un();
+  plugin.stop();
+  assert.equal(code, 200);
+  assert.equal(got.length, 1);
+  assert.deepEqual(got[0].reasons, ['delete']);
+  assert.deepEqual(
+    got[0].changes.map((c) => [c.id, c.change]),
+    [['orphan:grib:b.grb2', 'removed']],
+  );
+});
+
+test(
+  'zero cost (runtime): a plugin without a listener never loads s100Events.js through start, priority, delete and stop/start; a listener loads it',
+  { skip: typeof (module as { register?: unknown }).register !== 'function' && 'module.register needs Node >= 18.19' },
+  () => {
+    const dir = fs.mkdtempSync(path.join(ROOT, 'zero-ev-'));
+    const log = path.join(dir, 'loads.log');
+    const dataDir = fs.mkdtempSync(path.join(ROOT, 'zero-ev-data-'));
+    for (const f of ['a.grb2', 'b.grb2']) {
+      fs.writeFileSync(path.join(dataDir, f), encodeGrib2File(A()));
+      fs.utimesSync(path.join(dataDir, f), new Date(Date.now() - 120_000), new Date(Date.now() - 120_000));
+    }
+    fs.writeFileSync(
+      path.join(dir, 'hooks.mjs'),
+      `import fs from 'node:fs';\nexport async function load(url, context, next) {\n  fs.appendFileSync(process.env.LOAD_LOG, 'LOAD ' + url + '\\n');\n  return next(url, context);\n}\n`,
+    );
+    fs.writeFileSync(
+      path.join(dir, 'register.mjs'),
+      `import { register } from 'node:module';\nregister(${JSON.stringify(pathToFileURL(path.join(dir, 'hooks.mjs')).href)});\n`,
+    );
+    fs.writeFileSync(
+      path.join(dir, 'main.mjs'),
+      `
+import fs from 'node:fs';
+const mark = (m) => fs.appendFileSync(process.env.LOAD_LOG, 'MARK ' + m + '\\n');
+const emitted = {};
+const { pluginConstructor } = await import(process.env.INDEX_URL);
+const plugin = pluginConstructor({ setPluginStatus() {}, setPluginError() {}, handleMessage() {}, emitPropertyValue(n, v) { emitted[n] = v; } });
+const handlers = new Map();
+const reg = (m) => (p, h) => void handlers.set(m + ' ' + p, h);
+const group = { get: reg('GET'), post: reg('POST'), put: reg('PUT'), delete: reg('DELETE') };
+plugin.registerWithRouter({ ...group, access: () => group });
+const cfg = { dataDir: process.env.DATA_DIR, publishDelta: false, catalogUrl: 'http://127.0.0.1:9/catalog.json' };
+plugin.start(cfg);
+const call = (key, req) => new Promise((resolve) => {
+  let code = 200;
+  const res = { status(c) { code = c; return res; }, json(b) { resolve({ code, body: b }); } };
+  handlers.get(key)({ params: {}, query: {}, body: undefined, ...req }, res);
+});
+await call('GET /grid', { query: { bbox: '4.5,52.5,6,54' } });
+mark('p put ' + (await call('PUT /priority', { body: { order: ['utcef', 'grib2', 'harmonic'] } })).code);
+mark('p delete ' + (await call('DELETE /datasets/:id', { params: { id: 'orphan:grib:b.grb2' } })).code);
+plugin.stop();
+plugin.start(cfg);
+await new Promise((r) => setTimeout(r, 900));
+mark('quiet');
+emitted.tidalCurrentsS100.onChange(() => {});
+await new Promise((r) => setTimeout(r, 600));
+mark('listening');
+plugin.stop();
+process.exit(0);
+`,
+    );
+    const r = spawnSync(process.execPath, ['--import', pathToFileURL(path.join(dir, 'register.mjs')).href, path.join(dir, 'main.mjs')], {
+      env: { ...process.env, LOAD_LOG: log, INDEX_URL: pathToFileURL(path.join(HERE, '..', 'dist', 'index.js')).href, DATA_DIR: dataDir },
+      encoding: 'utf8',
+      timeout: 60_000,
+    });
+    assert.equal(r.status, 0, r.stderr);
+    const lines = fs.readFileSync(log, 'utf8').split('\n').filter(Boolean);
+    const at = (m: string) => lines.findIndex((l) => l.startsWith(`MARK ${m}`));
+    assert.equal(lines[at('p put')], 'MARK p put 200');
+    assert.equal(lines[at('p delete')], 'MARK p delete 200');
+    const quiet = at('quiet');
+    const listening = at('listening');
+    assert.ok(quiet > 0 && listening > quiet, lines.join('\n'));
+    const isEvents = (l: string) => /^LOAD .*\/dist\/s100Events\.js$/.test(l);
+    assert.deepEqual(lines.slice(0, quiet).filter(isEvents), [], 's100Events.js loaded without a listener');
+    assert.equal(lines.slice(quiet, listening).filter(isEvents).length, 1, 'a listener loads it');
+  },
+);

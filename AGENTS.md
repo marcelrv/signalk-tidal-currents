@@ -138,9 +138,9 @@ harmonic currents — see `specs/utcef-specification.md` in `router-data`).
   only: `waterLevelEligibility` is the pure rule (datum vocabulary of
   router-data#45; codes provisional, router-data#29), `buildCoverage` takes
   optional `waterLevelSources`; nothing supplies them yet. The S-100 OpenAPI
-  document (`/coverage` and `/s111` implemented, `/s104` still `x-status: draft`, with Dirk's settled decisions from #19) is the
+  document (`/coverage`, `/s111` and `/s100/events` implemented, `/s104` still `x-status: draft`, with Dirk's settled decisions from #19) is the
   exported `s100OpenApi` in `index.ts`; `npm run openapi:dump` writes it to
-  `docs/s100-openapi.json` (a test pins them equal). The plugin's served spec (`getOpenApi`) carries `/coverage` and `/s111`
+  `docs/s100-openapi.json` (a test pins them equal). The plugin's served spec (`getOpenApi`) carries `/coverage`, `/s111` and `/s100/events`
   as independent copies, with the schemas they reference (`coverageComponents`); the `/s111` 413 body is `BudgetError`
   (`suggestion`, optional `bound`), its 503 queue body `QueueFullError`.
 - `src/s100Sample.ts` — `sampleS111Grid(state, {box, start, end, source?,
@@ -422,8 +422,8 @@ lon, limit?), getTimeline(id, startIso, endIso, stepMinutes?) }`; both
   a consumer; adding a method or a JSON field is not one.
 - `src/currentsS100Api.ts` — the SEPARATE in-process handle for S-100, property
   **`tidalCurrentsS100`** (`S100_API_PROPERTY`, `apiVersion` 1): `{ apiVersion,
-providerId, coverage(bbox, {quantity?}), s111(bbox, opts?) }` (types only, not on the object:
-  `s104`, `onChange` for subprojects 7/8c). `coverage` calls `handleCoverage` (the api.ts stub: lazy import of `s100Coverage.js`,
+providerId, coverage(bbox, {quantity?}), s111(bbox, opts?), onChange(listener) }` (`s104` is types only, not on the object: subproject 8c).
+  `onChange` registers on the change hub (`src/changeEvents.ts`). `coverage` calls `handleCoverage` (the api.ts stub: lazy import of `s100Coverage.js`,
   `running` re-check after it) through `invoke`, so the JSON is the HTTP JSON. `s111` calls the `s111InProcess` stub
   (lazy import of `s100S111Route.js`) and is additive (apiVersion stays 1); see `src/s100S111Route.ts`.
   Same lifecycle as `currentsApi`: ONE frozen object per plugin instance,
@@ -432,6 +432,20 @@ providerId, coverage(bbox, {quantity?}), s111(bbox, opts?) }` (types only, not o
   import NO S-100 runtime code and is deliberately not named `s100*` (the
   zero-cost test's S-100 module pattern; the test asserts it loads at start).
   The `Coverage*Dto` and `S111InProcess*` types live here. `currentsApi` has no S-100 methods.
+- `src/changeEvents.ts` — S-100 change events, the ALWAYS-LOADED half (not named `s100*`, imports no S-100 code at load;
+  the zero-cost tests cover it): `createChangeHub(state, isRunning)` = the listener registry (one registration per
+  `subscribe`), `notify(reason)` (a counter read when nobody listens: no timer, no import), the debounce (500 ms after the
+  last notify, 2 s max wait, unref'd timers armed only while a listener exists), serialized runs and the restart /
+  stop lifecycle. `index.ts` calls `notify` from `onDataChanged` ('download' / 'delete'), the priority setters, and the
+  `onReload` hooks of the GRIB, UTCEF and water-level loaders ('reload' = a change the plugin did not cause: dropped
+  from an event that already has a manager reason). Events are `S100ChangeEvent`; the one event with `changes: []` is
+  the 'restart' one when a start finds no data (it tells the consumer the new `instance`).
+- `src/s100Events.ts` — the LAZY half, `await import`ed by the hub on its first run (only once someone listens):
+  `loadLevel` (water-level holder read, failures logged once), `takeSnapshot` (`coverageSnapshot` in `s100Coverage.ts`:
+  box-independent, no node counting, etag = the `/coverage` etag), `diffSnapshots` (added / updated / removed / reranked;
+  rerank = relative place among the entries both snapshots have) and `unionExtent`.
+- `src/sseAdmission.ts` — `createSseAdmission`: the SSE viewer cap (`MAX_PUBLIC_SSE_CLIENTS`, admins unlimited) with ONE
+  counter shared by `/downloads/events` (managerApi.ts) and `/s100/events` (api.ts, `registerS100Routes`).
 - `src/s100S111Route.ts` — `GET /s111` and the in-process `s111()`: ONE core `runS111(state, query, {ifNoneMatch?,
 signal?, isRunning?})` → `{kind:'error', status, body, retryAfterSec?}` | `{kind:'notModified', etag, fileName}` |
   `{kind:'file', etag, fileName, size, reader, source, layout, dataCodingFormat, depth}` (throws `AbortError` when the

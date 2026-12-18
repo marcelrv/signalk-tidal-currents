@@ -328,10 +328,10 @@ Order: OpenAPI and the in-process contract first, then `/coverage`, then
      `src/s100Coverage.ts`, no node counting, etags equal `/coverage`): `added`, `updated` (etag changed, bbox old
      union new), `removed` (old bbox), `reranked` (same etag, order moved: a priority change leaves every etag alone).
      Triggers: download, delete, priority/stack, and a loader reload (`onReload` of the GRIB/UTCEF sources, for
-     hand-dropped files), coalesced over 500 ms; an empty diff emits nothing. The registry and `notify` are in
+     hand-dropped files), coalesced (500 ms after the last trigger, 2 s max wait); an empty diff emits nothing. The registry and `notify` are in
      `src/changeEvents.ts` (core: with no listener one size check, no timer, no import); the diff code
      `src/s100Events.ts` loads on the first run. Listeners survive stop/start; each start changes `instance`, resets
-     `seq` and emits a `restart` event listing everything as `added`. No replay. Water-level sources are entries too (`waterLevel|id|null`, etag and extent as `/coverage`, ranked after the currents): the snapshot asks the water-level holder only when a listener exists, a failing load is logged and leaves them out, and the holder's `onReload` (a changed `waterlevel/` folder, not `invalidate()`) is a `reload` trigger.
+     `seq` and emits a `restart` event listing everything as `added`. No replay. The `restart` event may have `changes: []` (the one empty event: it tells the consumer the new `instance`). `rank` is the position in the full box-independent listing (not `/coverage`'s in-box rank), and moving an entry can mark every entry whose relative place moved as `reranked`. Because the snapshot counts no nodes, an entry with no valued node can appear as an extra `added` that `/coverage` never lists (harmless). Water-level sources are entries too (`waterLevel|id|null`, etag and extent as `/coverage`, ranked after the currents): the snapshot asks the water-level holder only when a listener exists, a failing load is logged and leaves them out, and the holder's `onReload` (a changed `waterlevel/` folder, not `invalidate()`) is a `reload` trigger.
 7. **`/s104`** after router-data#27 and #28. Grid only.
    - Read the scalar water-level GRIB (discipline 10 / category 3 /
      parameter 1). `src/grib2.ts` decodes it; `src/gribcurrents.ts` pairs
