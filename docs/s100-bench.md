@@ -294,13 +294,15 @@ measuring script only), a 3 s wait, then RSS. "stream" reads the chunks and
 discards them; "concat" is `writeS111File`; "control" builds and drops the same
 answers without a writer; "pool" is "stream" with the answer arrays leased from
 `createAnswerPool()` and released after every job, as the endpoint does. RSS in MB,
-before = 55 in every row.
+before = 55 in every row. "peak" is the highest RSS seen by a 20 ms interval sampler
+(a sampled peak, not a true high-water mark). The control loop never yields to the timer,
+so its rows have no measured peak ("—"); their "after" values are valid.
 
 | mode    | cycles | default malloc: peak / after | `MALLOC_MMAP_THRESHOLD_=131072`: peak / after |
 | ------- | ------ | ---------------------------- | --------------------------------------------- |
-| control | 1      | 55 / 63                      | 55 / 63                                       |
-| control | 5      | 55 / 64                      | 55 / 63                                       |
-| control | 20     | 55 / 140                     | 55 / 64                                       |
+| control | 1      | — / 63                       | — / 63                                        |
+| control | 5      | — / 64                       | — / 63                                        |
+| control | 20     | — / 140                      | — / 64                                        |
 | concat  | 1      | 117 / 88                     | 111 / 86                                      |
 | concat  | 5      | 193 / 135                    | 185 / 115                                     |
 | concat  | 20     | 247 / 207                    | 223 / 149                                     |

@@ -428,7 +428,7 @@ interface TidalCurrentsS100ApiV1 {
     | {
         notModified: false;
         etag: string; // weak: W/"s111-..."
-        fileName: string; // distinct per request
+        fileName: string; // distinct per layout, depth, source, box, res/step and explicit window; a defaulted window keeps the same name, so polling replaces the dataset
         size: number;
         source: string;
         layout: 'grid' | 'stations';
