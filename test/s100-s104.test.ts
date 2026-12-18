@@ -626,29 +626,38 @@ test('ownership parity near the antimeridian: a 0..360 higher grid, a lower grid
   let owned = 0;
   let shadowed = 0;
   for (const [k, series] of list.entries()) {
-    const inst = out.instances.find((i) => i.datasetId === data.seriesIds.get(series));
+    const id = data.seriesIds.get(series);
+    // A crossing grid emits several runs with the same id: every one of them is compared with the naive reference.
+    const runs = out.instances.filter((i) => i.datasetId === id);
     const higher = list.slice(0, k);
     const g = series.grid;
-    if (k === 0) assert.ok(!inst, 'the disjoint grid contributes nothing');
-    if (!inst) continue;
-    inst.times.forEach((t, ti) => {
-      const slot = series.slots.find((x) => x.time === t)!;
-      for (let r = 0; r < inst.grid.rows; r++)
-        for (let c = 0; c < inst.grid.columns; c++) {
-          const lat = inst.grid.origin[1] + r * inst.grid.spacing[1];
-          const lon = inst.grid.origin[0] + c * inst.grid.spacing[0];
-          const si = Math.round((lat - g.lat0) / g.dj);
-          const ci = Math.round(wrap(lon - g.lon0) / g.di);
-          const own = slot.values[si * g.ni + ci];
-          const claimed = levelClaimedByHigher(higher, lat, lon, t);
-          const got: number = out.values[out.instances.indexOf(inst)].heights[ti][r * inst.grid.columns + c];
-          const want = claimed ? NaN : own;
-          if (Number.isNaN(want)) assert.ok(Number.isNaN(got), `${data.seriesIds.get(series)} t=${ti} node ${r},${c} must be FILL`);
-          else assert.equal(got, want, `${data.seriesIds.get(series)} t=${ti} node ${r},${c}`);
-          if (!Number.isNaN(want)) owned++;
-          else if (claimed && !Number.isNaN(own)) shadowed++;
-        }
-    });
+    if (k === 0) assert.equal(runs.length, 0, 'the disjoint grid contributes nothing');
+    let ownedHere = 0;
+    for (const inst of runs) {
+      inst.times.forEach((t, ti) => {
+        const slot = series.slots.find((x) => x.time === t)!;
+        for (let r = 0; r < inst.grid.rows; r++)
+          for (let c = 0; c < inst.grid.columns; c++) {
+            const lat = inst.grid.origin[1] + r * inst.grid.spacing[1];
+            const lon = inst.grid.origin[0] + c * inst.grid.spacing[0];
+            const si = Math.round((lat - g.lat0) / g.dj);
+            const ci = Math.round(wrap(lon - g.lon0) / g.di);
+            const own = slot.values[si * g.ni + ci];
+            const claimed = levelClaimedByHigher(higher, lat, lon, t);
+            const got: number = out.values[out.instances.indexOf(inst)].heights[ti][r * inst.grid.columns + c];
+            const want = claimed ? NaN : own;
+            if (Number.isNaN(want)) assert.ok(Number.isNaN(got), `${id} t=${ti} node ${r},${c} must be FILL`);
+            else assert.equal(got, want, `${id} t=${ti} node ${r},${c}`);
+            if (!Number.isNaN(want)) {
+              owned++;
+              ownedHere++;
+            } else if (claimed && !Number.isNaN(own)) shadowed++;
+          }
+      });
+    }
+    // No planned run with an owned value is missing: every grid overlapping the box emitted a run with owned values.
+    if (k > 0) assert.ok(runs.length >= 1 && ownedHere > 0, `${id} must emit a run with owned values`);
+    if (k === 1) assert.ok(runs.length >= 2, 'the grid crossing the antimeridian emits two runs');
   }
   assert.ok(owned > 20 && shadowed > 5, `the premise: ${owned} owned, ${shadowed} shadowed`);
 });
@@ -750,6 +759,7 @@ test('304 and HEAD answer without generating, with the same ETag and file name a
       assert.equal(r.status, 304, header);
       assert.equal(r.body.length, 0);
       assert.equal(r.headers.etag, etag);
+      assert.equal(r.headers['content-disposition'], cd, 'the 304 carries the 200 file name');
       assert.equal(r.headers['cache-control'], 'no-cache, no-transform');
     }
     const head = await get(srv.base, `/s104?${q(3)}`, {}, 'HEAD');

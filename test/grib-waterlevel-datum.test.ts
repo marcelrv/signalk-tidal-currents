@@ -289,3 +289,35 @@ test('fileSigs: size:mtime of every water-level file and separation grid that wa
   fs.utimesSync(path.join(dir, SEP), new Date(Date.now() + 9000), new Date(Date.now() + 9000));
   assert.equal(data.fileSigs.get(SEP), `${st.size}:${st.mtimeMs}`, 'the signature is the one recorded at load, not the live disk');
 });
+
+test('a water-level file replaced during the read is re-read; one that keeps changing gets an unstable signature', () => {
+  const dir = wlDir({ 'A_wl_lat.grb2': [level(1)] });
+  const abs = path.join(dir, 'A_wl_lat.grb2');
+  const bump = (v: number, mtime: number): void => {
+    fs.writeFileSync(abs, encodeGrib2File([level(v)]));
+    fs.utimesSync(abs, mtime, mtime);
+  };
+  // Replaced once during the first read: read again, the signature describes the new bytes.
+  let reads = 0;
+  const once = loadWaterLevelDir(dir, {
+    readFile: (p) => {
+      const buf = fs.readFileSync(p);
+      if (++reads === 1) bump(2, 1_700_000_000);
+      return buf;
+    },
+  })!;
+  assert.equal(reads, 2);
+  near(once.series[0].slots[0].values[0], 2);
+  const st = fs.statSync(abs);
+  assert.equal(once.fileSigs.get('A_wl_lat.grb2'), `${st.size}:${st.mtimeMs}`);
+  // Replaced during every read: the last bytes are used, the signature can never equal a real one.
+  let n = 0;
+  const always = loadWaterLevelDir(dir, {
+    readFile: (p) => {
+      const buf = fs.readFileSync(p);
+      bump(3 + n, 1_700_000_100 + n++);
+      return buf;
+    },
+  })!;
+  assert.ok(always.fileSigs.get('A_wl_lat.grb2')!.startsWith('unstable:'), String(always.fileSigs.get('A_wl_lat.grb2')));
+});
