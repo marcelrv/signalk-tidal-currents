@@ -61,7 +61,8 @@ after(() => hooks.reset(), { timeout: 10_000 });
 const tmpBase = fs.mkdtempSync(path.join(ROOT, 's104-tmp-'));
 async function useWriter(mode: 'real' | 'stub'): Promise<void> {
   await hooks.reset();
-  hooks.configure({ tmpBase, ...(mode === 'stub' ? { stub: true } : {}) });
+  // Stub mode must not depend on the optional package: the route checks availability before it starts the child.
+  hooks.configure({ tmpBase, ...(mode === 'stub' ? { stub: true, probe: () => ({ ok: true as const }) } : {}) });
 }
 const leftovers = (): string[] => fs.readdirSync(tmpBase);
 

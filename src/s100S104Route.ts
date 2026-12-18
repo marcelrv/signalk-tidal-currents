@@ -75,10 +75,24 @@ export interface RunS104Options {
 const notRunning = (): S104Outcome => ({ kind: 'error', status: 503, body: notRunningBody() });
 
 /** The loaded water-level data; a 503 when there is none. A failing load rejects (the caller maps it to a 500). */
-async function loadLevel(state: ApiState): Promise<WaterLevelData> {
-  const level = (await state.waterLevel?.get()) ?? null;
+async function loadLevel(holder: ApiState['waterLevel']): Promise<WaterLevelData> {
+  const level = (await holder?.get()) ?? null;
   if (!level) throw new S100Reject(503, { error: NO_WATER_LEVEL_DATA });
   return level;
+}
+
+/** A small id per water-level holder (one per plugin start), so queue keys of two lifecycles never meet. */
+const holderIds = new WeakMap<object, number>();
+let nextHolderId = 1;
+/**
+ * The generation-queue key of an ETag for one holder: the public ETag stays holder-free, but a request after a restart
+ * must not join (and then be refused by) a job the previous lifecycle queued under the same ETag.
+ */
+function queueKey(holder: ApiState['waterLevel'], etag: string): string {
+  if (!holder) return `0|${etag}`;
+  let id = holderIds.get(holder);
+  if (id === undefined) holderIds.set(holder, (id = nextHolderId++));
+  return `${id}|${etag}`;
 }
 
 /** Is `id` a current source (`/s111`'s)? Only asked for an id that is no water-level source, to tell the caller where it belongs. */
@@ -119,27 +133,29 @@ async function generate(
   state: ApiState,
   req: S104Request,
   etagAtQueueTime: string,
+  holder: ApiState['waterLevel'],
   isRunning: (() => boolean) | undefined,
   { signal, alias }: JobContext,
 ): Promise<JobResult> {
+  // Bound to the holder the request was admitted with: queued work of an old lifecycle never runs against a new one.
+  const stale = (): boolean => (isRunning !== undefined && !isRunning()) || state.waterLevel !== holder;
   if (signal.aborted) throw abortError();
-  if (isRunning && !isRunning()) throw new S100Reject(503, notRunningBody());
-  const holder = state.waterLevel;
-  const level = await loadLevel(state);
+  if (stale()) throw new S100Reject(503, notRunningBody());
+  const level = await loadLevel(holder);
   if (signal.aborted) throw abortError();
-  if (isRunning && !isRunning()) throw new S100Reject(503, notRunningBody());
+  if (stale()) throw new S100Reject(503, notRunningBody());
   await prepareLevelSeries(
     level.groups.flatMap((g) => g.series),
     undefined,
     signal,
   );
   if (signal.aborted) throw abortError();
-  if (isRunning && !isRunning()) throw new S100Reject(503, notRunningBody());
+  if (stale()) throw new S100Reject(503, notRunningBody());
   // One synchronous block: what contributes, and the ETag that names exactly this data.
   const c = s104Contributing(level, req, currentSourceCheck(state, req));
   if ('status' in c) throw new S100Reject(c.status, { error: c.error });
   const etag = s104Etag(level, req, c);
-  if (etag !== etagAtQueueTime) alias(etag);
+  if (etag !== etagAtQueueTime) alias(queueKey(holder, etag));
   const fileName = s104FileName(req, c.servedDatum);
   const issued = s104Issued(level, c, req.start);
 
@@ -202,7 +218,7 @@ export async function runS104(state: ApiState, query: Record<string, unknown>, o
   let etag: string;
   let fileName: string;
   try {
-    level = await loadLevel(state);
+    level = await loadLevel(holder);
     if (opts.signal?.aborted) throw abortError();
     if (stopped()) return notRunning();
     await prepareLevelSeries(
@@ -236,7 +252,7 @@ export async function runS104(state: ApiState, query: Record<string, unknown>, o
 
   let answer: GenAnswer<JobResult>;
   try {
-    answer = await runGeneration(etag, (jc) => generate(state, req, etag, opts.isRunning, jc), opts.signal);
+    answer = await runGeneration(queueKey(holder, etag), (jc) => generate(state, req, etag, holder, opts.isRunning, jc), opts.signal);
   } catch (e) {
     return mapGenerationFailure(e, 's104');
   }
