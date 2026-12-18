@@ -259,3 +259,33 @@ test('two usable grids for one target datum: the one in datumDeps wins, else the
   assert.equal(pinned.series[0].datum.via!.grid, g1);
   near(pinned.series[0].slots[0].values[0], 1.1);
 });
+
+test('groups are ordered by the served datum (lat, mllw, msl), not by grid resolution or load order', () => {
+  // The MSL file has the finest grid and the lexically first name: it must still come after the LAT and MLLW groups.
+  const dir = wlDir({
+    'A_wl_msl.grb2': [level(1, { n: 9, d: 0.05 })],
+    'B_wl_mllw.grb2': [level(2, { n: 5, d: 0.1 })],
+    'C_wl_lat.grb2': [level(3, { n: 5, d: 0.2 })],
+  });
+  const data = loadWaterLevelDir(dir)!;
+  assert.deepEqual(
+    waterLevelGroups(data).map((g) => g.verticalDatum),
+    [23, 12, 3],
+  );
+  assert.deepEqual(
+    data.groups.map((g) => g.series.map((s) => s.datum.servedDatum)),
+    [['lat'], ['mllw'], ['msl']],
+  );
+});
+
+test('fileSigs: size:mtime of every water-level file and separation grid that was read, as loaded', () => {
+  const dir = wlDir({ 'B/B_wl_native.grb2': [level(1)], 'A_wl_lat.grb2': [level(2)], [SEP]: [level(0.5)] });
+  const data = loadWaterLevelDir(dir, {
+    installs: [waterInstall('B/B_wl_native.grb2', { verticalDatum: 'model_native', datumMethod: 'raw' }), sepInstall(SEP)],
+  })!;
+  assert.deepEqual([...data.fileSigs.keys()].sort(), ['A_wl_lat.grb2', 'B/B_wl_native.grb2', SEP]);
+  const st = fs.statSync(path.join(dir, SEP));
+  assert.equal(data.fileSigs.get(SEP), `${st.size}:${st.mtimeMs}`);
+  fs.utimesSync(path.join(dir, SEP), new Date(Date.now() + 9000), new Date(Date.now() + 9000));
+  assert.equal(data.fileSigs.get(SEP), `${st.size}:${st.mtimeMs}`, 'the signature is the one recorded at load, not the live disk');
+});

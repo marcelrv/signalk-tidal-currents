@@ -35,6 +35,7 @@ import {
   ConversionCandidate,
   ServedDatum,
   WATERLEVEL_DIR,
+  WATER_LEVEL_CONVERSION_PREFERENCE,
   WATER_LEVEL_DATUM_METHODS,
   WATER_LEVEL_FILE_TAGS,
   resolveServedDatum,
@@ -95,6 +96,12 @@ export interface WaterLevelData {
   groups: WaterLevelGroup[];
   /** Separation grids (paths under `dir`) that were applied. */
   datumGrids: string[];
+  /**
+   * `size:mtimeMs` of every water-level file and every separation grid that was read, by path under `dir`, as the loader
+   * saw it (taken just before the read): what the loaded values are built from, never the live disk. `/coverage` source
+   * ETags and the `/s104` ETag hash these.
+   */
+  fileSigs: Map<string, string>;
   /** Reasons for anything skipped during parsing. */
   warnings: string[];
 }
@@ -191,8 +198,12 @@ function waterLevelSeriesIds(series: readonly LevelSeries[]): Map<LevelSeries, s
 }
 
 /**
- * The eligible series grouped by S-100 vertical datum, one group per code, ordered by the first series of each: what
- * one S-104 file per datum is built from (8c). Series that are not eligible are in no group.
+ * The eligible series grouped by S-100 vertical datum, one group per code: what one S-104 file per datum is built from
+ * (8c). Series that are not eligible are in no group.
+ *
+ * The groups are ordered by the served datum in `WATER_LEVEL_CONVERSION_PREFERENCE` order (chart datum first: lat, mllw,
+ * msl), datums not in that list after them, ties by S-100 code. Derived, never configured or stored: `/s104` merged picks
+ * the first group that has a value, so a fine MSL grid cannot outrank a LAT chart-datum grid.
  *
  * Inside a group: direct (the file's own datum) before converted, then finest grid first, then `waterLevelSeriesIds`.
  * The series of a group may overlap in space and time: 8c takes, per node and time, the first series that has a value.
@@ -203,7 +214,6 @@ export function waterLevelGroups(data: WaterLevelData): WaterLevelGroup[] {
 
 /** The groups of `waterLevelGroups`, computed once at load (`/coverage` lists its sources in the same order). */
 function rankGroups(series: readonly LevelSeries[], ids: ReadonlyMap<LevelSeries, string>): WaterLevelGroup[] {
-  const groups = new Map<number, WaterLevelGroup>();
   const ranked = [...series].sort((a, b) => {
     const ra = a.datum.via ? 1 : 0;
     const rb = b.datum.via ? 1 : 0;
@@ -213,16 +223,21 @@ function rankGroups(series: readonly LevelSeries[], ids: ReadonlyMap<LevelSeries
     if (fa !== fb) return fa - fb;
     return ids.get(a)! < ids.get(b)! ? -1 : ids.get(a)! > ids.get(b)! ? 1 : 0;
   });
-  // Groups are ordered by the first series of each in the loader's order (created here), members by rank.
-  for (const s of series) {
-    const code = s.datum.s100VerticalDatum;
-    if (s.datum.eligible && code !== null && !groups.has(code)) groups.set(code, { verticalDatum: code, series: [] });
-  }
+  const byCode = new Map<number, WaterLevelGroup & { datum: string }>();
   for (const s of ranked) {
     const code = s.datum.s100VerticalDatum;
-    if (s.datum.eligible && code !== null) groups.get(code)!.series.push(s);
+    if (!s.datum.eligible || code === null) continue;
+    let g = byCode.get(code);
+    if (!g) byCode.set(code, (g = { verticalDatum: code, series: [], datum: s.datum.servedDatum }));
+    g.series.push(s);
   }
-  return [...groups.values()];
+  const rank = (datum: string): number => {
+    const i = WATER_LEVEL_CONVERSION_PREFERENCE.indexOf(datum);
+    return i === -1 ? WATER_LEVEL_CONVERSION_PREFERENCE.length : i;
+  };
+  return [...byCode.values()]
+    .sort((a, b) => rank(a.datum) - rank(b.datum) || a.verticalDatum - b.verticalDatum)
+    .map(({ verticalDatum, series }) => ({ verticalDatum, series }));
 }
 
 // ── Datum of a file ──
@@ -368,6 +383,18 @@ export function loadWaterLevelDir(dir: string, opts: LoadWaterLevelOptions = {})
     }
   }
   const entries = listDataFilesRecursive(dir, GRIB_EXT_RE);
+  const fileSigs = new Map<string, string>();
+  /** Reads a file of the folder and records its load signature (stat just before the read: a change during it shows at the next check). */
+  const readRecorded = (rel: string): Buffer => {
+    const abs = path.join(dir, rel);
+    try {
+      const st = fs.statSync(abs);
+      fileSigs.set(rel, `${st.size}:${st.mtimeMs}`);
+    } catch {
+      fileSigs.set(rel, 'gone');
+    }
+    return readFile(abs);
+  };
   const warnings: string[] = [];
   const slots: LevelSlot[] = [];
   const files: string[] = [];
@@ -383,7 +410,7 @@ export function loadWaterLevelDir(dir: string, opts: LoadWaterLevelOptions = {})
     let r = loaded.get(sep.rel);
     if (r === undefined) {
       try {
-        const field = parseGrib2(readFile(path.join(dir, sep.rel))).fields.find(isUsableWaterLevelField);
+        const field = parseGrib2(readRecorded(sep.rel)).fields.find(isUsableWaterLevelField);
         r = field ? { grid: field.grid, values: field.values } : `separation grid ${sep.rel} has no usable field`;
       } catch (e) {
         r = `separation grid ${sep.rel} could not be read: ${e instanceof Error ? e.message : String(e)}`;
@@ -439,7 +466,7 @@ export function loadWaterLevelDir(dir: string, opts: LoadWaterLevelOptions = {})
       continue;
     }
     try {
-      const { fields, skipped } = parseGrib2(readFile(path.join(dir, name)));
+      const { fields, skipped } = parseGrib2(readRecorded(name));
       const isLevel = fields.some(isWaterLevelField);
       // A file that yields no water-level field keeps the skipped messages only when it yields nothing at all (an
       // undecodable file) or they are truncation reasons; a current file's other skips are the current loader's to report.
@@ -479,7 +506,7 @@ export function loadWaterLevelDir(dir: string, opts: LoadWaterLevelOptions = {})
   if (slots.length === 0) return null;
   const series = buildLevelSeries(slots);
   const seriesIds = waterLevelSeriesIds(series);
-  return { dir, files, series, seriesIds, groups: rankGroups(series, seriesIds), datumGrids: [...applied].sort(), warnings };
+  return { dir, files, series, seriesIds, groups: rankGroups(series, seriesIds), datumGrids: [...applied].sort(), fileSigs, warnings };
 }
 
 /** Is `timeMs` inside the series' slots (plus the clamp slack)? */

@@ -9,10 +9,12 @@ import * as path from 'node:path';
 import { test } from 'node:test';
 
 import { ApiState, handleCoverage, registerS100Routes } from '../dist/api.js';
+import { BboxWrap, parseBboxWrap } from '../dist/bbox.js';
 import { CoverageDto } from '../dist/currentsS100Api.js';
 import { createGribSource } from '../dist/gribcurrents.js';
 import { loadWaterLevelDir, waterLevelGroups } from '../dist/gribwaterlevel.js';
 import { writeManifestAtomic } from '../dist/manifest.js';
+import { waterLevelSourceEtag, waterLevelSourcesOf } from '../dist/s100Coverage.js';
 import { WATER_LEVEL_CHECK_MS, createWaterLevelHolder } from '../dist/waterLevelHolder.js';
 import { loadWaterLevelStore } from '../dist/waterLevelStore.js';
 import { EncodeField, encodeGrib2File } from './grib2-testutil.js';
@@ -572,4 +574,21 @@ test('/coverage lists eligible sources in the waterLevelGroups order (direct bef
   );
   const lat = c.files.find((f) => f.product === 'S-104')!;
   assert.deepEqual(lat.sources, ['wl:A/A_wl_lat.grb2', 'cur-wl:B:forecast']);
+});
+
+test('source ETag and lastUpdated come from the load signatures: touching a file after the load changes neither', async () => {
+  const { dataDir, manifestPath } = dataDirOf({ 'A_wl_lat.grb2': [level(1)] });
+  const data = loadWaterLevelStore(dataDir, manifestPath)!;
+  const box = parseBboxWrap(BOX) as BboxWrap;
+  const before = waterLevelSourcesOf(data, box)[0];
+  const file = path.join(dataDir, 'waterlevel', 'A_wl_lat.grb2');
+  fs.writeFileSync(file, encodeGrib2File([level(2)]));
+  fs.utimesSync(file, new Date(Date.now() + 9000), new Date(Date.now() + 9000));
+  const same = waterLevelSourcesOf(data, box)[0];
+  assert.equal(same.etag, before.etag);
+  assert.equal(same.lastUpdated, before.lastUpdated);
+  assert.equal(waterLevelSourceEtag(data, data.series[0]), before.etag, 'the one shared function');
+  const reloaded = waterLevelSourcesOf(loadWaterLevelStore(dataDir, manifestPath)!, box)[0];
+  assert.notEqual(reloaded.etag, before.etag);
+  assert.notEqual(reloaded.lastUpdated, before.lastUpdated);
 });
