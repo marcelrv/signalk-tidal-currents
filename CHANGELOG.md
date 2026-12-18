@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- In-process `s104Levels()`: water levels at points as JSON, no file (#35).
+
 ## 0.6.3 — 2026-12-03
 
 ### Added
