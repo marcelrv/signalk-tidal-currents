@@ -55,7 +55,12 @@ export interface LevelSlot {
   datum: LevelDatum;
   /** Model cycle (analysis/reference time) the field belongs to, ms epoch. */
   refTime: number;
+  /** Id of the manifest install that lists `file`, when there is one. */
+  installId?: string;
 }
+
+/** Shared by the slots of a series whose values were dropped (`compactIneligible`). */
+const NO_VALUES = new Float32Array(0);
 
 /** All the slots of ONE grid geometry, deduped per valid time (newest refTime, then later file name). */
 export interface LevelSeries {
@@ -66,6 +71,14 @@ export interface LevelSeries {
   files: string[];
   /** Deduped per valid time, sorted by time. */
   slots: LevelSlot[];
+  /** Ids of the manifest installs that list the files of the series, sorted; empty for hand-dropped files. */
+  installIds: string[];
+  /**
+   * Only on a series whose slot values were dropped (`compactIneligible`: a series that is not eligible is only
+   * reported, never sampled): one value per node, 0 where ANY slot had a value, NaN elsewhere. Lets `/coverage` count
+   * the valued nodes of the box without keeping every slot.
+   */
+  valuedMask?: Float32Array;
 }
 
 export interface WaterLevelData {
@@ -74,6 +87,8 @@ export interface WaterLevelData {
   files: string[];
   /** One entry per distinct grid geometry, finest resolution first (ties by file name). */
   series: LevelSeries[];
+  /** Stable id of each series: the manifest install id(s), else `wl:<first file>`; see `waterLevelSeriesIds`. Independent of any box. */
+  seriesIds: Map<LevelSeries, string>;
   /** Separation grids (paths under `dir`) that were applied. */
   datumGrids: string[];
   /** Reasons for anything skipped during parsing. */
@@ -108,6 +123,13 @@ function rawLevels(fields: Grib2Field[]): RawLevel[] {
   return byKey.sort((a, b) => a.time - b.time);
 }
 
+/** Running "valued in any slot" mask of one (grid, datum) group, see `LevelSeries.valuedMask`. */
+interface ValuedMask {
+  grid: Grib2Grid;
+  key: string;
+  mask: Float32Array;
+}
+
 /** Identity of a served datum: series never mix two of them. */
 function datumKey(d: LevelDatum): string {
   return JSON.stringify([d.fileDatum, d.method, d.servedDatum, d.eligible, d.reason ?? null, d.via?.grid ?? null]);
@@ -117,11 +139,12 @@ function makeLevelSeries(grid: Grib2Grid, datum: LevelDatum, raw: LevelSlot[]): 
   const ranked = raw.slice().sort((a, b) => a.time - b.time || b.refTime - a.refTime || (a.file < b.file ? 1 : a.file > b.file ? -1 : 0));
   const slots: LevelSlot[] = [];
   for (const s of ranked) if (slots.length === 0 || slots[slots.length - 1].time !== s.time) slots.push(s);
-  return { grid, datum, files: [...new Set(raw.map((s) => s.file))].sort(), slots };
+  const installIds = [...new Set(raw.map((s) => s.installId).filter((x): x is string => x !== undefined))].sort();
+  return { grid, datum, files: [...new Set(raw.map((s) => s.file))].sort(), slots, installIds };
 }
 
 /** Group slots by grid geometry AND served datum into series (one slot per valid time), finest resolution first, then by first file name. */
-export function buildLevelSeries(all: LevelSlot[]): LevelSeries[] {
+export function buildLevelSeries(all: LevelSlot[], masks: ValuedMask[] = []): LevelSeries[] {
   const groups: Array<{ grid: Grib2Grid; datum: LevelDatum; key: string; raw: LevelSlot[] }> = [];
   for (const s of all) {
     const key = datumKey(s.datum);
@@ -130,7 +153,12 @@ export function buildLevelSeries(all: LevelSlot[]): LevelSeries[] {
     g.raw.push(s);
   }
   return groups
-    .map(({ grid, datum, raw }) => makeLevelSeries(grid, datum, raw))
+    .map(({ grid, datum, key, raw }) => {
+      const series = makeLevelSeries(grid, datum, raw);
+      const m = masks.find((x) => x.key === key && sameGrid(x.grid, grid));
+      if (m) series.valuedMask = m.mask;
+      return series;
+    })
     .sort((a, b) => {
       const ra = Math.abs(a.grid.di * a.grid.dj);
       const rb = Math.abs(b.grid.di * b.grid.dj);
@@ -139,17 +167,54 @@ export function buildLevelSeries(all: LevelSlot[]): LevelSeries[] {
 }
 
 /**
+ * Stable id of every series (`WaterLevelData.seriesIds`), deterministic and independent of any box: the id of the manifest install(s) that list its
+ * files (joined with `+`), else `wl:<first file>` (a hand-dropped file; `wl:` is reserved in the catalog's source ids).
+ * Series that would share an id (one install, several grids or datums) get `@<served datum>:<grid>` and, if still
+ * equal, `#<n>`. `/coverage` source ids and the order inside a group of `waterLevelGroups` use it.
+ */
+function waterLevelSeriesIds(series: readonly LevelSeries[]): Map<LevelSeries, string> {
+  const base = (s: LevelSeries): string => (s.installIds.length > 0 ? s.installIds.join('+') : `wl:${s.files[0]}`);
+  const counts = new Map<string, number>();
+  for (const s of series) counts.set(base(s), (counts.get(base(s)) ?? 0) + 1);
+  const out = new Map<LevelSeries, string>();
+  const taken = new Map<string, number>();
+  for (const s of series) {
+    let id = base(s);
+    if ((counts.get(id) ?? 0) > 1) id += `@${s.datum.servedDatum}:${s.grid.ni}x${s.grid.nj}:${s.grid.lat0},${s.grid.lon0}`;
+    const n = (taken.get(id) ?? 0) + 1;
+    taken.set(id, n);
+    out.set(s, n === 1 ? id : `${id}#${n}`);
+  }
+  return out;
+}
+
+/**
  * The eligible series grouped by S-100 vertical datum, one group per code, ordered by the first series of each: what
  * one S-104 file per datum is built from (8c). Series that are not eligible are in no group.
+ *
+ * Inside a group: direct (the file's own datum) before converted, then finest grid first, then `waterLevelSeriesIds`.
+ * The series of a group may overlap in space and time: 8c takes, per node and time, the first series that has a value.
  */
 export function waterLevelGroups(data: WaterLevelData): WaterLevelGroup[] {
   const groups = new Map<number, WaterLevelGroup>();
+  const ids = data.seriesIds;
+  const ranked = [...data.series].sort((a, b) => {
+    const ra = a.datum.via ? 1 : 0;
+    const rb = b.datum.via ? 1 : 0;
+    if (ra !== rb) return ra - rb;
+    const fa = Math.abs(a.grid.di * a.grid.dj);
+    const fb = Math.abs(b.grid.di * b.grid.dj);
+    if (fa !== fb) return fa - fb;
+    return ids.get(a)! < ids.get(b)! ? -1 : ids.get(a)! > ids.get(b)! ? 1 : 0;
+  });
+  // Groups are ordered by the first series of each in the loader's order (created here), members by rank.
   for (const s of data.series) {
     const code = s.datum.s100VerticalDatum;
-    if (!s.datum.eligible || code === null) continue;
-    const g = groups.get(code);
-    if (g) g.series.push(s);
-    else groups.set(code, { verticalDatum: code, series: [s] });
+    if (s.datum.eligible && code !== null && !groups.has(code)) groups.set(code, { verticalDatum: code, series: [] });
+  }
+  for (const s of ranked) {
+    const code = s.datum.s100VerticalDatum;
+    if (s.datum.eligible && code !== null) groups.get(code)!.series.push(s);
   }
   return [...groups.values()];
 }
@@ -243,6 +308,29 @@ export interface LoadWaterLevelOptions {
   installs?: readonly ManifestInstall[];
   /** File reader (default `fs.readFileSync`); lets a test count how often a grid is read. */
   readFile?: (absPath: string) => Buffer;
+  /**
+   * Drop the values of the slots of every series that is not eligible (they are only reported, never sampled) and keep
+   * `valuedMask` instead. The store sets it; the default keeps everything (tests, tools).
+   */
+  compactIneligible?: boolean;
+}
+
+/** An install of a hand-editable manifest with only the fields of the right type kept; null when it cannot be used. */
+function cleanInstall(i: unknown): ManifestInstall | null {
+  if (!i || typeof i !== 'object') return null;
+  const x = i as Record<string, unknown>;
+  if (typeof x.id !== 'string' || typeof x.type !== 'string') return null;
+  if (!Array.isArray(x.files) || !x.files.every((f) => typeof f === 'string' && f.length > 0)) return null;
+  const str = (v: unknown): string | undefined => (typeof v === 'string' && v.length > 0 ? v : undefined);
+  return {
+    ...(x as unknown as ManifestInstall),
+    verticalDatum: str(x.verticalDatum),
+    datumMethod: str(x.datumMethod),
+    regionId: str(x.regionId),
+    fromDatum: str(x.fromDatum),
+    toDatum: str(x.toDatum),
+    datumDeps: Array.isArray(x.datumDeps) ? x.datumDeps.filter((d): d is string => typeof d === 'string') : undefined,
+  };
 }
 
 /** The first dir segment `datum` (any case) marks the separation grids: never water level. */
@@ -263,9 +351,10 @@ export function loadWaterLevelDir(dir: string, opts: LoadWaterLevelOptions = {})
   if (!fs.existsSync(dir)) return null;
   const readFile = opts.readFile ?? ((p: string) => fs.readFileSync(p));
   const installsByFile = new Map<string, ManifestInstall>();
-  for (const i of opts.installs ?? []) {
-    if (i.type !== 'grib2-waterlevel' && i.type !== 'grib2-datum-separation') continue;
-    for (const f of Array.isArray(i.files) ? i.files : []) {
+  for (const raw of opts.installs ?? []) {
+    const i = cleanInstall(raw);
+    if (!i || (i.type !== 'grib2-waterlevel' && i.type !== 'grib2-datum-separation')) continue;
+    for (const f of i.files) {
       // Manifest paths are relative to the Data Directory; `dir` is its `waterlevel/` folder.
       const key = f.startsWith(`${WATERLEVEL_DIR}/`) ? f.slice(WATERLEVEL_DIR.length + 1) : f;
       if (!installsByFile.has(key)) installsByFile.set(key, i);
@@ -275,6 +364,7 @@ export function loadWaterLevelDir(dir: string, opts: LoadWaterLevelOptions = {})
   const warnings: string[] = [];
   const slots: LevelSlot[] = [];
   const files: string[] = [];
+  const masks: ValuedMask[] = [];
 
   const separations: SeparationFile[] = [];
   for (const rel of entries.filter(isDatumPath)) {
@@ -334,6 +424,10 @@ export function loadWaterLevelDir(dir: string, opts: LoadWaterLevelOptions = {})
 
   for (const name of entries) {
     if (isDatumPath(name)) continue;
+    if (SEPARATION_NAME_RE.test(name.slice(name.lastIndexOf('/') + 1))) {
+      warnings.push(`${name}: named like a separation grid but not under datum/ — not read as water level`);
+      continue;
+    }
     try {
       const { fields, skipped } = parseGrib2(readFile(path.join(dir, name)));
       const isLevel = fields.some(isWaterLevelField);
@@ -355,11 +449,18 @@ export function loadWaterLevelDir(dir: string, opts: LoadWaterLevelOptions = {})
         let g = perGrid.find((x) => sameGrid(x.grid, r.grid));
         if (!g) perGrid.push((g = { grid: r.grid, ...servedOn(fd, install, r.grid) }));
         let values: Float32Array;
-        if (g.sep) {
+        if (opts.compactIneligible && !g.datum.eligible) {
+          // Only reported, never sampled: keep which nodes ever have a value, not the values.
+          const key = datumKey(g.datum);
+          let m = masks.find((x) => x.key === key && sameGrid(x.grid, r.grid));
+          if (!m) masks.push((m = { grid: r.grid, key, mask: new Float32Array(r.values.length).fill(NaN) }));
+          for (let k = 0; k < r.values.length; k++) if (!Number.isNaN(r.values[k])) m.mask[k] = 0;
+          values = NO_VALUES;
+        } else if (g.sep) {
           values = new Float32Array(r.values.length);
           for (let k = 0; k < values.length; k++) values[k] = r.values[k] + g.sep[k]; // NaN on either side stays NaN
         } else values = new Float32Array(r.values);
-        slots.push({ time: r.time, grid: r.grid, values, file: name, datum: g.datum, refTime: r.refTime });
+        slots.push({ time: r.time, grid: r.grid, values, file: name, datum: g.datum, refTime: r.refTime, installId: install?.id });
       }
       files.push(name);
     } catch (e) {
@@ -367,7 +468,8 @@ export function loadWaterLevelDir(dir: string, opts: LoadWaterLevelOptions = {})
     }
   }
   if (slots.length === 0) return null;
-  return { dir, files, series: buildLevelSeries(slots), datumGrids: [...applied].sort(), warnings };
+  const series = buildLevelSeries(slots, masks);
+  return { dir, files, series, seriesIds: waterLevelSeriesIds(series), datumGrids: [...applied].sort(), warnings };
 }
 
 /** Is `timeMs` inside the series' slots (plus the clamp slack)? */
@@ -396,7 +498,11 @@ export function waterLevelSeriesSample(series: LevelSeries, lat: number, lon: nu
   return a ?? b;
 }
 
-/** Water level at a point: the first series (finest grid first) that has a value. */
+/**
+ * Water level at a point: the first series (finest grid first) that has a value. It ignores the datum (series of
+ * different datums answer in turn) and the eligibility: an 8a helper for tests and tools. 8c must go through
+ * `waterLevelGroups`, never this.
+ */
 export function waterLevelAt(data: WaterLevelData, lat: number, lon: number, timeMs: number): number | null {
   for (const s of data.series) {
     const v = waterLevelSeriesSample(s, lat, lon, timeMs);

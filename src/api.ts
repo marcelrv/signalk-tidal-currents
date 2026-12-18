@@ -483,7 +483,7 @@ export async function handleCoverage(state: ApiState, req: Req, res: Res, stillR
       res.status(503).json({ error: `${CURRENTS_API_PROVIDER_ID} is not running` });
       return;
     }
-    await handleCoverageRequest(state, req, res);
+    await handleCoverageRequest(state, req, res, stillRunning);
   } catch (e) {
     // A failed dynamic import is cached by Node until the process restarts (e.g. after an in-place plugin update).
     console.warn(

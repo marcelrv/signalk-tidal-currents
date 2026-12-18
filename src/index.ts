@@ -877,7 +877,8 @@ const s100OpenApi = {
           '`official_grid`, `tide_model_grid`. A file is S-104 eligible when its datum has a code, is not `model_native` and the method ' +
           'is not `raw`; otherwise through a datum-separation grid of the same region with the identical grid (`level_to = level_from + separation`, chart datum preferred): ' +
           "`datum` / `datumMethod` stay the file's own, `servedDatum` / `via` / `s100VerticalDatum` describe what is served. `datumValidated` is always false until the " +
-          "tide-gauge validation of router-data#56. `nodesInBox` counts the box's nodes with a value in the first field of the series; a series with none is not listed.",
+          "tide-gauge validation of router-data#56. `nodesInBox` counts the box's nodes with a value (in the first slot that has one; for a not-eligible series, in any slot); a series with none is not listed. " +
+          'A water-level source id is the manifest install id (suffixed `@<datum>:<grid>` when one install yields several series), or `wl:<file>` for a hand-dropped file. A water-level load that fails is logged and left out: the currents answer is unaffected.',
         parameters: [
           S100_BBOX_PARAM,
           {
@@ -897,11 +898,11 @@ const s100OpenApi = {
               'No body. Not produced by the plugin: it can only come from the host HTTP layer (the Express weak ETag) answering If-None-Match. Clients must not rely on it; the body `etag` is the contract.',
           },
           '400': S100_ERROR_RESPONSE(
-            'Bad or repeated bbox, or a quantity other than current / waterLevel. Only answered once current data is loaded: while none is, the same request gets 503.',
+            'Bad or repeated bbox, or a quantity other than current / waterLevel. Only answered once data is loaded (current data, or water level for the default and `quantity=waterLevel`): while none is, the same request gets 503.',
           ),
           '500': S100_ERROR_RESPONSE('The coverage could not be computed. Fixed message `coverage unavailable`: no internal detail.'),
           '503': S100_ERROR_RESPONSE(
-            'The plugin is stopped, or no data is loaded at all (no GRIB, UTCEF or harmonic data). Takes precedence over parameter validation: an invalid bbox or quantity gets 503 while no current data is loaded, and 400 once it is. Fixed messages: no internal detail.',
+            'The plugin is stopped, or no data is loaded at all (no GRIB, UTCEF or harmonic current data and, unless `quantity=current`, no water-level data either: water level alone answers the default and `quantity=waterLevel` with 200). Takes precedence over parameter validation: an invalid bbox or quantity gets 503 while nothing is loaded, and 400 once it is. Fixed messages: no internal detail.',
           ),
         },
       },

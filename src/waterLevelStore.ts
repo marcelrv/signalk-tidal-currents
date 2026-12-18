@@ -22,5 +22,9 @@ import { WATERLEVEL_DIR } from './waterLevelDatum.js';
 export function loadWaterLevelStore(dataDir: string, manifestPath: string): WaterLevelData | null {
   const dir = path.join(dataDir, WATERLEVEL_DIR);
   if (!fs.existsSync(dir)) return null;
-  return loadWaterLevelDir(dir, { installs: manifestPath ? readManifest(manifestPath).installs : [] });
+  return loadWaterLevelDir(dir, {
+    installs: manifestPath ? readManifest(manifestPath).installs : [],
+    // Series that are not eligible are only listed by /coverage: drop their values, keep which nodes have any.
+    compactIneligible: true,
+  });
 }

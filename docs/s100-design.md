@@ -371,7 +371,11 @@ Order: OpenAPI and the in-process contract first, then `/coverage`, then
      always `false` until the tide-gauge validation of router-data#56.
      `s100VerticalDatum`, `s104Eligible` and the S-104 `files[]` groups
      follow the SERVED datum. `nodesInBox` counts the box's nodes with a value
-     in the first field of the series.
+     (first slot that has one; any slot for a not-eligible series, which
+     keeps a mask instead of its values). Source ids: the manifest install
+     id, `wl:<file>` for hand-dropped files (`wl` is reserved in catalog ids).
+     A failing water-level load is logged and left out of `/coverage`; a
+     kept result is re-checked against the folder at most every 60 s.
    - One file per datum: `source=merged` groups the instances by datum
      and answers with the highest-priority group; `/coverage` lists the
      others.
