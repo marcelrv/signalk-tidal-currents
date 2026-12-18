@@ -14,7 +14,7 @@ import * as crypto from 'node:crypto';
 
 import { BboxWrap, parseBboxWrap } from './bbox.js';
 import type { LevelSeries, WaterLevelData } from './gribwaterlevel.js';
-import { seriesNodesInBox, waterLevelSeriesMtime, waterLevelSourceEtag } from './s100Coverage.js';
+import { waterLevelSeriesMtime, waterLevelSourceEtag } from './s100Coverage.js';
 import { levelHasValueInBoxWindow } from './s100SampleLevel.js';
 import { MAX_EPOCH_MS, S100_DEFAULT_BUDGET, S100_MAX_STEPS } from './s100Sample.js';
 import { S111QueryError, S111_DEFAULT_WINDOW_MS, parseTime, s111Versions, sourceSlug } from './s100S111.js';
@@ -185,7 +185,7 @@ export function s104Contributing(
   }
   const where = req.verticalDatum === undefined ? '' : ` with vertical datum ${req.verticalDatum}`;
   // Water level that exists in the box but has no served datum is never served: say where to look.
-  const hidden = data.series.some((s) => !s.datum.eligible && seriesNodesInBox(s, req.box) > 0);
+  const hidden = data.series.some((s) => !s.datum.eligible && has(s));
   return {
     status: 404,
     error:

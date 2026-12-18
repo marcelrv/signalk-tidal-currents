@@ -30,7 +30,7 @@ import type { JobContext } from './s100Queue.js';
 import { S104Contributing, S104Request, parseS104Query, s104Contributing, s104Etag, s104FileName, s104Issued } from './s100S104.js';
 import { ifNoneMatch } from './s100S111.js';
 import { abortError } from './s100Sample.js';
-import { S104SampleRequest, precheckS104Grid, sampleS104Grid } from './s100SampleLevel.js';
+import { S104SampleRequest, precheckS104Grid, prepareLevelSeries, sampleS104Grid } from './s100SampleLevel.js';
 import { selectExplicitSource } from './s100Source.js';
 import { s100WriterAvailable, writeS104Shared } from './s100Writer.js';
 
@@ -124,6 +124,9 @@ async function generate(
   const level = await loadLevel(state);
   if (signal.aborted) throw abortError();
   if (isRunning && !isRunning()) throw new S100Reject(503, notRunningBody());
+  await prepareLevelSeries(level.series);
+  if (signal.aborted) throw abortError();
+  if (isRunning && !isRunning()) throw new S100Reject(503, notRunningBody());
   // One synchronous block: what contributes, and the ETag that names exactly this data.
   const c = s104Contributing(level, req, currentSourceCheck(state, req));
   if ('status' in c) throw new S100Reject(c.status, { error: c.error });
@@ -189,6 +192,9 @@ export async function runS104(state: ApiState, query: Record<string, unknown>, o
   let fileName: string;
   try {
     level = await loadLevel(state);
+    if (opts.signal?.aborted) throw abortError();
+    if (stopped()) return notRunning();
+    await prepareLevelSeries(level.series); // the per-node value flags, built off the synchronous block below
     if (opts.signal?.aborted) throw abortError();
     if (stopped()) return notRunning();
     const found = s104Contributing(level, req, currentSourceCheck(state, req));

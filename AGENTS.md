@@ -524,6 +524,10 @@ chunks(), bytes(), destroy()}`; the body is consumed ONCE (a second consume reje
   straight from the slot arrays. Ownership (merged only): the cell mask (bit 0 some corner defined in some slot, bit 1 all
   corners in every slot) is a module-level `WeakMap` keyed by the `LevelSeries` (freed with the data, no other cache);
   claims per range key, partially defined cells re-checked per step with `waterLevelSeriesSample`.
+  The same per-series cache holds a per-node "valued in any slot" byte array: `levelHasValueInBoxWindow` skips unvalued
+  nodes with one read, and answers `true` without scanning when the plan is over budget / step cap (an empty over-budget
+  request is a 413, as in `/s111`, not a 404). Both arrays are built in blocks that yield (`prepareLevelSeries` before the
+  synchronous contributor block of the route; the sampler's `turn` for the cell mask); the sync wrappers only serve tests.
 - `src/s100S104Route.ts` — `GET`/`HEAD /s104` and the in-process `s104()`: `runS104(state, query, opts)` mirrors `runS111`
   (same outcome kinds). Order: stopped 503 -> parse 400 -> writer 501 -> `state.waterLevel?.get()` null = 503 `no
   water-level data loaded` (independent of current data; a throwing load = 500 `s104 unavailable`, logged) -> re-check

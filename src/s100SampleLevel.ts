@@ -96,27 +96,69 @@ export interface S104SampleOptions {
 /** Nodes between clock checks inside a step. */
 const CHUNK_NODES = 2048;
 
-// ── Cell masks ──
+// ── Per-series caches (valued-any-slot flags, cell masks) ──
 
-/** Per series: bit 0 = some corner of the cell is defined in some slot, bit 1 = all four corners are defined in every slot. */
-const cellMasks = new WeakMap<LevelSeries, Uint8Array>();
+interface LevelCache {
+  /** One byte per node: 1 = the node holds a value in at least one slot. */
+  valued?: Uint8Array;
+  /** Per cell (index j0*ni + i0 of `locateGridCell`): bit 0 = some corner defined in some slot, bit 1 = all four corners defined in every slot. */
+  mask?: Uint8Array;
+}
 
-/** The cell mask of a series (index j0*ni + i0 of `locateGridCell`), built once per loaded series from its slot arrays. */
-export function levelCellMask(series: LevelSeries): Uint8Array {
-  let mask = cellMasks.get(series);
-  if (mask) return mask;
+/** The only long-lived cache of this module, keyed by the series object: freed with the data when it reloads. */
+const caches = new WeakMap<LevelSeries, LevelCache>();
+const cacheOf = (series: LevelSeries): LevelCache => {
+  let c = caches.get(series);
+  if (!c) caches.set(series, (c = {}));
+  return c;
+};
+
+/** Node reads between two yields of a builder (a few ms of work). */
+const BUILD_BLOCK = 1 << 20;
+
+type Build<T> = Generator<void, T>;
+
+/** Run a builder to the end without yielding to the event loop (small data, tests, direct callers). */
+function runSync<T>(gen: Build<T>): T {
+  for (;;) {
+    const r = gen.next();
+    if (r.done) return r.value;
+  }
+}
+
+function* buildValued(series: LevelSeries): Build<Uint8Array> {
+  const cache = cacheOf(series);
+  if (cache.valued) return cache.valued;
+  const n = series.grid.ni * series.grid.nj;
+  const valued = new Uint8Array(n);
+  for (const slot of series.slots) {
+    const v = slot.values;
+    for (let k0 = 0; k0 < n; k0 += BUILD_BLOCK) {
+      const k1 = Math.min(n, k0 + BUILD_BLOCK);
+      for (let k = k0; k < k1; k++) if (!Number.isNaN(v[k])) valued[k] = 1;
+      yield;
+    }
+  }
+  return (cache.valued ??= valued);
+}
+
+function* buildMask(series: LevelSeries): Build<Uint8Array> {
+  const cache = cacheOf(series);
+  if (cache.mask) return cache.mask;
   const g = series.grid;
   const n = g.ni * g.nj;
-  const any = new Uint8Array(n);
+  const any = yield* buildValued(series);
   const all = new Uint8Array(n).fill(series.slots.length > 0 ? 1 : 0);
   for (const slot of series.slots) {
     const v = slot.values;
-    for (let k = 0; k < n; k++) {
-      if (Number.isNaN(v[k])) all[k] = 0;
-      else any[k] = 1;
+    for (let k0 = 0; k0 < n; k0 += BUILD_BLOCK) {
+      const k1 = Math.min(n, k0 + BUILD_BLOCK);
+      for (let k = k0; k < k1; k++) if (Number.isNaN(v[k])) all[k] = 0;
+      yield;
     }
   }
-  mask = new Uint8Array(n);
+  const mask = new Uint8Array(n);
+  const rowsPerBlock = Math.max(1, Math.floor(BUILD_BLOCK / Math.max(1, g.ni)));
   for (let j0 = 0; j0 < g.nj; j0++) {
     const j1 = Math.min(g.nj - 1, j0 + 1);
     for (let i0 = 0; i0 < g.ni; i0++) {
@@ -124,10 +166,33 @@ export function levelCellMask(series: LevelSeries): Uint8Array {
       const k = [j0 * g.ni + i0, j0 * g.ni + i1, j1 * g.ni + i0, j1 * g.ni + i1];
       mask[k[0]] = any[k[0]] | any[k[1]] | any[k[2]] | any[k[3]] | ((all[k[0]] & all[k[1]] & all[k[2]] & all[k[3]]) << 1);
     }
+    if ((j0 + 1) % rowsPerBlock === 0) yield;
   }
-  cellMasks.set(series, mask);
-  return mask;
+  return (cache.mask ??= mask);
 }
+
+/** The cell mask of a series, built once per loaded series from its slot arrays (synchronously: tests and small grids; the sampler builds it with yields). */
+export function levelCellMask(series: LevelSeries): Uint8Array {
+  return runSync(buildMask(series));
+}
+
+/**
+ * Build the per-node "valued in any slot" flags of every series of the data without blocking the event loop for long
+ * (`yieldTurn` runs between blocks; default one `setImmediate`). Call it before the synchronous contributor / ETag block so
+ * `levelHasValueInBoxWindow` finds them cached. Idempotent.
+ */
+export async function prepareLevelSeries(list: readonly LevelSeries[], yieldTurn: () => Promise<void> = turnNow): Promise<void> {
+  for (const s of list) {
+    const gen = buildValued(s);
+    for (;;) {
+      const r = gen.next();
+      if (r.done) break;
+      await yieldTurn();
+    }
+  }
+}
+
+const turnNow = (): Promise<void> => new Promise<void>((r) => setImmediate(r));
 
 // ── Planning ──
 
@@ -179,7 +244,10 @@ function plansFor(list: readonly LevelSeries[], box: BboxWrap, stride: number, s
 /**
  * Would one of the nodes the sampler plans for this series (box, stride) hold a value in at least one slot of the window
  * (with its bracketing slots)? The node's OWN stored value counts, as in the written file; ownership is not considered.
- * Early exit at the first value; at most nodes x window slots.
+ * A node that holds no value in any slot costs one byte read (the cached per-node flags, built here when `prepareLevelSeries`
+ * has not run), so an all-NaN region is cheap; early exit at the first value.
+ * Over budget or step cap (`/s111` checks the plan before it looks at values): answers true without scanning, so the request
+ * reaches the queue and gets its 413, an empty over-budget request included (413, not 404).
  */
 export function levelHasValueInBoxWindow(series: LevelSeries, box: BboxWrap, stride: number, start: number, end: number): boolean {
   const slotIdx = levelWindowSlots(series, start, end);
@@ -188,10 +256,15 @@ export function levelHasValueInBoxWindow(series: LevelSeries, box: BboxWrap, str
   const rows = rowIndexes(g, box, stride);
   if (rows.length === 0) return false;
   const runs = columnRuns(g, box, stride);
+  const cols = runs.reduce((a, run) => a + run.length, 0);
+  if (cols === 0) return false;
+  if (rows.length * cols * slotIdx.length > S100_DEFAULT_BUDGET || slotIdx.length > S100_MAX_STEPS) return true;
+  const valued = runSync(buildValued(series));
   for (const j of rows)
     for (const run of runs)
       for (const c of run) {
         const idx = j * g.ni + c.k;
+        if (!valued[idx]) continue;
         for (const si of slotIdx) if (!Number.isNaN(series.slots[si].values[idx])) return true;
       }
   return false;
@@ -243,6 +316,15 @@ export function precheckS104Grid(req: S104SampleRequest, opts: S104SampleOptions
  */
 export async function sampleS104Grid(req: S104SampleRequest, opts: S104SampleOptions = {}): Promise<S104Data> {
   return (await sampleLevel(req, opts, false)) as S104Data;
+}
+
+/** Drive a builder, taking a (time-sliced) turn at each of its yields. */
+async function runAsync<T>(gen: Build<T>, turn: (force: boolean) => Promise<void>): Promise<T> {
+  for (;;) {
+    const r = gen.next();
+    if (r.done) return r.value;
+    await turn(false);
+  }
 }
 
 const OWN_NO = 0;
@@ -311,7 +393,7 @@ async function sampleLevel(req: S104SampleRequest, opts: S104SampleOptions, prob
       if (st) return st;
       st = new Uint8Array(nodes);
       const h = higher[j];
-      const mask = levelCellMask(h);
+      const mask = await runAsync(buildMask(h), turn);
       let work = 0;
       for (let r = 0; r < plan.rows; r++) {
         const la = lat(r);
