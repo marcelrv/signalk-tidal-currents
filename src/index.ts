@@ -1105,7 +1105,7 @@ const s100OpenApi = {
             description: 'Opt-in thinning by a whole node stride (every res-th node of the source grid from its index 0). Never resamples.',
           },
           S100_SOURCE_PARAM(
-            '"merged" (default, reserved): the highest-priority datum group that has a value in the box and window, with ownership inside the group. ' +
+            '"merged" (default, reserved): the highest-priority datum group that has a value in the box and window, with ownership inside the group only by series that have a value in the box and window (a series without one never blanks a lower one). ' +
               'Or the `id` of a water-level source from /coverage (an entry with quantity waterLevel and `s104Eligible` true): that source alone, wherever it has values. ' +
               'A 400 for an unknown id, for the id of a current source (use /s111), for a source that is not eligible (the body is its `notEligibleReason`), ' +
               'and for a source whose served datum differs from `verticalDatum`. A 404 when it has no value in the box and window.',

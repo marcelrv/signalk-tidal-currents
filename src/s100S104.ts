@@ -119,11 +119,20 @@ export interface S104Contributing {
   verticalDatum: number;
   /** Catalog name of the served datum (`lat`, `mllw`, `msl`). */
   servedDatum: string;
-  /** The series to sample, in group order. Merged: the group's series up to the last one that has a value in the box and window (every one before it can shadow); explicit source: that series alone. */
+  /**
+   * The series to sample, in group order: exactly the CONTRIBUTING ones (`levelHasValueInBoxWindow`: a valued own node in the
+   * box and window, the same predicate that picked the group). Only they shadow lower ones, so the first is never shadowed and
+   * the group always yields values. Explicit source: that series alone.
+   */
   series: LevelSeries[];
+  /**
+   * Every series whose data decided the answer, in scan order: the whole chosen group plus the series of the groups ranked
+   * before it (all had no value). Any of them can flip to contributing when its file changes, so the ETag hashes them all.
+   */
+  examined: LevelSeries[];
   /** Ids of the group's series in order (merged), or the one source id: what the ETag hashes as the order. */
   order: string[];
-  /** Higher series shadow lower ones where they have a value (merged); an explicit source answers on its own. */
+  /** Higher (contributing) series shadow lower ones where they have a value (merged); an explicit source answers on its own. */
   owned: boolean;
 }
 
@@ -136,7 +145,11 @@ export interface S104ContributingError {
  * The datum group and series that answer a request (sync, no sampling beyond early-exit value probes; no disk access):
  * - merged: the highest-priority group (`waterLevelGroups` order: lat, mllw, msl, ...) with at least one value in the box
  *   AND the window (the planned nodes of the slots inside it plus both bracketing ones); with `verticalDatum`, that group
- *   alone. Datums are never mixed in one file.
+ *   alone. Datums are never mixed in one file. Inside the group, the series with such a value CONTRIBUTE; only they shadow
+ *   lower ones (a series without a value in the box never blanks anything), so the answer is never empty after this check.
+ *   Over budget `has()` is true (the request is a 413 anyway, `/s111`'s order); the job re-plans with the same request, and a
+ *   resolution suggestion the client retries is a new request with its own contribution set, so an over-budget guess cannot
+ *   reach a 200.
  * - explicit source: the series with that id (400 when unknown, a current source (`isCurrentSource`), not eligible, or served
  *   as another datum than `verticalDatum`; 404 without a value in the box and window).
  * A 404 for merged says so when water level without a served datum has values in the box (the series is not eligible).
@@ -165,20 +178,27 @@ export function s104Contributing(
         error: `source '${req.source}' is served as vertical datum ${d.s100VerticalDatum} (${d.servedDatum}), not ${req.verticalDatum}`,
       };
     if (!has(series)) return { status: 404, error: `source '${req.source}' has no water level in the requested box and window` };
-    return { verticalDatum: d.s100VerticalDatum, servedDatum: d.servedDatum, series: [series], order: [req.source], owned: false };
+    return {
+      verticalDatum: d.s100VerticalDatum,
+      servedDatum: d.servedDatum,
+      series: [series],
+      examined: [series],
+      order: [req.source],
+      owned: false,
+    };
   }
 
+  const examined: LevelSeries[] = [];
   for (const group of data.groups) {
     if (req.verticalDatum !== undefined && group.verticalDatum !== req.verticalDatum) continue;
-    let last = -1;
-    group.series.forEach((s, i) => {
-      if (has(s)) last = i;
-    });
-    if (last < 0) continue;
+    examined.push(...group.series);
+    const contributing = group.series.filter(has);
+    if (contributing.length === 0) continue;
     return {
       verticalDatum: group.verticalDatum,
       servedDatum: group.series[0].datum.servedDatum,
-      series: group.series.slice(0, last + 1),
+      series: contributing,
+      examined: [...examined],
       order: group.series.map(idOf),
       owned: true,
     };
@@ -204,7 +224,11 @@ const boxNumbers = (b: BboxWrap): number[] => [b.west, b.south, b.east, b.north]
  * Weak ETag of the file for this request: `W/"s104-<hex>"` (HDF5 object headers carry one-second timestamps, so equal data
  * is not byte-identical). Sync and cheap (nothing sampled, no disk access): the schema, plugin and `@dirkwa/s-100`
  * versions, precision, budget and step cap, the chosen group, the order of the groups and of its series, the normalised
- * request and the `/coverage` ETag of every contributing series (its load signatures). Call it again right before sampling
+ * request and the `/coverage` ETag of every EXAMINED series (`c.examined`: the chosen group and the groups ranked before it).
+ * Why all of them and not only the contributors: whether a series contributes depends on its data, so a changed file of a
+ * non-contributing series can turn it into a contributor (or a group before the chosen one into the answer); hashing every
+ * series that took part in the decision is the simplest rule that never serves a stale 304. The contributing ids are hashed
+ * as well. Call it again right before sampling
  * to detect a change during the wait.
  */
 export function s104Etag(data: WaterLevelData, req: S104Request, c: S104Contributing): string {
@@ -221,7 +245,8 @@ export function s104Etag(data: WaterLevelData, req: S104Request, c: S104Contribu
       data.groups.map((g) => g.verticalDatum),
       c.order,
       c.owned,
-      c.series.map((s) => [data.seriesIds.get(s), waterLevelSourceEtag(data, s)]),
+      c.series.map((s) => data.seriesIds.get(s)),
+      c.examined.map((s) => [data.seriesIds.get(s), waterLevelSourceEtag(data, s)]),
       [boxNumbers(req.box), req.start, req.end, req.res, req.source, req.verticalDatum ?? null],
     ]),
   );

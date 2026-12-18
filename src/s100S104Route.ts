@@ -207,7 +207,7 @@ export async function runS104(state: ApiState, query: Record<string, unknown>, o
   }
   // A 304 or a HEAD answer promises that a file could be made: check the plan first (no sampling, no writing). An empty plan
   // is the 404 the generation would give, an over-budget plan skips the shortcut and goes through the queue, which produces
-  // the 413 with verified suggestions. Emptiness that depends on ownership (every node shadowed) is only known by sampling.
+  // the 413 with verified suggestions.
   const matched = ifNoneMatch(opts.ifNoneMatch, etag);
   if (matched || opts.headOnly) {
     let fits: boolean;

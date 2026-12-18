@@ -432,16 +432,26 @@ so both answer identically by construction); apiVersion stays 1.
   logged. 413 carries `suggestion` / `bound` for `res` and `end` only.
 - **Values and ownership.** Straight from the series' slot arrays (already in
   the served datum), never interpolated, NaN is FILL. One instance per
-  (series, column run) on the series' own nodes. Inside a merged group the
-  first series with a value at (node, time) owns it ("has a value" = in range
-  with the loader's clamp slack and a non-null `waterLevelSeriesSample`);
-  lower series are FILL there. Computed once per range key from a lazy
+  (series, column run) on the series' own nodes. Inside a merged group only
+  CONTRIBUTING series shadow: a series contributes when it has a valued own
+  node in the box and window (the predicate that picks the group, same `res`
+  stride and window slots). Among them the first series with a value at
+  (node, time) owns it ("has a value" = in range with the loader's clamp slack
+  and a non-null `waterLevelSeriesSample`); lower series are FILL there. A
+  higher series that does not contribute (no node in a small harbour box, or
+  all NaN there) never blanks a lower one, so the first contributor is never
+  shadowed and a chosen group always yields values (no ownership-dependent
+  404 after the pre-check; 304 / HEAD agree with 200). Over budget the
+  predicate answers true, but that request is a 413 anyway; a retried `res`
+  suggestion is a new request with its own contributors. Computed once per range key from a lazy
   per-series cell mask (module `WeakMap`, freed with the data); only nodes in
   partially defined cells are re-sampled per step. An explicit source skips it.
 - **ETag and file name.** Weak `W/"s104-<hex>"` over the schema, plugin and
   writer versions, precision, budget, the chosen group, the order of the groups
-  and of its series, the normalised request and the `/coverage` ETag of every
-  contributing series (`waterLevelSourceEtag`, one function for both). It is
+  and of its series, the normalised request, the ids of the contributing series
+  and the `/coverage` ETag of every examined series (`waterLevelSourceEtag`,
+  one function for both): the chosen group plus the groups ranked before it,
+  because a changed file can turn a non-contributor into a contributor. It is
   built from `WaterLevelData.fileSigs` (size:mtime of every water-level file and
   separation grid as read at load), never the live disk. File name
   `S104_tidal-currents_grid_<datum>_<source>_<hash8>.h5`; a defaulted window is

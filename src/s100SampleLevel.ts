@@ -56,7 +56,7 @@ export interface S104SampleRequest {
   end: number;
   /** Keep every stride-th node of each series' grid from its index 0 (positive integer, default 1). */
   stride?: number;
-  /** The series to sample, in group order (the first has the highest priority). One datum group: never mix datums. */
+  /** The series to sample, in group order (the first has the highest priority). One datum group: never mix datums. Merged: only contributing series (a valued own node in the box and window), so they alone shadow. */
   series: readonly LevelSeries[];
   /** Instance `datasetId` of each series (`WaterLevelData.seriesIds`). */
   ids: ReadonlyMap<LevelSeries, string>;
@@ -301,8 +301,8 @@ function planAll(req: S104SampleRequest, opts: S104SampleOptions) {
 
 /**
  * Cheap plan-only check (no sampling, no writing): throws {@link S100RequestError} / {@link S100NoDataError} as the sampler
- * would, else says whether the planned values (nodes x in-window slots) fit the budget and step cap. Ownership-dependent
- * emptiness (every node shadowed, all land) is only known by sampling and is not checked.
+ * would, else says whether the planned values (nodes x in-window slots) fit the budget and step cap. Every series passed is a
+ * contributor (the route passes only those), so the first is never shadowed and a plan that passes here yields values.
  */
 export function precheckS104Grid(req: S104SampleRequest, opts: S104SampleOptions = {}): { fits: boolean } {
   const p = planAll(req, opts);

@@ -23,7 +23,14 @@ import { LevelSeries, WaterLevelData, levelSeriesInRange, waterLevelSeriesSample
 import { WATER_LEVEL_DATUM_VALIDATED, waterLevelSourceEtag, waterLevelSourcesOf } from '../dist/s100Coverage.js';
 import { generationStats } from '../dist/s100Generation.js';
 import { S100BudgetError, S100NoDataError, columnRuns, rowIndexes } from '../dist/s100Sample.js';
-import { levelCellMask, levelClaimedByHigher, levelWindowSlots, sampleS104Grid, type S104SampleRequest } from '../dist/s100SampleLevel.js';
+import {
+  levelCellMask,
+  levelClaimedByHigher,
+  levelHasValueInBoxWindow,
+  levelWindowSlots,
+  sampleS104Grid,
+  type S104SampleRequest,
+} from '../dist/s100SampleLevel.js';
 import { parseS104Query, s104Contributing, s104Etag, s104FileName } from '../dist/s100S104.js';
 import { NO_WATER_LEVEL_DATA, runS104 } from '../dist/s100S104Route.js';
 import { s111Stats } from '../dist/s100S111Route.js';
@@ -531,6 +538,12 @@ test('ownership parity: the cell-mask sampler gives the same owners as the naive
   const data = load(dir);
   const list = data.groups[0].series;
   assert.equal(list.length, 4);
+  // Only contributing series shadow (here all four have values in the box): the route passes exactly this list.
+  assert.deepEqual(
+    list.filter((s) => levelHasValueInBoxWindow(s, box(BOX), 1, T0, T0 + 7 * HOUR)),
+    list,
+    'the premise: every series contributes',
+  );
   const counters = { samples: 0, nodes: 0, values: 0, claimPasses: 0, recheckSamples: 0 };
   const out = await sampleS104Grid(sampleOf(data, { end: T0 + 7 * HOUR, series: list }), { counters });
   let owned = 0;
@@ -806,41 +819,90 @@ test('a queued job recomputes after a reload: the in-queue answer carries the NE
   await until(idle, 'the queue is idle');
 });
 
-test('contributors: a series ranked after the last valued one does not change the ETag; a higher series with only a slack-covered slot does', async () => {
+test('contributors: the ETag follows every examined series (a non-contributor can turn into one); the contributing list is exact', async () => {
   const files = (aValue: number, cValue: number): Record<string, EncodeField[]> => ({
-    // Rank = finest grid first: A, B, C. A has ONE slot, at 3 h: outside the 0..2 h window, but its single-slot slack covers it.
-    'A_wl_lat.grb2': levels([3], aValue, { n: 9, d: 0.05, la1: 52.9, lo1: 4.9 }),
+    // Rank = finest grid first: A, B, C. A has ONE slot, at 2 h (inside the 0..2 h window).
+    'A_wl_lat.grb2': levels([2], aValue, { n: 9, d: 0.05, la1: 52.9, lo1: 4.9 }),
     'B_wl_lat.grb2': levels([0, 1, 2], 2, { n: 5, d: 0.1 }),
     'C_wl_lat.grb2': levels([0, 1, 2], cValue, { n: 4, d: 0.2, la1: 52.8, lo1: 4.8 }),
   });
-  const mk = (a: number, c: number): { data: WaterLevelData; etag: string; ids: string[] } => {
-    const data = load(dataDirOf(files(a, c)));
-    const req = parseS104Query(toQuery(q(2)), T0) as any;
-    const cs = s104Contributing(data, req) as any;
-    return { data, etag: s104Etag(data, req, cs), ids: cs.series.map((s: LevelSeries) => data.seriesIds.get(s)) };
-  };
-  const base = mk(1, NaN); // C is all land: never valued
-  assert.deepEqual(base.ids, ['wl:A_wl_lat.grb2', 'wl:B_wl_lat.grb2']);
-  // Same files except C's content (mtime/size differ through the encoded values): C ranks after the last valued series.
+  const req = parseS104Query(toQuery(q(2)), T0) as any;
+  const idsOf = (data: WaterLevelData, cs: any): string[] => cs.series.map((s: LevelSeries) => data.seriesIds.get(s));
+  // C is all land: it does not contribute (and shadows nothing).
   const dirC = dataDirOf(files(1, NaN));
   const d1 = load(dirC);
-  const req = parseS104Query(toQuery(q(2)), T0) as any;
-  const e1 = s104Etag(d1, req, s104Contributing(d1, req) as any);
+  const c1 = s104Contributing(d1, req) as any;
+  assert.deepEqual(idsOf(d1, c1), ['wl:A_wl_lat.grb2', 'wl:B_wl_lat.grb2']);
+  assert.equal(c1.examined.length, 3, 'C took part in the decision');
+  const e1 = s104Etag(d1, req, c1);
+  // C's file changes (all land still): it could have become a contributor, so the ETag follows it.
   const wlC = path.join(dirC, 'waterlevel', 'C_wl_lat.grb2');
   fs.writeFileSync(wlC, encodeGrib2File(levels([0, 1, 2, 3], NaN, { n: 4, d: 0.2, la1: 52.8, lo1: 4.8 })));
   fs.utimesSync(wlC, new Date(Date.now() + 9000), new Date(Date.now() + 9000));
   const d2 = load(dirC);
   assert.notEqual(d2.fileSigs.get('C_wl_lat.grb2'), d1.fileSigs.get('C_wl_lat.grb2'), 'the premise: C changed on disk');
-  assert.equal(s104Etag(d2, req, s104Contributing(d2, req) as any), e1, 'C is no contributor: its file does not matter');
-  // A shadows B inside its slack, so a change of A changes the file.
+  assert.notEqual(s104Etag(d2, req, s104Contributing(d2, req) as any), e1, 'a changed non-contributor can flip: the ETag changes');
+  // ... and when C then really has values it contributes.
+  fs.writeFileSync(wlC, encodeGrib2File(levels([0, 1, 2], 7, { n: 4, d: 0.2, la1: 52.8, lo1: 4.8 })));
+  fs.utimesSync(wlC, new Date(Date.now() + 19000), new Date(Date.now() + 19000));
+  const d3 = load(dirC);
+  assert.deepEqual(idsOf(d3, s104Contributing(d3, req)), ['wl:A_wl_lat.grb2', 'wl:B_wl_lat.grb2', 'wl:C_wl_lat.grb2']);
+  // A contributes and shadows B, so a change of A changes the file.
   const dirA = dataDirOf(files(1, NaN));
   const a1 = load(dirA);
   const ea1 = s104Etag(a1, req, s104Contributing(a1, req) as any);
   const wlA = path.join(dirA, 'waterlevel', 'A_wl_lat.grb2');
-  fs.writeFileSync(wlA, encodeGrib2File(levels([3], 5, { n: 9, d: 0.05, la1: 52.9, lo1: 4.9 })));
+  fs.writeFileSync(wlA, encodeGrib2File(levels([2], 5, { n: 9, d: 0.05, la1: 52.9, lo1: 4.9 })));
   fs.utimesSync(wlA, new Date(Date.now() + 9000), new Date(Date.now() + 9000));
   const a2 = load(dirA);
   assert.notEqual(s104Etag(a2, req, s104Contributing(a2, req) as any), ea1, 'A contributes: its file changes the ETag');
+});
+
+test('a higher series without a node in a small box does not blank the lower one: values of the lower series, HEAD / 304 agree with the 200', async () => {
+  await useWriter('stub');
+  const SMALL = '5.05,53.05,5.15,53.15';
+  const dir = dataDirOf({
+    // H: direct (lat), COARSE, ranks first; its nodes (4.5 / 5.5 / 6.5 x 52.5 / 53.5 / 54.5) miss the box, its bilinear covers it.
+    'H_wl_lat.grb2': levels([0, 1, 2], 1, { n: 3, d: 1, la1: 52.5, lo1: 4.5 }),
+    // S: converted (native + separation grid), fine, ranks after H; one node (5.1, 53.1) lies in the box.
+    'B/B_wl_native.grb2': levels([0, 1, 2], 2),
+    [SEP]: levels([0], 0.5),
+  });
+  const data = load(dir);
+  assert.deepEqual(
+    data.groups[0].series.map((s) => data.seriesIds.get(s)),
+    ['wl:H_wl_lat.grb2', 'wl:B/B_wl_native.grb2'],
+    'the premise: H ranks first',
+  );
+  const req = parseS104Query(toQuery(q(2, '', SMALL)), T0) as any;
+  const c = s104Contributing(data, req) as any;
+  assert.deepEqual(
+    c.series.map((s: LevelSeries) => data.seriesIds.get(s)),
+    ['wl:B/B_wl_native.grb2'],
+    'H has no node in the box: not a contributor',
+  );
+  assert.equal(c.verticalDatum, data.groups[0].verticalDatum, 'the same datum group');
+  const out = await sampleS104Grid(
+    sampleOf(data, { box: box(SMALL), end: T0 + 2 * HOUR, series: c.series, verticalDatum: c.verticalDatum }),
+  );
+  assert.equal(out.instances.length, 1);
+  assert.equal(out.instances[0].datasetId, 'wl:B/B_wl_native.grb2');
+  assert.ok(out.values[0].heights.every((h) => Array.from(h).some((x) => Math.abs(x - 2.5) < 1e-6)));
+  // The whole route: 200, HEAD and If-None-Match agree.
+  const state = stateOf(dir);
+  const query = q(2, '', SMALL);
+  const head = await run(state, query, { headOnly: true });
+  assert.equal(head.kind, 'head');
+  const nm = await run(state, query, { ifNoneMatch: (head as any).etag });
+  assert.equal(nm.kind, 'notModified');
+  const file = await run(state, query);
+  assert.equal(file.kind, 'file');
+  if (file.kind !== 'file') return;
+  file.reader.destroy();
+  assert.equal(file.etag, (head as any).etag);
+  assert.equal(file.fileName, (head as any).fileName);
+  assert.equal(file.verticalDatum, c.verticalDatum);
+  await until(idle, 'the queue is idle');
 });
 
 // ── Writer ──

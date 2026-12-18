@@ -512,16 +512,16 @@ chunks(), bytes(), destroy()}`; the body is consumed ONCE (a second consume reje
 - `src/s100S104.ts` — the pure pieces of `/s104`: `parseS104Query` (bbox, start, end, res, source, layout `grid` only,
   `verticalDatum` non-negative integer; `step` / `depth` are a 400), `s104Contributing(data, req, isCurrentSource?)`
   (ONE function for the 304 / HEAD shortcut, the file name and the job: merged = first group of `waterLevelGroups` with a
-  value in the box AND window, or the `verticalDatum` group; series = the group's up to the last valued one; explicit =
+  value in the box AND window, or the `verticalDatum` group; series = exactly the group's CONTRIBUTING series (a valued own node in the box and window, the group-choice predicate; only they shadow, so a chosen group always yields values); explicit =
   400 unknown / current source / not eligible (exactly `notEligibleReason`) / datum mismatch, 404 no value),
   `s104Etag` (weak `W/"s104-<20 hex>"`: `S104_SCHEMA`, versions, precision, budget, step cap, group code, order of groups
-  and of the group's series, the request, `waterLevelSourceEtag` of every contributing series), `s104FileName`
+  and of the group's series, the request, the contributing ids, `waterLevelSourceEtag` of every EXAMINED series = the chosen group plus the groups ranked before it: a changed file can flip a non-contributor), `s104FileName`
   (`S104_tidal-currents_grid_<datum>_<source>_<hash8>.h5`, defaulted window left out), `s104Issued`.
 - `src/s100SampleLevel.ts` — `sampleS104Grid(req, opts)` -> `S104Data`, `precheckS104Grid`, `levelHasValueInBoxWindow`,
-  `levelCellMask`, `levelClaimedByHigher` (the naive ownership definition the tests compare with). Plans reuse
+  `levelCellMask`, `levelClaimedByHigher` (the naive ownership definition the tests compare with, applied to the contributing higher series). Plans reuse
   `columnRuns` / `rowIndexes` / `windowIndexes` and the budget helpers (`shapesFit`, `suggestBounds`, `verifySuggestion`)
   of `s100Sample.ts`, so `/s104` boxes, strides, windows and 413 suggestions mean what they mean for `/s111`. Values come
-  straight from the slot arrays. Ownership (merged only): the cell mask (bit 0 some corner defined in some slot, bit 1 all
+  straight from the slot arrays. Ownership (merged only, by contributing series only: the route passes just those): the cell mask (bit 0 some corner defined in some slot, bit 1 all
   corners in every slot) is a module-level `WeakMap` keyed by the `LevelSeries` (freed with the data, no other cache);
   claims per range key, partially defined cells re-checked per step with `waterLevelSeriesSample`.
   The same per-series cache holds a per-node "valued in any slot" byte array: `levelHasValueInBoxWindow` skips unvalued
