@@ -1088,9 +1088,8 @@ test(
     const onUnhandled = (e: unknown) => seen.push(e);
     process.on('unhandledRejection', onUnhandled);
     try {
-      hub.subscribe(async () => {
-        throw new Error('async boom');
-      });
+      // An async listener is not a `void` function: the hub must cope with the promise it returns.
+      hub.subscribe((() => Promise.reject(new Error('async boom'))) as unknown as (e: S100ChangeEvent) => void);
       await settle(1);
       r.write('b.grb2', A());
       r.stack = [entry('a'), entry('b')];
