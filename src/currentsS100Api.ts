@@ -239,9 +239,11 @@ export interface TidalCurrentsS100ApiV1 {
    * Subscribing is the only cost: with no listener the plugin computes nothing. Listeners survive stop/start of the
    * plugin; nothing fires while it is stopped; on each start (when a listener exists) `instance` changes, `seq` restarts
    * at 1 and one event with reasons ['restart'] lists everything current as `added`: resync from that.
-   * Consumer flow: subscribe, wait for `onReady` (in process) or `ready` (SSE), THEN read `/coverage`; on each event, revalidate the
-   * cached files whose box intersects a change `bbox` (keep one revalidation per file in flight, repeat it if another event
-   * for that box arrives meanwhile).
+   * Consumer flow: subscribe, wait for `onReady` (in process) or `ready` (SSE), THEN read `/coverage`; on each event, (a) re-read
+   * `/coverage` for every query box you hold that intersects a change `bbox` (this catches `added` datasets that intersect no
+   * cached file, and changes that landed during the first read), and (b) revalidate (If-None-Match) your cached files whose
+   * box intersects a change `bbox` (keep one request per box or file in flight, repeat it if another event for that box
+   * arrives meanwhile).
    * `opts.onReady` says when the baseline is held, with the `instance` and the last `seq`, as the SSE `ready` frame does.
    * The same events are served as SSE at `GET /plugins/signalk-tidal-currents/s100/events`.
    */

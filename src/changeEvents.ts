@@ -215,9 +215,14 @@ export function createChangeHub(state: ApiState, isRunning: () => boolean, opts:
       const mod = await load();
       if (myEpoch !== epoch) return;
       // The (async) water-level read first: a reload it reports is a new trigger, not part of this run.
-      // Triggers that arrived up to here are covered by the snapshot of THIS run (the level is read after them); one that
-      // arrives during the level read stays pending: a follow-up run reads the level again.
-      const early = [...pending].filter((r) => r !== 'reload');
+      // Triggers that arrived up to here are covered by the snapshot of THIS run (the level is read after them): MOVE them
+      // into the run's reasons now, so any trigger during the level read (the same reason too) stays pending and arms a
+      // follow-up run that reads the level again. A failed run puts them back (the catch below).
+      for (const r of [...pending]) {
+        if (r === 'reload') continue;
+        reasons.add(r);
+        pending.delete(r);
+      }
       const level = await mod.loadLevel(state);
       if (myEpoch !== epoch) return;
       reloadDuringRun = false;
@@ -230,11 +235,6 @@ export function createChangeHub(state: ApiState, isRunning: () => boolean, opts:
         next = mod.takeSnapshot(state, level);
       } finally {
         computing = false;
-      }
-      // The triggers that arrived while this run awaited the import are in the snapshot just taken: this run reports them.
-      for (const r of early) {
-        reasons.add(r);
-        pending.delete(r);
       }
       const triggered = reasons.size > 0; // before the run's own reload is added
       if (reloadDuringRun && reasons.size === 0) reasons.add('reload');

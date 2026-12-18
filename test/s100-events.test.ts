@@ -1798,3 +1798,56 @@ test(
     }
   }),
 );
+
+// ── Review round 5 ──
+
+test(
+  'events: a second trigger with the SAME reason during the level read is not deduped away: the follow-up run reports the removal',
+  withTimers(async () => {
+    const { r, put, holder, dataDir } = levelRig();
+    put('A_wl_lat.grb2', level(1));
+    let slow = false;
+    let releaseLevel: (() => void) | null = null;
+    r.state.waterLevel = {
+      get: async () => {
+        const d = await holder.get();
+        if (slow) await new Promise<void>((res) => (releaseLevel = res));
+        return d;
+      },
+      invalidate: () => holder.invalidate(),
+    };
+    let gateLoad = false;
+    let releaseLoad: (() => void) | null = null;
+    const hub = createChangeHub(r.state, () => true, {
+      load: async () => {
+        if (gateLoad) await new Promise<void>((res) => (releaseLoad = res));
+        return import('../dist/s100Events.js') as Promise<S100EventsModule>;
+      },
+      warn: () => {},
+    });
+    const got: S100ChangeEvent[] = [];
+    hub.subscribe((e) => got.push(e));
+    await settle(1); // baseline (holds the water-level entry)
+    gateLoad = true;
+    hub.notify('priority');
+    await settle(500); // the run waits for its import
+    hub.notify('delete'); // arrives during the import: covered by this run's snapshot
+    gateLoad = false;
+    slow = true;
+    (releaseLoad as unknown as () => void)();
+    await flush(); // now in the level read (old level)
+    fs.rmSync(path.join(dataDir, 'waterlevel'), { recursive: true });
+    holder.invalidate();
+    hub.notify('delete'); // the SAME reason, during the read
+    slow = false;
+    (releaseLevel as unknown as () => void)();
+    await flush();
+    await settle(500);
+    const last = got[got.length - 1];
+    assert.ok(last, 'an event reports the removal');
+    assert.deepEqual(
+      last.changes.filter((c) => c.quantity === 'waterLevel').map((c) => [c.change, c.etag]),
+      [['removed', null]],
+    );
+  }),
+);
