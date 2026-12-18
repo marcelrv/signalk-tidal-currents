@@ -799,7 +799,7 @@ export const NO_CURRENT_DATA = 'no current data loaded';
  * valued in ANY slot; otherwise the count at the first slot that has a valued node in the box (so a series is not
  * omitted because one slot is NaN there). 0 = nothing in the box.
  */
-function seriesNodesInBox(series: LevelSeries, box: BboxWrap): number {
+export function seriesNodesInBox(series: LevelSeries, box: BboxWrap): number {
   if (series.valuedMask) return gridValuedNodesInBox(series.grid, box, series.valuedMask);
   for (const slot of series.slots) {
     const n = gridValuedNodesInBox(series.grid, box, slot.values);

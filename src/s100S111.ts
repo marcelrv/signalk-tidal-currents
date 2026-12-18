@@ -68,7 +68,7 @@ const DATE_TIME = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2})(\.\d+)?)?
 const daysIn = (y: number, m: number): number =>
   m === 2 ? (y % 4 === 0 && (y % 100 !== 0 || y % 400 === 0) ? 29 : 28) : [4, 6, 9, 11].includes(m) ? 30 : 31;
 
-function parseTime(raw: string, name: string): number | S111QueryError {
+export function parseTime(raw: string, name: string): number | S111QueryError {
   const m = DATE_TIME.exec(raw);
   const msg = `${name} must be an ISO 8601 date-time with a time zone, such as 2026-01-01T00:00:00Z`;
   if (!m) return bad(msg);

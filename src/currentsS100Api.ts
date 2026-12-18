@@ -20,9 +20,10 @@
  *
  * `onChange(listener)` registers on the change hub (src/changeEvents.ts, core: a Set and `notify`; the diff code,
  * src/s100Events.ts, loads on the first debounced run, i.e. only once somebody listens).
+ * `s104(bbox, opts?)` is the same for the S-104 water-level file (`s104InProcess`, lazy import of src/s100S104Route.ts).
  *
  * Zero cost: this module imports NO S-100 runtime code (only the api.ts stubs,
- * whose dynamic imports run on the first `coverage()` / `s111()` call). Creating the
+ * whose dynamic imports run on the first `coverage()` / `s111()` / `s104()` call). Creating the
  * handle is one tiny frozen object. It is deliberately not named `s100*` so
  * the zero-cost test's "S-100 module" pattern does not match it: this file is
  * part of the always-loaded core, the S-100 code behind it is not.
@@ -34,7 +35,7 @@
 
 import type { Writable } from 'node:stream';
 
-import { ApiState, handleCoverage, s111InProcess } from './api.js';
+import { ApiState, handleCoverage, s104InProcess, s111InProcess } from './api.js';
 import { ChangeHub, S100ChangeEvent, createChangeHub } from './changeEvents.js';
 import { CURRENTS_API_PROVIDER_ID, CurrentsApiError, definedOnly, invoke } from './currentsApi.js';
 
@@ -199,6 +200,51 @@ export interface S100OnChangeOptions {
   onReady?(info: { instance: string; seq: number }): unknown;
 }
 
+/** Options of `tidalCurrentsS100.s104`: the query parameters of `GET /s104` (grid only, no `step` / `depth`), plus the request's `If-None-Match` and an abort signal. */
+export interface S104InProcessOptions {
+  start?: string;
+  end?: string;
+  /** `'merged'` (default) or a water-level source id from `coverage()`. */
+  source?: string;
+  /** S-100 vertical datum code (`coverage().files[].verticalDatum`): picks the datum group of a merged request. */
+  verticalDatum?: number;
+  res?: number;
+  /** An `If-None-Match` header value: a match resolves `{ notModified: true }` without generating a file. */
+  ifNoneMatch?: string;
+  signal?: AbortSignal;
+}
+
+/** The answer of `tidalCurrentsS100.s104`. */
+export type S104InProcessResult =
+  | { notModified: true; etag: string; fileName: string }
+  | {
+      notModified: false;
+      /** Weak: `W/"s104-..."`. Equal data is not byte-identical (HDF5 stamps one-second times). */
+      etag: string;
+      fileName: string;
+      /** Bytes of the file. */
+      size: number;
+      /** The requested selector ('merged' or a water-level source id). */
+      source: string;
+      layout: 'grid';
+      /** S-100 dataCodingFormat: 2 = regular grid. */
+      dataCodingFormat: 2;
+      /** S-100 vertical datum code of the file's values (23 = LAT, 12 = MLLW, 3 = MSL). */
+      verticalDatum: number;
+      /** Catalog name of that datum (`lat`, `mllw`, `msl`). */
+      servedDatum: string;
+      /** Always false for now: no datum is checked against tide-gauge data yet (router-data#56). */
+      datumValidated: false;
+      /** Writes the body to `w` (and ends it). Consumes the body. */
+      pipeTo(w: Writable): Promise<void>;
+      /** The body in <= 64 KB chunks: every chunk is a view on ONE reused buffer, valid only until the next one is requested. Consumes the body. */
+      chunks(): AsyncIterable<Uint8Array>;
+      /** The whole file in one exact-size array. Consumes the body. */
+      bytes(): Promise<Uint8Array>;
+      /** Releases the file unread (idempotent; a consumed body needs no call). */
+      destroy(): void;
+    };
+
 export interface TidalCurrentsS100ApiV1 {
   readonly apiVersion: 1;
   readonly providerId: string;
@@ -248,9 +294,23 @@ export interface TidalCurrentsS100ApiV1 {
    * The same events are served as SSE at `GET /plugins/signalk-tidal-currents/s100/events`.
    */
   onChange(listener: (event: S100ChangeEvent) => void, opts?: S100OnChangeOptions): () => void;
-  /** Declared for the contract, NOT on the object yet (types only), as is `s104` (8c). Consumers must feature-detect it.
-   * Same contract as `GET /s104` (no `step`, grid only): `start`, `end`, `source`, `layout: 'grid'`, `res`. */
-  s104?(bbox: S100Bbox, opts: { start?: string; end?: string; source?: string; layout?: 'grid'; res?: number }): Promise<unknown>;
+  /**
+   * The S-104 water-level file for a box: the same answer as `GET /plugins/signalk-tidal-currents/s104` (one core behind
+   * both). Options as the route's query parameters (docs/s100-openapi.json): `start` / `end` ISO 8601 date-time strings,
+   * `source` ('merged' or a water-level source id of `coverage()`), `verticalDatum` (an S-100 code of
+   * `coverage().files[]`: picks the datum group), `res` an integer node stride, `ifNoneMatch` an `If-None-Match` value
+   * (the ETag is weak, `W/"s104-..."`), `signal` to abandon the request. A file holds ONE vertical datum (never mixed);
+   * merged picks the highest-priority datum group (lat, mllw, msl) that has a value in the box and window.
+   *
+   * Resolves with `{ notModified: true, etag, fileName }` or the file: `etag`, `fileName`, `size`, `source`, `layout` ('grid'),
+   * `dataCodingFormat` (2), `verticalDatum` (S-100 code), `servedDatum` (name), `datumValidated` (false until the datums are
+   * checked against tide-gauge data) and a body consumed ONCE (`bytes()`, `pipeTo()`, `chunks()`, as `s111`).
+   *
+   * Rejects with `CurrentsApiError`: 400 (bad request, unknown / current / not eligible source), 404 (no water level in the
+   * box / window), 413 (over the budget: `suggestion` / `bound` for `res` and `end`), 501, 503 (plugin stopped, no water
+   * level loaded, or the generation queue is full: `retryAfterSec`), 500.
+   */
+  s104(bbox: S100Bbox, opts?: S104InProcessOptions): Promise<S104InProcessResult>;
 }
 
 /**
@@ -321,6 +381,14 @@ export function createS100Api(
         if (e instanceof CurrentsApiError || (e instanceof Error && e.name === 'AbortError')) throw e;
         console.warn(`[signalk-tidal-currents] s111() failed: ${e instanceof Error ? (e.stack ?? e.message) : String(e)}`);
         throw new CurrentsApiError(500, { error: 's111 unavailable' });
+      });
+    },
+    s104(bbox: S100Bbox, opts?: S104InProcessOptions) {
+      if (!isRunning()) return Promise.reject(new CurrentsApiError(503, { error: `${CURRENTS_API_PROVIDER_ID} is not running` }));
+      return s104InProcess(state, bbox, opts ?? {}, isRunning).catch((e: unknown) => {
+        if (e instanceof CurrentsApiError || (e instanceof Error && e.name === 'AbortError')) throw e;
+        console.warn(`[signalk-tidal-currents] s104() failed: ${e instanceof Error ? (e.stack ?? e.message) : String(e)}`);
+        throw new CurrentsApiError(500, { error: 's104 unavailable' });
       });
     },
   });

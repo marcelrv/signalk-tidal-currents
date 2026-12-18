@@ -266,6 +266,15 @@ function windowSlots(series: GridSeries, start: number, end: number, depth?: num
   const all = series.slots;
   const idx: number[] = [];
   for (let i = 0; i < all.length; i++) if (depth === undefined || depthKey(all[i].depth) === depth) idx.push(i);
+  return windowIndexes(all, idx, start, end);
+}
+
+/**
+ * The window rule on its own: of `idx` (indexes into `all`, ascending in time), those in [start, end] plus the bracketing
+ * ones (last at or before start, first at or after end) where the window overlaps them. Shared with the S-104 sampler,
+ * so a water-level series is windowed exactly like a current series.
+ */
+export function windowIndexes(all: readonly { time: number }[], idx: readonly number[], start: number, end: number): number[] {
   const n = idx.length;
   if (n === 0 || start > all[idx[n - 1]].time || end < all[idx[0]].time) return [];
   let lo = -1;
