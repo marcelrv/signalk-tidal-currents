@@ -19,7 +19,7 @@ import * as path from 'path';
 import { Client as FtpClient } from 'basic-ftp';
 
 import { CatalogClient } from './catalog.js';
-import { WATERLEVEL_DIR } from './waterLevelDatum.js';
+import { WATERLEVEL_DIR, WATER_LEVEL_FILE_TAGS } from './waterLevelDatum.js';
 import { CatalogFile, CatalogSource, CatalogSourceType, StaticCatalogFile, TemplateCatalogFile, isTemplateFile } from './catalogTypes.js';
 import { InstallManifest, InstallOrigin, ManifestInstall, readManifest, upsertInstall, writeManifestAtomic } from './manifest.js';
 
@@ -779,7 +779,14 @@ export function createDownloadEngine(opts: DownloadEngineOptions): DownloadEngin
         downloaded_at: new Date().toISOString(),
       };
       // The file name is what the sha256 status compares against (a source holds one hash per file).
-      if (wanted) install.filename = wanted.filename;
+      if (wanted) {
+        install.filename = wanted.filename;
+        // What the loader needs to apply the grid (8b); the catalog validator guarantees them on a separation file.
+        if (wanted.region_id !== undefined) install.regionId = wanted.region_id;
+        if (wanted.from_datum !== undefined) install.fromDatum = wanted.from_datum;
+        if (wanted.to_datum !== undefined) install.toDatum = wanted.to_datum;
+        if (wanted.datum_method !== undefined) install.datumMethod = wanted.datum_method;
+      }
       const manifest = readManifest(opts.manifestPath);
       const previousStatic = manifest.installs.find((i) => i.id === install.id);
       if (commitInstall(job, install, manifest, previousStatic, staged) && perFile && previousStatic) {
@@ -853,6 +860,20 @@ export function createDownloadEngine(opts: DownloadEngineOptions): DownloadEngin
     // the manifest's `files` entry, which must match listDataFilesRecursive's
     // forward-slash-joined keys (used to restrict per-dataset lookups to
     // this install's own files) on every platform, not just POSIX.
+    // A water-level file carries its datum in its name (router-data rule R1, `_wl_<tag>`), like a hand-dropped one, so the
+    // loader finds it offline and without the manifest. The catalog validator guarantees a known datum on a kept file.
+    let wlDatum: string | undefined;
+    let wlTag = '';
+    if (source.type === 'grib2-waterlevel') {
+      wlDatum = templateFile.vertical_datum ?? source.vertical_datum;
+      const tag =
+        wlDatum !== undefined && Object.prototype.hasOwnProperty.call(WATER_LEVEL_FILE_TAGS, wlDatum)
+          ? WATER_LEVEL_FILE_TAGS[wlDatum]
+          : undefined;
+      if (tag === undefined)
+        throw new Error(`water-level file "${templateFile.region_id}" has no known vertical_datum in source "${source.id}"`);
+      wlTag = `_wl_${tag}`;
+    }
     let regionDir = templateFile.region_id.replace(/[^A-Za-z0-9._-]+/g, '-');
     // `waterlevel/datum/` belongs to the separation grids: a region of that name must not share it.
     if (source.type === 'grib2-waterlevel' && regionDir.toLowerCase() === 'datum') regionDir = 'datum-region';
@@ -875,7 +896,7 @@ export function createDownloadEngine(opts: DownloadEngineOptions): DownloadEngin
           // A template without an hour placeholder expands to one URL: fetch it once.
           if (seenUrls.has(url)) continue;
           seenUrls.add(url);
-          const filename = `${source.id}_${regionTag}_${candidate.ymd}${candidate.hh}_f${pad3(hour)}${path.extname(new URL(url).pathname) || '.grb2'}`;
+          const filename = `${source.id}_${regionTag}${wlTag}_${candidate.ymd}${candidate.hh}_f${pad3(hour)}${path.extname(new URL(url).pathname) || '.grb2'}`;
           const relName = `${subdir}/${regionDir}/${filename}`;
           const target = prepareTarget(opts.dataDir, subdir, relName);
           // Same fix as the static-file branch above: `total` repeats on every
@@ -935,6 +956,11 @@ export function createDownloadEngine(opts: DownloadEngineOptions): DownloadEngin
     };
     if (source.type === 'grib2-waterlevel' && source.currents_source_id && templateFile.currents_region_id) {
       install.currentsLink = { sourceId: source.currents_source_id, regionId: templateFile.currents_region_id };
+    }
+    if (source.type === 'grib2-waterlevel') {
+      install.verticalDatum = wlDatum;
+      const method = templateFile.datum_method ?? source.datum_method;
+      if (method !== undefined) install.datumMethod = method;
     }
     const manifest = readManifest(opts.manifestPath);
     // Capture the install this one is about to replace (same id — same

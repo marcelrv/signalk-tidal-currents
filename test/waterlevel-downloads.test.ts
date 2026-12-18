@@ -75,6 +75,37 @@ test('a grib2-waterlevel template lands under waterlevel/<region>/, never under 
   });
 });
 
+test('water-level downloads carry the R1 datum tag in the file name and record verticalDatum/datumMethod in the manifest', async () => {
+  await withServer(async (baseUrl) => {
+    const { manifestPath, engine } = setup(baseUrl);
+    for (const [region, tag, datum, method] of [
+      ['A', 'lat', 'lat', 'official_grid'],
+      ['B', 'native', 'model_native', 'raw'],
+    ]) {
+      const done = await finish(engine, engine.start('cur-wl', { region_id: region }).id);
+      assert.equal(done.state, 'done', done.error);
+      const install = readManifest(manifestPath).installs.find((i) => i.regionId === region && i.type === 'grib2-waterlevel')!;
+      assert.ok(install.files.length > 0);
+      for (const f of install.files)
+        assert.match(path.basename(f), new RegExp(`^cur-wl_${region}_forecast_wl_${tag}_\\d{10}_f\\d{3}\\.grb2$`), f);
+      assert.equal(install.verticalDatum, datum);
+      assert.equal(install.datumMethod, method);
+    }
+  });
+});
+
+test('currents downloads keep their file names (no datum tag)', async () => {
+  await withServer(async (baseUrl) => {
+    const { manifestPath, engine } = setup(baseUrl);
+    const done = await finish(engine, engine.start('cur-grib', { region_id: 'A', type: 'forecast' }).id);
+    assert.equal(done.state, 'done', done.error);
+    const install = readManifest(manifestPath).installs[0];
+    for (const f of install.files) assert.match(path.basename(f), /^cur-grib_A_forecast_\d{10}_f\d{3}\.grb2$/, f);
+    assert.equal(install.verticalDatum, undefined);
+    assert.equal(install.fromDatum, undefined);
+  });
+});
+
 test('a datum-separation grid installs per file as <sourceId>:<filename> under waterlevel/datum/, with its filename recorded', async () => {
   const body = Buffer.from('grid');
   await withServer(async (baseUrl, hits) => {
@@ -91,6 +122,10 @@ test('a datum-separation grid installs per file as <sourceId>:<filename> under w
     assert.equal(install.id, 'sep-grids:B_native_to_lat.grb2');
     assert.equal(install.filename, 'B_native_to_lat.grb2');
     assert.equal(install.origin, 'dependency');
+    assert.deepEqual(
+      [install.regionId, install.fromDatum, install.toDatum, install.datumMethod],
+      ['B', 'model_native', 'lat', 'official_grid'],
+    );
     assert.deepEqual(install.files, [`waterlevel/datum/${separationDirName('sep-grids')}/B_native_to_lat.grb2`]);
     assert.equal(install.sha256, (sep.files[0] as any).sha256);
     assert.ok(fs.existsSync(path.join(root, install.files[0])));

@@ -58,6 +58,17 @@ export interface ManifestInstall {
   currentsLink?: { sourceId: string; regionId: string };
   /** Per-file static installs (a separation grid, id `${catalogSourceId}:${filename}`): the catalog file this install holds, which the sha256 status compares against. */
   filename?: string;
+  /**
+   * Water-level installs: the catalog `vertical_datum` and `datum_method` the files were installed with. The loader
+   * reads the datum from here first (the R1 tag in the file name is the offline fallback and encodes the datum only).
+   * Absent on installs made before 8b: their files carry no tag either, so they resolve as an unknown datum (not
+   * S-104 eligible) until the auto-update re-downloads them; nothing is backfilled from the catalog.
+   */
+  verticalDatum?: string;
+  datumMethod?: string;
+  /** Separation-grid installs: the datums the grid converts between (`level_to = level_from + separation`); `regionId` and `datumMethod` above are the grid's. */
+  fromDatum?: string;
+  toDatum?: string;
 }
 
 /** True for the two 1.1.0 types that live under `waterlevel/` and never take part in the currents stack. */
