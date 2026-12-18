@@ -517,9 +517,13 @@ test('the work is time-sliced: timers and immediates run during a big call, and 
     setImmediate(loop);
   };
   setImmediate(loop);
-  const sliced = await runS104Levels(st, pts, T(0), T(299), {}, () => true, { yieldMs: 0 });
-  spin = false;
-  clearInterval(timer);
+  let sliced: Awaited<ReturnType<typeof runS104Levels>>;
+  try {
+    sliced = await runS104Levels(st, pts, T(0), T(299), {}, () => true, { yieldMs: 0 });
+  } finally {
+    spin = false;
+    clearInterval(timer);
+  }
   assert.equal(sliced.points.length, 400);
   assert.equal(sliced.points[0].times.length, 300);
   assert.ok(immediates > 50, `immediates ran during the call (${immediates})`);
@@ -634,4 +638,14 @@ test('a stop, a restart or an abort DURING the time-sliced computation is a 503 
   const p3 = runS104Levels(st3, pts, T(0), T(199), { signal: ac.signal }, () => true, tune);
   setImmediate(() => ac.abort());
   await assert.rejects(p3, (e: Error) => e.name === 'AbortError' && !(e instanceof CurrentsApiError));
+});
+
+test('a restart while the lazy import is pending is a 503, not an answer from the new lifecycle', async () => {
+  const dir = mixedDir();
+  const st = stateOf(dir);
+  const api = apiOf(st);
+  const p = api.s104Levels([IN_BOX], T(0), T(1));
+  st.waterLevel = createWaterLevelHolder(dir, ''); // before the dynamic import has resolved
+  assert.equal((await rejects(p)).status, 503);
+  assert.notEqual((await api.s104Levels([IN_BOX], T(0), T(1))).points[0].source, null);
 });

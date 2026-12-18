@@ -607,8 +607,11 @@ export async function s104LevelsInProcess(
   opts: S104LevelsOptions,
   stillRunning?: () => boolean,
 ): Promise<S104LevelsResult> {
+  // The lifecycle is the one the call arrived in: a stop/restart while the import is pending answers 503, not new-lifecycle data.
+  const holder = state.waterLevel;
+  const running = (): boolean => state.waterLevel === holder && (stillRunning === undefined || stillRunning());
   const { runS104Levels } = await import('./s100S104Levels.js');
-  return runS104Levels(state, points, start, end, opts, stillRunning);
+  return runS104Levels(state, points, start, end, opts, running);
 }
 
 /**
