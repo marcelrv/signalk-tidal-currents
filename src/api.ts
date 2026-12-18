@@ -121,8 +121,9 @@ export interface ApiState {
   waterLevel?: WaterLevelHolder | null;
   /**
    * Brings the loaders up to date with the disk NOW (legacy harmonic pair, GRIB, UTCEF; reloads only what changed). Set by
-   * the plugin; read by the S-100 change events before each snapshot, whose ETags come from live file stats, so the data
-   * they describe must be the data being served.
+   * the plugin; read by the S-100 change events before each snapshot, whose current ETags come from live file stats, so the data
+   * they describe must be the data being served. (Water level is refreshed by the snapshot itself: `holder.refresh()`; its
+   * ETags hash the load signatures.)
    */
   refreshSources?: () => void;
 }

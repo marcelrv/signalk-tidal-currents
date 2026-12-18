@@ -459,7 +459,8 @@ function pluginConstructor(app: any) {
         updateStatus();
       };
       // S-100 change events: before each snapshot (only when somebody listens) the loaders are brought up to date with the
-      // disk, since the snapshot's ETags come from live file stats while the loaders re-stat at most once a minute.
+      // disk, since the snapshot's current ETags come from live file stats while the loaders re-stat at most once a minute
+      // (water level: the snapshot refreshes the holder itself, and its ETags hash the load signatures).
       // Note: a broken harmonic pair, or a GRIB/UTCEF directory with an unstable file (pendingRetry), is re-parsed on each run
       // while somebody listens (a run is at most one per debounce window and only after a trigger); accepted.
       state.refreshSources = () => {
