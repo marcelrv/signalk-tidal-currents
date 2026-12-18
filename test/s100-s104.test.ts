@@ -229,7 +229,7 @@ async function get(base: string, p: string, headers: http.OutgoingHttpHeaders = 
   return got;
 }
 
-const FILE_NAME = /^S104_tidal-currents_grid_[a-z0-9-]+_[a-z0-9-]+_[0-9a-f]{8}\.h5$/;
+const FILE_NAME = /^104TCSK_GRID(_[A-Z0-9]+)+_[0-9A-F]{8}\.h5$/;
 const WEAK_ETAG = /^W\/"s104-[0-9a-f]{20}"$/;
 
 // ── Query parsing ──
@@ -304,13 +304,13 @@ test('merged picks the highest-priority datum group (lat over a finer msl grid);
   if (merged.kind !== 'file') return;
   assert.equal(merged.verticalDatum, 23);
   assert.equal(merged.servedDatum, 'lat');
-  assert.match(merged.fileName, /^S104_tidal-currents_grid_lat_merged_[0-9a-f]{8}\.h5$/);
+  assert.match(merged.fileName, /^104TCSK_GRID_LAT_MERGED_[0-9A-F]{8}\.h5$/);
   assert.equal(merged.datumValidated, WATER_LEVEL_DATUM_VALIDATED);
   merged.reader.destroy();
 
   const msl = await run(state, q(3, 'verticalDatum=3'));
   assert.equal(msl.kind === 'file' && msl.verticalDatum, 3);
-  assert.match((msl as any).fileName, /_msl_merged_/);
+  assert.match((msl as any).fileName, /_MSL_MERGED_/);
   if (msl.kind === 'file') msl.reader.destroy();
   // mllw has no value in the box.
   const mllw = errOf(await run(state, q(3, 'verticalDatum=12')));
@@ -357,7 +357,7 @@ test('explicit source: unknown, current-source id, not eligible and datum mismat
   const state = stateOf(dir, { grib });
   const ok = await run(state, q(3, 'source=wl:A_wl_lat.grb2'));
   assert.equal(ok.kind === 'file' && ok.source, 'wl:A_wl_lat.grb2');
-  assert.match((ok as any).fileName, /^S104_tidal-currents_grid_lat_wl-a-wl-lat-grb2_[0-9a-f]{8}\.h5$/);
+  assert.match((ok as any).fileName, /^104TCSK_GRID_LAT_WL_A_WL_LAT_GRB2_[0-9A-F]{8}\.h5$/);
   if (ok.kind === 'file') ok.reader.destroy();
   const same = await run(state, q(3, 'source=wl:A_wl_lat.grb2&verticalDatum=23'));
   assert.equal(same.kind, 'file', 'a matching datum is fine');
@@ -753,7 +753,7 @@ test('304 and HEAD answer without generating, with the same ETag and file name a
     const cd = String(first.headers['content-disposition']);
     const name = /^attachment; filename="([^"]+)"$/.exec(cd)![1];
     assert.match(name, FILE_NAME);
-    assert.match(name, /_lat_merged_/);
+    assert.match(name, /_LAT_MERGED_/);
     const before = generationStats();
     for (const header of [etag, etag.replace(/^W\//, ''), `"nope", ${etag}`, '*']) {
       const r = await get(srv.base, `/s104?${q(3)}`, { 'If-None-Match': header });
@@ -800,8 +800,10 @@ test('file name: stable without an explicit window, distinct per box, source, ve
     name({ end: iso(T0 + HOUR) }),
   ];
   assert.equal(new Set([base, ...others]).size, 7);
-  assert.match(name({}, 'msl'), /_msl_merged_/);
-  assert.match(name({ source: 'wl:Some File/X.grb2' }), /_wl-some-file-x-grb2_/);
+  assert.match(name({}, 'msl'), /_MSL_MERGED_/);
+  assert.notEqual(name({}, 'msl'), base, 'distinct per served datum');
+  assert.match(name({ source: 'wl:Some File/X.grb2' }), /^104TCSK_GRID_LAT_WL_SOME_FILE_X_GRB2_[0-9A-F]{8}\.h5$/);
+  assert.match(name({}, ' Chart datum (local) '), /^104TCSK_GRID_CHART_DATUM_LOCAL_MERGED_/);
 });
 
 test('ETag: changes when a water-level file or a separation grid changes (load signatures); agrees with the /coverage source ETags', async () => {

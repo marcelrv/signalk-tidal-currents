@@ -311,7 +311,7 @@ test('s111FileName: stable for defaulted windows, distinct for explicit ones, gr
     return s111FileName(r, contrib(state, r).depths);
   };
   const base = name({});
-  assert.match(base, /^S111_tidal-currents_grid_dauto_merged_[0-9a-f]{8}\.h5$/, 'two depths are candidates');
+  assert.match(base, /^111TCSK_GRID_DAUTO_MERGED_[0-9A-F]{8}\.h5$/, 'two depths are candidates');
   assert.equal(name({}, NOW + 7 * HOUR), base, 'defaulted window: same name across hours');
   assert.equal(name({ end: '2026-01-20T00:00:00Z' }, NOW), name({ end: '2026-01-20T00:00:00Z' }, NOW + 7 * HOUR), 'a given end is stable');
   const w1 = name({ start: '2026-01-10T00:00:00Z' });
@@ -320,24 +320,26 @@ test('s111FileName: stable for defaulted windows, distinct for explicit ones, gr
   assert.notEqual(name({ start: '2026-01-11T00:00:00Z' }), w1);
 
   const groups = [name({ depth: '0' }), name({ depth: '10' }), name({ layout: 'stations' }), name({ depth: '2.5' })];
-  assert.match(groups[0], /_grid_surface_/);
-  assert.match(groups[1], /_grid_d10_/);
-  assert.match(groups[2], /_stations_surface_merged_/);
-  assert.match(groups[3], /_grid_d2\.5_/);
+  assert.match(groups[0], /_GRID_SURFACE_/);
+  assert.match(groups[1], /_GRID_D10_/);
+  assert.match(groups[2], /_STATIONS_SURFACE_MERGED_/);
+  assert.match(groups[3], /_GRID_D2P5_/);
   assert.equal(new Set([base, ...groups]).size, 5, 'the files[] groups of one box have distinct names');
   assert.notEqual(name({ source: 'A' }), name({ source: 'D' }));
   assert.notEqual(name({ res: '2' }), base);
+  assert.notEqual(name({ layout: 'stations', step: 'PT1H' }), groups[2], 'distinct per step');
   assert.notEqual(name({ bbox: '4.5,52.5,5.9,54' }), base);
 
   // One candidate depth: its slug; the name does not need the depth parameter.
   const only = stateOf({ grib: { 'd.grb2': atDepth(A(), 10) }, stack: [{ id: 'D', type: 'grib2', files: ['d.grb2'] }] }).state;
   const r = parsed({ bbox: W });
-  assert.match(s111FileName(r, contrib(only, r).depths), /_grid_d10_merged_/);
+  assert.match(s111FileName(r, contrib(only, r).depths), /_GRID_D10_MERGED_/);
 
   const weird = parsed({ bbox: W, source: '  Grib:Sub/Dir/ÄÖ file (v2).grb2 ' + 'x'.repeat(80) });
   const n = s111FileName(weird, []);
-  assert.match(n, /^S111_tidal-currents_grid_surface_[a-z0-9-]{1,40}_[0-9a-f]{8}\.h5$/);
-  assert.ok(!/--|-_/.test(n));
+  assert.match(n, /^111TCSK_GRID_SURFACE_[A-Z0-9_]{1,40}_[0-9A-F]{8}\.h5$/);
+  // S-100 dataset naming: product number, producer code, then only upper case A-Z 0-9 and single underscores.
+  for (const f of [base, ...groups, n]) assert.match(f, /^111TCSK(_[A-Z0-9]+)+\.h5$/, f);
 });
 
 // ── If-None-Match ──

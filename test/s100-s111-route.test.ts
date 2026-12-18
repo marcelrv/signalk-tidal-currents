@@ -238,7 +238,7 @@ async function assertFileEquals(bytes: Uint8Array, data: S111Data, what: string)
 }
 const countNaN = (d: S111Data): number => d.values.reduce((a, v) => a + v.speeds.reduce((b, s) => b + s.filter(Number.isNaN).length, 0), 0);
 
-const FILE_NAME = /^S111_tidal-currents_(grid|stations)_[a-z0-9.-]+_[a-z0-9-]+_[0-9a-f]{8}\.h5$/;
+const FILE_NAME = /^111TCSK_(GRID|STATIONS)_(SURFACE|DAUTO|D[0-9P]+)_[A-Z0-9_]+_[0-9A-F]{8}\.h5$/;
 const WEAK_ETAG = /^W\/"s111-[0-9a-f]{20}"$/;
 
 // ── 200: the file ──
@@ -256,7 +256,7 @@ test('200 grid: headers, and the file holds the sampler values (FILL on land)', 
     assert.equal(r.headers['cache-control'], 'no-cache, no-transform');
     const cd = /^attachment; filename="([^"]+)"$/.exec(String(r.headers['content-disposition']));
     assert.ok(cd && FILE_NAME.test(cd[1]), String(r.headers['content-disposition']));
-    assert.ok(cd[1].includes('_grid_'));
+    assert.ok(cd[1].includes('_GRID_'));
 
     const box = parseBboxWrap(BOX);
     assert.ok(!('error' in box));
@@ -280,7 +280,7 @@ test('200 stations: headers and the file holds the sampler values', { skip: skip
     assert.equal(r.headers['content-type'], 'application/x-hdf5');
     assert.equal(Number(r.headers['content-length']), r.body.length);
     assert.match(String(r.headers.etag), WEAK_ETAG);
-    assert.match(String(r.headers['content-disposition']), /filename="S111_tidal-currents_stations_surface_merged_[0-9a-f]{8}\.h5"/);
+    assert.match(String(r.headers['content-disposition']), /filename="111TCSK_STATIONS_SURFACE_MERGED_[0-9A-F]{8}\.h5"/);
     const box = parseBboxWrap(BOX);
     const expected = await sampleS111Stations(state, { box: box as any, start: T0, end: T0 + 3 * HOUR, stepMs: HOUR });
     assert.ok((await assertFileEquals(r.body, expected, 'stations')) >= 3 * 4);
@@ -796,7 +796,7 @@ test('HEAD answers the 200 headers after the ETag step and generates nothing', a
     assert.equal(head?.status, 200);
     assert.match(String(head!.headers.etag), WEAK_ETAG);
     assert.equal(head!.headers['content-type'], 'application/x-hdf5');
-    assert.match(String(head!.headers['content-disposition']), /^attachment; filename="S111_/);
+    assert.match(String(head!.headers['content-disposition']), /^attachment; filename="111TCSK_/);
     assert.equal(head!.headers['cache-control'], 'no-cache, no-transform');
     assert.equal(head!.headers['content-length'], undefined);
     assert.equal(head!.body.length, 0);

@@ -6,6 +6,10 @@
 
 - In-process `s104Levels()`: water levels at points as JSON, no file (#35).
 
+### Changed
+
+- `/s111` and `/s104` file names now follow S-100 dataset naming (`111TCSK_…`, `104TCSK_…`).
+
 ## 0.6.3 — 2026-12-03
 
 ### Added

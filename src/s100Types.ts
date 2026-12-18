@@ -150,6 +150,22 @@ export interface S104Data {
  */
 export const S100_MAX_STEPS = 20_000;
 
+/**
+ * S-100 producer code of the files this plugin writes: the 4 characters after the product number in a dataset file
+ * name (`111TCSK_…`, `104TCSK_…`), per S-100 Part 17-4.3.
+ */
+export const S100_PRODUCER_CODE = 'TCSK';
+
+/**
+ * A slug for an S-100 dataset file name: upper case `A-Z 0-9`, other runs become one `_`, no leading or trailing `_`
+ * (the characters the S-100WG harmonised naming allows after the producer code).
+ */
+export const s100NameSlug = (s: string): string =>
+  s
+    .toUpperCase()
+    .replace(/[^A-Z0-9]+/g, '_')
+    .replace(/^_+|_+$/g, '');
+
 /** Writer options with the defaults from docs/s100-design.md. */
 export const S111_PRECISION = { speed: 0.01, direction: 1 } as const;
 export const S104_PRECISION = 0.01;

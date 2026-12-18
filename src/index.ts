@@ -1007,7 +1007,7 @@ const s100OpenApi = {
               },
               'Content-Disposition': {
                 description:
-                  '`attachment; filename="S111_tidal-currents_<grid|stations>_<depth>_<source>_<hash>.h5"`. The name is DISTINCT per layout, depth, source, box, res / step and an EXPLICIT window, ' +
+                  '`attachment; filename="111TCSK_<GRID|STATIONS>_<depth>_<SOURCE>_<HASH>.h5"`, S-100 dataset naming (product number, producer code `TCSK`, then upper case `A-Z 0-9 _`; depth is `SURFACE`, `DAUTO` or `D<metres>` with `P` for the decimal point). The name is DISTINCT per layout, depth, source, box, res / step and an EXPLICIT window, ' +
                   'so the files of one /coverage `files[]` split never share a name (the charts provider keys datasets by file name). ' +
                   'A defaulted `start` or `end` is left out of the name, so it stays the same from hour to hour and the provider replaces the dataset. ' +
                   'The 304 and the 200 carry the same name; the in-process answer carries it as `fileName`.',
@@ -1150,7 +1150,7 @@ const s100OpenApi = {
               },
               'Content-Disposition': {
                 description:
-                  '`attachment; filename="S104_tidal-currents_grid_<datum>_<source>_<hash>.h5"`. The name is DISTINCT per served datum, source, box, `verticalDatum`, `res` and an EXPLICIT window; a defaulted `start` or `end` is left out, so it is stable from hour to hour. ' +
+                  '`attachment; filename="104TCSK_GRID_<DATUM>_<SOURCE>_<HASH>.h5"`, S-100 dataset naming (product number, producer code `TCSK`, then upper case `A-Z 0-9 _`). The name is DISTINCT per served datum, source, box, `verticalDatum`, `res` and an EXPLICIT window; a defaulted `start` or `end` is left out, so it is stable from hour to hour. ' +
                   'The 304 and the 200 carry the same name; the in-process answer carries it as `fileName`.',
                 schema: { type: 'string' },
               },
