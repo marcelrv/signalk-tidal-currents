@@ -126,9 +126,13 @@ function runSync<T>(gen: Build<T>): T {
   }
 }
 
+/** An ineligible series is loaded compact: its slots hold empty value arrays and nothing is ever sampled from it. */
+const hasValues = (series: LevelSeries): boolean => series.slots.some((s) => s.values.length > 0);
+
 function* buildValued(series: LevelSeries): Build<Uint8Array> {
   const cache = cacheOf(series);
   if (cache.valued) return cache.valued;
+  if (!hasValues(series)) return new Uint8Array(0); // not cached: nothing to keep
   const n = series.grid.ni * series.grid.nj;
   const valued = new Uint8Array(n);
   for (const slot of series.slots) {
@@ -189,6 +193,7 @@ export async function prepareLevelSeries(
 ): Promise<void> {
   for (const s of list) {
     if (signal?.aborted) throw abortError();
+    if (!hasValues(s)) continue;
     const gen = buildValued(s);
     for (;;) {
       const r = gen.next();

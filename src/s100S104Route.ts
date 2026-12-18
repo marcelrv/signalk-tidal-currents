@@ -124,7 +124,11 @@ async function generate(
   const level = await loadLevel(state);
   if (signal.aborted) throw abortError();
   if (isRunning && !isRunning()) throw new S100Reject(503, notRunningBody());
-  await prepareLevelSeries(level.series, undefined, signal);
+  await prepareLevelSeries(
+    level.groups.flatMap((g) => g.series),
+    undefined,
+    signal,
+  );
   if (signal.aborted) throw abortError();
   if (isRunning && !isRunning()) throw new S100Reject(503, notRunningBody());
   // One synchronous block: what contributes, and the ETag that names exactly this data.
@@ -194,7 +198,11 @@ export async function runS104(state: ApiState, query: Record<string, unknown>, o
     level = await loadLevel(state);
     if (opts.signal?.aborted) throw abortError();
     if (stopped()) return notRunning();
-    await prepareLevelSeries(level.series, undefined, opts.signal); // the per-node value flags, built off the synchronous block below
+    await prepareLevelSeries(
+      level.groups.flatMap((g) => g.series),
+      undefined,
+      opts.signal,
+    ); // the per-node value flags, built off the synchronous block below
     if (opts.signal?.aborted) throw abortError();
     if (stopped()) return notRunning();
     const found = s104Contributing(level, req, currentSourceCheck(state, req));

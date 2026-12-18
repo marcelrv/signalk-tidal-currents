@@ -605,6 +605,54 @@ test('ownership parity: the cell-mask sampler gives the same owners as the naive
   );
 });
 
+test('ownership parity near the antimeridian: a 0..360 higher grid, a lower grid on the -180 side, and a disjoint higher grid', async () => {
+  const rand = rng(11);
+  const noisy =
+    (n: number, base: number): ((h: number) => number[]) =>
+    (h) =>
+      Array.from({ length: n * n }, (_, k) => (rand() < 0.2 ? NaN : base + 0.001 * k + 0.01 * h));
+  const dir = dataDirOf({
+    // Finest first: a grid far outside the box (disjoint from the plan), then H (lon 179..183, i.e. crossing 180), then L (-180..-175).
+    'A_wl_lat.grb2': levels([0, 1, 2, 3], 9, { n: 5, d: 0.5, la1: 40, lo1: 30 }),
+    'B_wl_lat.grb2': levels([0, 1, 2, 3], noisy(5, 1), { n: 5, d: 1, la1: 10, lo1: 179 }),
+    'C_wl_lat.grb2': levels([0, 1, 2, 3], noisy(6, 2), { n: 6, d: 1.0000001, la1: 9, lo1: -180 }),
+  });
+  const data = load(dir);
+  const list = data.groups[0].series;
+  assert.equal(list.length, 3);
+  const bx = box('177,10,-177,13');
+  const out = await sampleS104Grid(sampleOf(data, { box: bx, end: T0 + 3 * HOUR, series: list }));
+  const wrap = (x: number): number => ((x % 360) + 360) % 360;
+  let owned = 0;
+  let shadowed = 0;
+  for (const [k, series] of list.entries()) {
+    const inst = out.instances.find((i) => i.datasetId === data.seriesIds.get(series));
+    const higher = list.slice(0, k);
+    const g = series.grid;
+    if (k === 0) assert.ok(!inst, 'the disjoint grid contributes nothing');
+    if (!inst) continue;
+    inst.times.forEach((t, ti) => {
+      const slot = series.slots.find((x) => x.time === t)!;
+      for (let r = 0; r < inst.grid.rows; r++)
+        for (let c = 0; c < inst.grid.columns; c++) {
+          const lat = inst.grid.origin[1] + r * inst.grid.spacing[1];
+          const lon = inst.grid.origin[0] + c * inst.grid.spacing[0];
+          const si = Math.round((lat - g.lat0) / g.dj);
+          const ci = Math.round(wrap(lon - g.lon0) / g.di);
+          const own = slot.values[si * g.ni + ci];
+          const claimed = levelClaimedByHigher(higher, lat, lon, t);
+          const got: number = out.values[out.instances.indexOf(inst)].heights[ti][r * inst.grid.columns + c];
+          const want = claimed ? NaN : own;
+          if (Number.isNaN(want)) assert.ok(Number.isNaN(got), `${data.seriesIds.get(series)} t=${ti} node ${r},${c} must be FILL`);
+          else assert.equal(got, want, `${data.seriesIds.get(series)} t=${ti} node ${r},${c}`);
+          if (!Number.isNaN(want)) owned++;
+          else if (claimed && !Number.isNaN(own)) shadowed++;
+        }
+    });
+  }
+  assert.ok(owned > 20 && shadowed > 5, `the premise: ${owned} owned, ${shadowed} shadowed`);
+});
+
 // ── Geometry ──
 
 test('a box crossing +-180 gives one instance per side, longitudes in -180..180', async () => {

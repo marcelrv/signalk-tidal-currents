@@ -1135,8 +1135,8 @@ const s100OpenApi = {
               ETag: {
                 description:
                   'WEAK ETag `W/"s104-<hex>"` (HDF5 stamps 1-second times, so equal data is not byte-identical). It covers the plugin and writer (`@dirkwa/s-100`) versions, the chosen datum group, ' +
-                  'the order of the groups and of the series in it, the `/coverage` ETag of every contributing source (so the size and mtime of its water-level files and separation grid as the loader read them) ' +
-                  'and the normalised query. Changes right after a download or delete. `If-None-Match` is compared weakly.',
+                  'the order of the groups and of the series in it, the `/coverage` ETag of every EXAMINED series (the chosen datum group plus the groups ranked before it: so the size and mtime of their water-level files and separation grid as the loader read them) ' +
+                  'and the normalised query. Changes when the water-level data reloads (file signatures taken at load time): a folder change is seen at the next check, at most every 60 s, or at once after a download or delete through the plugin. `If-None-Match` is compared weakly.',
                 schema: { type: 'string' },
               },
               'Content-Disposition': {
