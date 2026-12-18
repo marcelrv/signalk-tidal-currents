@@ -194,9 +194,9 @@ export interface S100OnChangeOptions {
    * Called once the plugin holds its baseline (at once when it already does), with the `instance` and the `seq` of the last
    * event emitted so far: an event with a higher `seq` (same `instance`) is newer than anything you read after this call.
    * The same moment as the `ready` frame of `GET /s100/events`. Called asynchronously, also across a plugin stop/start (it
-   * fires at the next held baseline, with the new `instance`); an exception it throws is logged.
+   * fires at the next held baseline, with the new `instance`); an exception it throws, or a rejection of the promise it returns, is logged.
    */
-  onReady?(info: { instance: string; seq: number }): void;
+  onReady?(info: { instance: string; seq: number }): unknown;
 }
 
 export interface TidalCurrentsS100ApiV1 {
@@ -280,26 +280,34 @@ export function createS100Api(
       const unsubscribe = hub.subscribe(listener);
       const onReady = opts?.onReady;
       let off = false;
-      // Never inside this call (a throwing callback must not leak the listener), and kept across a stop/start.
-      const unReady =
-        typeof onReady === 'function'
-          ? hub.onBaseline(
-              () => {
-                const info = { instance: hub.instance, seq: hub.seq };
-                queueMicrotask(() => {
-                  if (off) return;
-                  try {
-                    onReady(info);
-                  } catch (e) {
-                    console.warn(
-                      `[${CURRENTS_API_PROVIDER_ID}] an onChange onReady callback threw: ${e instanceof Error ? e.message : String(e)}`,
-                    );
-                  }
-                });
-              },
-              { keep: true },
-            )
-          : null;
+      const warn = (e: unknown) =>
+        console.warn(`[${CURRENTS_API_PROVIDER_ID}] an onChange onReady callback failed: ${e instanceof Error ? e.message : String(e)}`);
+      // Never inside this call (a throwing callback must not leak the listener), and kept across a stop/start. Delivery is bound
+      // to the baseline it reports: if the plugin stopped or restarted before the microtask ran, wait for the next baseline.
+      let unReady: (() => void) | null = null;
+      const waitReady = (): void => {
+        if (typeof onReady !== 'function') return;
+        unReady = hub.onBaseline(
+          () => {
+            const info = { instance: hub.instance, seq: hub.seq };
+            queueMicrotask(() => {
+              if (off) return;
+              if (!isRunning() || hub.instance !== info.instance) {
+                waitReady();
+                return;
+              }
+              try {
+                const r: unknown = onReady(info);
+                if (r && typeof (r as PromiseLike<unknown>).then === 'function') Promise.resolve(r).catch(warn);
+              } catch (e) {
+                warn(e);
+              }
+            });
+          },
+          { keep: true },
+        );
+      };
+      waitReady();
       return () => {
         off = true;
         unReady?.();

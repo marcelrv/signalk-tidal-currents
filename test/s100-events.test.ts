@@ -1790,12 +1790,63 @@ test(
       });
       assert.equal(r.hub.stats.listeners, 2);
       await flush();
-      assert.equal(warn.mock.calls.filter((c) => /onReady callback threw/.test(String(c.arguments[0]))).length, 1);
+      assert.equal(warn.mock.calls.filter((c) => /onReady callback failed/.test(String(c.arguments[0]))).length, 1);
       un!();
       assert.equal(r.hub.stats.listeners, 1);
     } finally {
       warn.mock.restore();
     }
+  }),
+);
+
+// ── PR #37 review ──
+
+test(
+  'events: an async onReady that rejects is logged, not an unhandled rejection',
+  withTimers(async () => {
+    const r = rig({ 'a.grb2': A() }, [entry('a')]);
+    const api = createS100Api(r.state, () => true, r.hub);
+    await listen(r);
+    const warn = mock.method(console, 'warn', () => {});
+    const unhandled: unknown[] = [];
+    const onUnhandled = (e: unknown) => unhandled.push(e);
+    process.on('unhandledRejection', onUnhandled);
+    try {
+      const un = api.onChange(() => {}, {
+        onReady: async () => {
+          throw new Error('async ready boom');
+        },
+      });
+      await flush();
+      await flush();
+      assert.equal(warn.mock.calls.filter((c) => /onReady callback failed: async ready boom/.test(String(c.arguments[0]))).length, 1);
+      assert.deepEqual(unhandled, []);
+      un();
+    } finally {
+      process.off('unhandledRejection', onUnhandled);
+      warn.mock.restore();
+    }
+  }),
+);
+
+test(
+  'events: onReady queued for a baseline that a stop discards before delivery waits for the next start',
+  withTimers(async () => {
+    const r = rig({ 'a.grb2': A() }, [entry('a')]);
+    const api = createS100Api(r.state, () => r.running.value, r.hub);
+    await listen(r); // baseline held: onReady is queued as a microtask
+    const ready: Array<{ instance: string; seq: number }> = [];
+    api.onChange(() => {}, { onReady: (i) => ready.push(i) });
+    r.running.value = false;
+    r.hub.onStop(); // before the microtask runs
+    await flush();
+    await settle(1);
+    assert.deepEqual(ready, [], 'not delivered for the discarded baseline');
+    r.running.value = true;
+    r.hub.onStart();
+    await settle(1);
+    assert.equal(ready.length, 1);
+    assert.equal((ready as Array<{ instance: string; seq: number }>)[0].instance, r.hub.instance);
   }),
 );
 
