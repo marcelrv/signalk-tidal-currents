@@ -93,7 +93,7 @@ interface Captured {
 function httpCoverage(state: ApiState, isRunning?: () => boolean) {
   const routes = new Map<string, (req: any, res: any) => void>();
   registerS100Routes({ get: (p, h) => routes.set(p, h) }, state, isRunning);
-  assert.deepEqual([...routes.keys()], ['/coverage', '/s111']);
+  assert.deepEqual([...routes.keys()], ['/coverage', '/s111', '/s104']);
   return (query: Record<string, unknown>): Promise<Captured> =>
     new Promise((resolve) => {
       let code = 200;
@@ -821,7 +821,7 @@ test('tidalCurrentsS100.coverage and GET /coverage answer with the same JSON; th
   assert.equal(api.providerId, 'signalk-tidal-currents');
   assert.ok(Object.isFrozen(api));
   assert.equal(typeof api.s111, 'function');
-  assert.equal(api.s104, undefined);
+  assert.equal(typeof api.s104, 'function');
   assert.equal(typeof api.onChange, 'function'); // subproject 7
   // currentsApi is back to the pre-S-100 surface.
   const legacy = createCurrentsApi(state, () => running) as unknown as Record<string, unknown>;
@@ -964,13 +964,18 @@ test('zero cost (static): index.ts, api.ts, currentsApi.ts and currentsS100Api.t
     // The exemption covers the body of the /coverage request handler (handleCoverage) only, not the rest of api.ts.
     const handler = file === 'api.ts' ? functionBodyRange(code, 'handleCoverage') : undefined;
     const s111Handlers = file === 'api.ts' ? ['handleS111', 's111InProcess'].map((n) => functionBodyRange(code, n)) : [];
+    const s104Handlers = file === 'api.ts' ? ['handleS104', 's104InProcess'].map((n) => functionBodyRange(code, n)) : [];
     if (file === 'api.ts')
-      assert.ok(handler && s111Handlers.every(Boolean), 'api.ts has the handleCoverage, handleS111 and s111InProcess functions');
+      assert.ok(
+        handler && s111Handlers.every(Boolean) && s104Handlers.every(Boolean),
+        'api.ts has the handleCoverage, handleS111, s111InProcess, handleS104 and s104InProcess functions',
+      );
     for (const m of dynMatches) {
       const spec = m[1];
       if (!S100_SPECIFIER.test(spec)) continue;
       if (handler && spec === './s100Coverage.js' && m.index! >= handler[0] && m.index! < handler[1]) continue;
       if (spec === './s100S111Route.js' && s111Handlers.some((h) => h && m.index! >= h[0] && m.index! < h[1])) continue;
+      if (spec === './s100S104Route.js' && s104Handlers.some((h) => h && m.index! >= h[0] && m.index! < h[1])) continue;
       offenders.push(`${file}: dynamic import of ${spec}`);
     }
     if (file === 'currentsS100Api.ts') assert.deepEqual(dyn, [], 'currentsS100Api.ts has no dynamic import');
@@ -978,10 +983,11 @@ test('zero cost (static): index.ts, api.ts, currentsApi.ts and currentsS100Api.t
   assert.deepEqual(offenders, []);
   assert.match(fs.readFileSync(path.join(SRC, 'api.ts'), 'utf8'), /await import\('\.\/s100Coverage\.js'\)/);
   assert.match(fs.readFileSync(path.join(SRC, 'api.ts'), 'utf8'), /await import\('\.\/s100S111Route\.js'\)/);
+  assert.match(fs.readFileSync(path.join(SRC, 'api.ts'), 'utf8'), /await import\('\.\/s100S104Route\.js'\)/);
 });
 
 test(
-  'zero cost (runtime): no S-100 module is loaded until /coverage or /s111 (or the in-process call) is called',
+  'zero cost (runtime): no S-100 module is loaded until /coverage, /s111 or /s104 (or the in-process call) is called',
   { skip: typeof (module as { register?: unknown }).register !== 'function' && 'module.register needs Node >= 18.19' },
   () => {
     // A resolve/load hook (module.register) in a child process records every module URL the loader loads, in order,
@@ -1035,6 +1041,12 @@ mark('s111 http ' + s.code);
 let inproc = 'none';
 try { await emitted.tidalCurrentsS100.s111({ west: 4.5, south: 52.5, east: 6, north: 54 }, { start: 'x' }); } catch (e) { inproc = e.name + ' ' + e.status; }
 mark('s111 handle ' + inproc);
+mark('s104 begin');
+const s4 = await call('GET /s104', { layout: 'stations' });
+mark('s104 http ' + s4.code);
+let inproc4 = 'none';
+try { await emitted.tidalCurrentsS100.s104({ west: 4.5, south: 52.5, east: 6, north: 54 }, { res: 0 }); } catch (e) { inproc4 = e.name + ' ' + e.status; }
+mark('s104 handle ' + inproc4);
 plugin.stop();
 process.exit(0);
 `,
@@ -1078,17 +1090,39 @@ process.exit(0);
     assert.ok(fs.existsSync(path.join(HERE, '..', 'dist', 's100Writer.js')), 'dist/s100Writer.js is the writer module name');
     assert.ok(fs.existsSync(path.join(HERE, '..', 'dist', 's100S111Route.js')), 'dist/s100S111Route.js is the route module name');
     assert.deepEqual(
-      loads(0, s111Begin).filter((u) => /\/dist\/(s100Writer(Child)?|s100S111Route|s100Queue|s100Pool)\.js$/.test(u)),
+      loads(0, s111Begin).filter((u) =>
+        /\/dist\/(s100Writer(Child)?|s100S111Route|s100S111|s100S104Route|s100S104|s100SampleLevel|s100Generation|s100Http|s100Queue|s100Pool)\.js$/.test(
+          u,
+        ),
+      ),
       [],
-      'no writer, queue, pool or route module for start, /grid, /vector, /coverage or the in-process coverage',
+      'no writer, queue, pool, generation, route or sampler module for start, /grid, /vector, /coverage or the in-process coverage',
     );
     assert.equal(lines[at('s111 http')], 'MARK s111 http 400');
     assert.equal(lines[at('s111 handle')], 'MARK s111 handle CurrentsApiError 400');
     const s111Loads = loads(s111Begin, lines.length).filter(own).filter(s100);
-    for (const name of ['s100S111Route', 's100S111', 's100Writer', 's100Queue', 's100Pool'])
+    for (const name of ['s100S111Route', 's100S111', 's100Writer', 's100Queue', 's100Pool', 's100Generation', 's100Http'])
       assert.ok(
         s111Loads.some((u) => u.endsWith(`/${name}.js`)),
         `the first /s111 loads ${name}.js`,
+      );
+    // /s111 never loads the water-level sampler or the /s104 modules; the first /s104 does, and shares the generation machinery.
+    const s104Begin = at('s104 begin');
+    assert.ok(s104Begin > s111Begin, lines.join('\n'));
+    assert.equal(lines[at('s104 http')], 'MARK s104 http 400');
+    assert.equal(lines[at('s104 handle')], 'MARK s104 handle CurrentsApiError 400');
+    for (const name of ['s100S104Route', 's100S104', 's100SampleLevel'])
+      assert.ok(fs.existsSync(path.join(HERE, '..', 'dist', `${name}.js`)), `dist/${name}.js is the module name`);
+    assert.deepEqual(
+      loads(s111Begin, s104Begin).filter((u) => /\/dist\/(s100S104Route|s100S104|s100SampleLevel)\.js$/.test(u)),
+      [],
+      '/s111 does not load the /s104 modules',
+    );
+    const s104Loads = loads(s104Begin, lines.length).filter(own).filter(s100);
+    for (const name of ['s100S104Route', 's100S104', 's100SampleLevel'])
+      assert.ok(
+        s104Loads.some((u) => u.endsWith(`/${name}.js`)),
+        `the first /s104 loads ${name}.js`,
       );
     assert.deepEqual(
       everything.filter((u) => /node_modules\/@dirkwa\/|h5wasm/.test(u)),
@@ -1199,7 +1233,8 @@ test('openapi: the plugin spec is well formed, every $ref resolves, every operat
   assert.ok(spec.paths['/s111'], '/s111 is mounted');
   assert.deepEqual(spec.paths['/s111'], (s100OpenApi.paths as any)['/s111']);
   assert.notEqual(spec.paths['/s111'], (s100OpenApi.paths as any)['/s111'], 'not shared by reference');
-  assert.equal(spec.paths['/s104'], undefined, '/s104 is not mounted');
+  assert.deepEqual(spec.paths['/s104'], (s100OpenApi.paths as any)['/s104'], '/s104 is mounted');
+  assert.notEqual(spec.paths['/s104'], (s100OpenApi.paths as any)['/s104'], 'not shared by reference');
   assert.deepEqual(spec.paths['/coverage'], (s100OpenApi.paths as any)['/coverage']);
   assert.notEqual(spec.paths['/coverage'], (s100OpenApi.paths as any)['/coverage'], 'not shared by reference');
   assert.notEqual(spec.components.schemas.CoverageResponse, (s100OpenApi.components.schemas as any).CoverageResponse);
@@ -1241,7 +1276,7 @@ function S100_TRANSPORT(d: any): string {
   return d['x-decisions'][0];
 }
 
-test('openapi: /s111 is implemented, /s104 is a draft; agreed parameters and responses', () => {
+test('openapi: /s111 and /s104 are implemented; agreed parameters and responses', () => {
   const spec = pluginSpec();
   const draft = s100OpenApi as any;
   for (const p of ['/s111', '/s104']) {
@@ -1264,10 +1299,18 @@ test('openapi: /s111 is implemented, /s104 is a draft; agreed parameters and res
     assert.ok(s111.responses['200'].headers[h], h);
   assert.ok(draft.components.schemas.QueueFullError.properties.retryAfterSec);
   assert.ok(draft.components.schemas.BudgetError.properties.bound);
-  assert.equal(draft.paths['/s104'].get['x-status'], 'draft');
-  assert.match(draft.paths['/s104'].get.description, /not mounted/);
-  assert.deepEqual(Object.keys(draft.paths['/s104'].get.responses).sort(), ['200', '304', '400', '413', '501', '503']);
-  assert.match(S100_TRANSPORT(draft), /s111\(\)/);
+  const s104 = draft.paths['/s104'].get;
+  assert.equal(s104['x-status'], 'implemented');
+  assert.doesNotMatch(s104.summary + s104.description, /DRAFT|not mounted/);
+  assert.deepEqual(Object.keys(s104.responses).sort(), ['200', '304', '400', '404', '413', '500', '501', '503']);
+  assert.match(s104.responses['200'].headers.ETag.description, /WEAK/);
+  for (const h of ['ETag', 'Content-Disposition', 'Content-Type', 'Content-Length', 'Cache-Control'])
+    assert.ok(s104.responses['200'].headers[h], h);
+  const vd = s104.parameters.find((x: any) => x.name === 'verticalDatum');
+  assert.deepEqual([vd.schema.type, vd.schema.minimum, vd.required], ['integer', 0, false]);
+  assert.match(vd.description, /explicit `source`/);
+  assert.ok(!s104.parameters.some((x: any) => x.name === 'step' || x.name === 'depth'), 's104 has neither step nor depth');
+  assert.match(S100_TRANSPORT(draft), /s111\(\), s104\(\)/);
   assert.ok(draft.paths['/s111'].get.parameters.some((x: any) => x.name === 'step'));
   assert.deepEqual(draft.paths['/s104'].get.parameters.find((x: any) => x.name === 'layout').schema.enum, ['grid']);
   // Each route describes its own source ids; the 400 of /s104 does not mention the step it has no parameter for.
@@ -1275,7 +1318,7 @@ test('openapi: /s111 is implemented, /s104 is a draft; agreed parameters and res
   assert.match(srcDesc('/s111'), /legacy:harmonic/);
   assert.doesNotMatch(srcDesc('/s104'), /legacy:harmonic|orphan:grib/);
   assert.match(srcDesc('/s104'), /s104Eligible/);
-  assert.doesNotMatch(draft.paths['/s104'].get.responses['400'].description, /step/);
+  assert.match(draft.paths['/s104'].get.responses['400'].description, /belong to \/s111/);
   assert.match(draft.paths['/s111'].get.responses['400'].description, /step/);
   const cov = spec.paths['/coverage'].get;
   assert.deepEqual(
