@@ -242,6 +242,7 @@ export interface S111ContributingError {
 
 /** Newest mtime of a load signature: `size:mtime`, or several of them joined by `|` (the legacy HARMONIC + IDX pair). */
 const mtimeOf = (sig: string | undefined): number | null => {
+  if (sig?.startsWith('unstable:')) return null; // files that changed while read: no known file version, no issue time
   let best: number | null = null;
   for (const part of sig === undefined ? [] : sig.split('|')) {
     const m = Number(part.split(':')[1]);

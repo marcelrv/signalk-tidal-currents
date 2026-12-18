@@ -671,3 +671,32 @@ test('GRIB source: a file that keeps changing while read is skipped (GRIB retrie
   assert.equal(settled?.files.length, 1, 'reloaded although the directory signature matches');
   assert.equal(settled!.retry, undefined);
 });
+
+test('legacy harmonics: files that keep changing while read load with an unstable: signature; ETag and issued cope', () => {
+  const fixtures = path.join(path.dirname(fileURLToPath(import.meta.url)), 'fixtures');
+  const real = fsCjs.statSync;
+  let calls = 0;
+  (fsCjs as any).statSync = (p: unknown, ...rest: unknown[]) => {
+    const st = (real as any)(p, ...rest);
+    if (typeof p !== 'string' || !/HARMONIC/i.test(p)) return st;
+    return Object.assign(Object.create(st), { size: st.size, mtimeMs: st.mtimeMs + ++calls });
+  };
+  syncBuiltinESMExports();
+  let data;
+  try {
+    data = loadHarmonicsDir(fixtures);
+  } finally {
+    (fsCjs as any).statSync = real;
+    syncBuiltinESMExports();
+  }
+  assert.ok(data.loadedSig?.startsWith('unstable:'), data.loadedSig);
+  assert.ok(data.stations.length > 0, 'the bytes were still parsed');
+  const st = data.stations.find((x) => x.isCurrent && isVectorCapable(x))!;
+  const state: ApiState = { data, error: null };
+  const req = parsed({ bbox: `${st.longitude - 0.2},${st.latitude - 0.2},${st.longitude + 0.2},${st.latitude + 0.2}`, layout: 'stations' });
+  const c = contrib(state, req).contributors.filter((x) => x.kind === 'legacy');
+  assert.equal(c.length, 1);
+  assert.equal(c[0].updatedMs, null);
+  assert.equal(s111Issued(c, 7), 7, 'no NaN: falls back to the request start');
+  assert.match(s111Etag(state, req), /^W\/"s111-[0-9a-f]{20}"$/);
+});

@@ -498,7 +498,10 @@ export function loadHarmonicsDir(dir: string): HarmonicsData {
     }
   };
   // The signature must describe the bytes parsed: stat again after reading. Files replaced meanwhile are read once more
-  // under their new signature; if they change again the load fails, which clears the caller's stamp so it retries at its next check.
+  // under their new signature. If they change again the last bytes read are still parsed and returned (the legacy source
+  // has no periodic re-check, so throwing would leave users without data), but `loadedSig` is `unstable:<last sig>`: it
+  // never equals a real signature, so /s111 cannot claim those bytes are a known file version, and the caller's stamp
+  // logic (stamp taken before the load) reloads at the next data change.
   let loadedSig = `${sigOf(files.harmonic)}|${sigOf(files.idx)}`;
   let harmonicText = '';
   let idxText = '';
@@ -510,7 +513,7 @@ export function loadHarmonicsDir(dir: string): HarmonicsData {
     if (after === loadedSig) stable = true;
     else loadedSig = after;
   }
-  if (!stable) throw new Error(`HARMONIC files in ${dir} changed while they were read`);
+  if (!stable) loadedSig = `unstable:${loadedSig}`;
   const { constituents, records } = parseHarmonicFile(harmonicText);
   const stations = parseIdxFile(idxText);
   return {
