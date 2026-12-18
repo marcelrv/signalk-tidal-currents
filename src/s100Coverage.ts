@@ -771,7 +771,10 @@ export function waterLevelSourcesOf(data: WaterLevelData, box: BboxWrap): WaterL
   const statMemo: StatMemo = new Map();
   const ids = data.seriesIds;
   const out: WaterLevelSourceInput[] = [];
-  for (const series of data.series) {
+  // Eligible series in the order of `waterLevelGroups` (datum group by group, ranked inside), the others after, in loader order.
+  const grouped = data.groups.flatMap((g) => g.series);
+  const inGroup = new Set(grouped);
+  for (const series of [...grouped, ...data.series.filter((x) => !inGroup.has(x))]) {
     const g = series.grid;
     if (series.slots.length === 0) continue;
     const id = ids.get(series)!;

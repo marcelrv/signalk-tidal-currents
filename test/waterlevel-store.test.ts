@@ -16,11 +16,11 @@ import { writeManifestAtomic } from '../dist/manifest.js';
 import { WATER_LEVEL_CHECK_MS, createWaterLevelHolder } from '../dist/waterLevelHolder.js';
 import { loadWaterLevelStore } from '../dist/waterLevelStore.js';
 import { EncodeField, encodeGrib2File } from './grib2-testutil.js';
-import { ROOT, fld, gribDirOf, uvFields } from './grid-testutil.js';
+import { ROOT, T0, fld, gribDirOf, uvFields } from './grid-testutil.js';
 
-function level(value: number | number[], opts: { n?: number; d?: number; h?: number; la1?: number } = {}): EncodeField {
+function level(value: number | number[], opts: { n?: number; d?: number; h?: number; la1?: number; ref?: number } = {}): EncodeField {
   const n = opts.n ?? 5;
-  const f = fld(1, 0, opts.la1 ?? 52.9, 4.9, opts.d ?? 0.1, n, opts.h ?? 0);
+  const f = fld(1, 0, opts.la1 ?? 52.9, 4.9, opts.d ?? 0.1, n, opts.h ?? 0, opts.ref ?? T0);
   return { ...f, category: 3, decScale: 3, values: Array.isArray(value) ? value : new Array(n * n).fill(value) };
 }
 
@@ -493,4 +493,83 @@ test('a manifest datum with an unknown tag in the name is refused, with the reas
   })!;
   assert.equal(data.series[0].datum.eligible, false);
   assert.equal(data.series[0].datum.reason, "unknown datum tag 'zzz' in the file name (the manifest says 'lat')");
+});
+
+// ── CodeRabbit findings ──
+
+test('overlapping _wl_ markers: a variant "wl" still gives the real datum tag', () => {
+  const { dataDir } = dataDirOf({ 'A/cur_A_forecast_wl_wl_lat_2026121800_f000.grb2': [level(1)] });
+  const data = loadWaterLevelDir(path.join(dataDir, 'waterlevel'))!;
+  assert.equal(data.series[0].datum.servedDatum, 'lat');
+  assert.equal(data.series[0].datum.eligible, true);
+  // Genuinely unknown tags are still refused.
+  const bad = dataDirOf({ 'A/cur_wl_wl_zzz_2026121800_f000.grb2': [level(1)] }).dataDir;
+  assert.match(loadWaterLevelDir(path.join(bad, 'waterlevel'))!.series[0].datum.reason!, /unknown datum tag 'zzz'/);
+});
+
+test('a file listed by a separation-grid install is never read as water level, even outside datum/', () => {
+  const stray = 'X/stray_grid.grb2';
+  const { dataDir } = dataDirOf({ 'A_wl_lat.grb2': [level(1)], [stray]: [level(9)] });
+  const data = loadWaterLevelDir(path.join(dataDir, 'waterlevel'), {
+    installs: [install('sep-grids:X', 'grib2-datum-separation', stray, { fromDatum: 'model_native', toDatum: 'lat' }) as any],
+  })!;
+  assert.deepEqual(data.files, ['A_wl_lat.grb2']);
+  assert.ok(
+    data.warnings.some((w) => w.startsWith(stray) && w.includes('not under datum/')),
+    data.warnings.join('\n'),
+  );
+});
+
+test('a not-eligible series counts only the slots that survive the per-time dedup: an all-NaN newer cycle hides the older valued one', async () => {
+  const some = new Array<number>(25).fill(NaN);
+  some[12] = 1;
+  const files = {
+    'old_f006.grb2': [level(some, { ref: T0 - 6 * 3600_000, h: 6 })],
+    'new_f000.grb2': [level(new Array(25).fill(NaN), { ref: T0, h: 0 })],
+  };
+  const { dataDir, manifestPath } = dataDirOf(files);
+  const state = stateWith(dataDir, manifestPath);
+  const c = (await coverage(state, { bbox: BOX, quantity: 'waterLevel' })).body as CoverageDto;
+  assert.deepEqual(c.sources, [], 'same as the non-compacted path');
+  const full = loadWaterLevelDir(path.join(dataDir, 'waterlevel'))!;
+  assert.equal(full.series.length, 1);
+  assert.equal(full.series[0].slots.length, 1);
+  assert.equal(full.series[0].slots[0].file, 'new_f000.grb2');
+});
+
+test('/coverage lists eligible sources in the waterLevelGroups order (direct before converted), the others after', async () => {
+  const { dataDir, manifestPath } = dataDirOf(
+    {
+      'B/B_wl_native.grb2': [level(1)],
+      [SEP]: [level(0.5)],
+      'A/A_wl_lat.grb2': [level(2, { n: 5, d: 0.2 })],
+      'Z/plain.grb2': [level(3)],
+    },
+    [
+      install('cur-wl:B:forecast', 'grib2-waterlevel', 'B/B_wl_native.grb2', {
+        verticalDatum: 'model_native',
+        datumMethod: 'raw',
+        regionId: 'B',
+      }),
+      install('sep-grids:B', 'grib2-datum-separation', SEP, {
+        regionId: 'B',
+        fromDatum: 'model_native',
+        toDatum: 'lat',
+        datumMethod: 'official_grid',
+      }),
+    ],
+  );
+  const state = stateWith(dataDir, manifestPath);
+  const c = (await coverage(state, { bbox: BOX, quantity: 'waterLevel' })).body as CoverageDto;
+  assert.deepEqual(
+    c.sources.map((x) => x.id),
+    ['wl:A/A_wl_lat.grb2', 'cur-wl:B:forecast', 'wl:Z/plain.grb2'],
+  );
+  const data = (await state.waterLevel!.get())!;
+  assert.deepEqual(
+    waterLevelGroups(data).flatMap((g) => g.series.map((x) => data.seriesIds.get(x))),
+    ['wl:A/A_wl_lat.grb2', 'cur-wl:B:forecast'],
+  );
+  const lat = c.files.find((f) => f.product === 'S-104')!;
+  assert.deepEqual(lat.sources, ['wl:A/A_wl_lat.grb2', 'cur-wl:B:forecast']);
 });
