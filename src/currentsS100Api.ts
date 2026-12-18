@@ -299,16 +299,19 @@ export interface TidalCurrentsS100ApiV1 {
    * both). Options as the route's query parameters (docs/s100-openapi.json): `start` / `end` ISO 8601 date-time strings,
    * `source` ('merged' or a water-level source id of `coverage()`), `verticalDatum` (an S-100 code of
    * `coverage().files[]`: picks the datum group), `res` an integer node stride, `ifNoneMatch` an `If-None-Match` value
-   * (the ETag is weak, `W/"s104-..."`), `signal` to abandon the request. A file holds ONE vertical datum (never mixed);
+   * (the ETag is weak, `W/"s104-..."`), `signal` to abandon the request: it rejects with an `AbortError`, and when no other request shares the generation it
+   * is aborted. A file holds ONE vertical datum (never mixed);
    * merged picks the highest-priority datum group (lat, mllw, msl) that has a value in the box and window.
    *
    * Resolves with `{ notModified: true, etag, fileName }` or the file: `etag`, `fileName`, `size`, `source`, `layout` ('grid'),
    * `dataCodingFormat` (2), `verticalDatum` (S-100 code), `servedDatum` (name), `datumValidated` (false until the datums are
-   * checked against tide-gauge data) and a body consumed ONCE (`bytes()`, `pipeTo()`, `chunks()`, as `s111`).
+   * checked against tide-gauge data) and a body consumed ONCE (`bytes()`, `pipeTo()`, `chunks()`, as `s111`; an aborted `signal`
+   * ends an unfinished body with an `AbortError`).
    *
    * Rejects with `CurrentsApiError`: 400 (bad request, unknown / current / not eligible source), 404 (no water level in the
    * box / window), 413 (over the budget: `suggestion` / `bound` for `res` and `end`), 501, 503 (plugin stopped, no water
-   * level loaded, or the generation queue is full: `retryAfterSec`), 500.
+   * level loaded, or the generation queue is full: `retryAfterSec`), 500. An aborted `signal` rejects with an `AbortError`, not a
+   * `CurrentsApiError`.
    */
   s104(bbox: S100Bbox, opts?: S104InProcessOptions): Promise<S104InProcessResult>;
 }

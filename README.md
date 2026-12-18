@@ -540,7 +540,9 @@ interface TidalCurrentsS100ApiV1 {
   valid request with no value in the box and window. The ETag, `fileName`,
   `notModified`, errors, budget (413 with `suggestion` / `bound` for `res` and
   `end`) and the body are as for `s111`, and `/s104` shares its generation
-  queue (one file at a time across both).
+  queue (one file at a time across both). An aborted `signal` rejects with an
+  `AbortError` (not a `CurrentsApiError`) and ends an unfinished body with an
+  `AbortError`.
 - No cost for users who do not use S-100: the handle is a tiny object created
   with the plugin instance and emitted at start; the S-100 code loads on the
   first `coverage()` / `s111()` / `s104()` (or `/coverage`, `/s111`, `/s104`) call.

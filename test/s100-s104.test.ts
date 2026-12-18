@@ -20,7 +20,7 @@ import { CurrentsApiError } from '../dist/currentsApi.js';
 import { createS100Api } from '../dist/currentsS100Api.js';
 import { createGribSource } from '../dist/gribcurrents.js';
 import { LevelSeries, WaterLevelData, levelSeriesInRange, waterLevelSeriesSample } from '../dist/gribwaterlevel.js';
-import { WATER_LEVEL_DATUM_VALIDATED, waterLevelSourceEtag, waterLevelSourcesOf } from '../dist/s100Coverage.js';
+import { WATER_LEVEL_DATUM_VALIDATED, waterLevelSeriesMtime, waterLevelSourceEtag, waterLevelSourcesOf } from '../dist/s100Coverage.js';
 import { generationStats } from '../dist/s100Generation.js';
 import { prepareLevelSeries } from '../dist/s100SampleLevel.js';
 import { S100BudgetError, S100NoDataError, columnRuns, rowIndexes } from '../dist/s100Sample.js';
@@ -862,6 +862,44 @@ test('the job recomputes after a reload: the answer carries the new ETag', async
   second.reader.destroy();
   assert.notEqual(second.etag, first.etag);
   assert.equal(second.fileName, first.fileName, 'the name does not follow the data');
+});
+
+test('waterLevelSeriesMtime: an unstable load signature is ignored, an ordinary one is read', () => {
+  const data = load(dataDirOf({ 'A_wl_lat.grb2': levels([0, 1], 1) }));
+  const series = data.series[0];
+  const [file] = series.files;
+  data.fileSigs.set(file, '1234:1700000000000');
+  assert.equal(waterLevelSeriesMtime(data, series), 1700000000000);
+  data.fileSigs.set(file, 'unstable:1234:1700000000000');
+  assert.equal(waterLevelSeriesMtime(data, series), null, 'not the size (1234) read as a time');
+});
+
+test('a generation that loaded before a stop and restart is not served: 503 and the reader is destroyed', async () => {
+  await useWriter('stub');
+  const dir = dataDirOf({ 'A_wl_lat.grb2': levels([0, 1], 1) });
+  const state = stateOf(dir);
+  const real = state.waterLevel!;
+  let gets = 0;
+  // The plugin restarts while the job runs: the second get() (the job's) installs a NEW holder, as start() does, and the live
+  // `running` flag stays true throughout.
+  const wrapper = {
+    ...real,
+    get: async () => {
+      const level = await real.get();
+      if (++gets === 2) state.waterLevel = createWaterLevelHolder(dir, '');
+      return level;
+    },
+  } as typeof real;
+  state.waterLevel = wrapper;
+  const out = await run(state, q(1), { isRunning: () => true });
+  assert.equal(gets, 2, 'the job loaded from the old holder');
+  assert.equal(out.kind, 'error');
+  assert.equal(out.kind === 'error' && out.status, 503);
+  assert.deepEqual(out.kind === 'error' && out.body, { error: 'signalk-tidal-currents is not running' });
+  await until(() => leftovers().length === 0, 'the unserved file is released');
+  const again = await run(state, q(1), { isRunning: () => true });
+  assert.equal(again.kind, 'file', 'the new holder serves');
+  if (again.kind === 'file') again.reader.destroy();
 });
 
 test('a queued job recomputes after a reload: the in-queue answer carries the NEW ETag and equals a fresh computation', async () => {

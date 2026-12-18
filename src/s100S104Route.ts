@@ -54,9 +54,12 @@ interface FileMeta {
 }
 
 /** The queue's job result: the finished file (one shared handle) plus its metadata. */
-interface JobResult extends FileMeta, GenResult {}
+interface JobResult extends FileMeta, GenResult {
+  /** The water-level holder the job loaded from: a plugin restart replaces it, which makes the answer stale. */
+  holder: ApiState['waterLevel'];
+}
 
-export type S104Outcome = StreamOutcome<GenAnswer<JobResult>>;
+export type S104Outcome = StreamOutcome<GenAnswer<Omit<JobResult, 'holder'>>>;
 
 export interface RunS104Options {
   /** The request's `If-None-Match` header (a string or the header lines). */
@@ -121,6 +124,7 @@ async function generate(
 ): Promise<JobResult> {
   if (signal.aborted) throw abortError();
   if (isRunning && !isRunning()) throw new S100Reject(503, notRunningBody());
+  const holder = state.waterLevel;
   const level = await loadLevel(state);
   if (signal.aborted) throw abortError();
   if (isRunning && !isRunning()) throw new S100Reject(503, notRunningBody());
@@ -146,6 +150,7 @@ async function generate(
     const shared = await writeS104Shared(data, { signal });
     return {
       shared,
+      holder,
       etag,
       fileName,
       size: shared.size,
@@ -168,7 +173,9 @@ async function generate(
  * destroy. Throws an `AbortError` when `opts.signal` aborts before the answer (the request is gone).
  */
 export async function runS104(state: ApiState, query: Record<string, unknown>, opts: RunS104Options = {}): Promise<S104Outcome> {
-  const stopped = (): boolean => opts.isRunning !== undefined && !opts.isRunning();
+  const holder = state.waterLevel;
+  // Stopped, or stopped and restarted meanwhile (the live flag is true again, but the holder it loaded from was replaced).
+  const stopped = (): boolean => (opts.isRunning !== undefined && !opts.isRunning()) || state.waterLevel !== holder;
   if (stopped()) return notRunning();
 
   let req: S104Request;
@@ -234,7 +241,7 @@ export async function runS104(state: ApiState, query: Record<string, unknown>, o
     return mapGenerationFailure(e, 's104');
   }
   // The plugin stopped while the generation ran: the answer is not served (the file goes with the reader).
-  if (stopped()) {
+  if (stopped() || answer.holder !== holder) {
     answer.reader.destroy();
     return notRunning();
   }
@@ -247,7 +254,8 @@ export async function runS104(state: ApiState, query: Record<string, unknown>, o
     answer.reader.destroy();
     return { kind: 'notModified', etag: answer.etag, fileName: ownName };
   }
-  return { kind: 'file', ...answer, fileName: ownName };
+  const { holder: _holder, ...served } = answer;
+  return { kind: 'file', ...served, fileName: ownName };
 }
 
 // ── HTTP adapter ──

@@ -849,7 +849,9 @@ export function waterLevelSourceEtag(data: WaterLevelData, series: LevelSeries):
 export function waterLevelSeriesMtime(data: WaterLevelData, series: LevelSeries): number | null {
   let max: number | null = null;
   for (const f of levelFilesOf(series)) {
-    const m = Number(data.fileSigs.get(f)?.split(':')[1]);
+    const sig = data.fileSigs.get(f);
+    if (sig === undefined || sig.startsWith('unstable:')) continue; // changed while read: no known file version
+    const m = Number(sig.split(':')[1]);
     if (Number.isFinite(m) && (max === null || m > max)) max = m;
   }
   return max;

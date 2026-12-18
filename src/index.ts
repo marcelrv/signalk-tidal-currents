@@ -1024,6 +1024,14 @@ const s100OpenApi = {
             content: { 'application/x-hdf5': { schema: { type: 'string', format: 'binary' } } },
           },
           '304': {
+            headers: {
+              ETag: { description: 'The same weak ETag as the 200.', schema: { type: 'string' } },
+              'Content-Disposition': {
+                description: 'The same `attachment; filename="..."` as the 200 (the 304 carries no body).',
+                schema: { type: 'string' },
+              },
+              'Cache-Control': { description: '`no-cache, no-transform`.', schema: { type: 'string' } },
+            },
             description:
               'If-None-Match matched the ETag (weak comparison); no body, nothing generated. Carries ETag and Cache-Control. `If-None-Match: *` (only as the whole field value; `*` inside a list never matches) answers 304 whenever an answer could exist: a plan-only pre-check (no sampling, nothing written) runs first, so an empty plan is a 404 and an over-budget request skips the shortcut and ends in the normal 413. Emptiness that depends on cell ownership is only found by sampling, so such a request can still get the 304 (or HEAD 200).',
           },
@@ -1083,7 +1091,7 @@ const s100OpenApi = {
           'Also available in process: `s104(bbox, opts)` on the separate `tidalCurrentsS100` PropertyValue (`apiVersion` 1), with the same answers from the same code: ' +
           'the options are `start`, `end`, `source`, `verticalDatum` and `res` plus `ifNoneMatch` and `signal`; it resolves with ' +
           '`{ notModified: true, etag, fileName }` on a match, otherwise `{ notModified: false, etag, fileName, size, source, layout: "grid", dataCodingFormat: 2, verticalDatum, servedDatum, datumValidated, pipeTo(writable), chunks(), bytes(), destroy() }` ' +
-          '(the body is consumed once, as for `s111`). Every request failure rejects with a `CurrentsApiError` carrying the HTTP status and body of the table below.',
+          '(the body is consumed once, as for `s111`). Every request failure rejects with a `CurrentsApiError` carrying the HTTP status and body of the table below. An aborted `signal` rejects with an `AbortError` (not a `CurrentsApiError`) and ends an unfinished body with an `AbortError`.',
         parameters: [
           S100_BBOX_PARAM,
           {
@@ -1156,6 +1164,14 @@ const s100OpenApi = {
             content: { 'application/x-hdf5': { schema: { type: 'string', format: 'binary' } } },
           },
           '304': {
+            headers: {
+              ETag: { description: 'The same weak ETag as the 200.', schema: { type: 'string' } },
+              'Content-Disposition': {
+                description: 'The same `attachment; filename="..."` as the 200 (the 304 carries no body).',
+                schema: { type: 'string' },
+              },
+              'Cache-Control': { description: '`no-cache, no-transform`.', schema: { type: 'string' } },
+            },
             description:
               'If-None-Match matched the ETag (weak comparison); no body, nothing generated. Carries ETag and Cache-Control. A plan-only pre-check runs first (an empty plan is a 404, an over-budget request goes to the normal 413).',
           },
