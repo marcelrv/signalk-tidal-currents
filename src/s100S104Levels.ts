@@ -20,7 +20,7 @@ import type { ApiState } from './api.js';
 import { normalizeLon } from './bbox.js';
 import { CURRENTS_API_PROVIDER_ID, CurrentsApiError } from './currentsApi.js';
 import type { S104LevelsOptions, S104LevelsPoint, S104LevelsResult, S104LevelsSource } from './currentsS100Api.js';
-import { locateGridCell } from './grib2.js';
+import { type Grib2Grid, locateGridCell } from './grib2.js';
 import type { LevelSeries, WaterLevelData, WaterLevelGroup } from './gribwaterlevel.js';
 import { WATER_LEVEL_DATUM_VALIDATED, waterLevelSeriesMtime, waterLevelSourceEtag } from './s100Coverage.js';
 import { MAX_EPOCH_MS, S100_DEFAULT_YIELD_MS, abortError } from './s100Sample.js';
@@ -113,6 +113,15 @@ interface Node {
 }
 
 /**
+ * A grid stored 0..360 inclusive holds the wrap meridian twice; `columnRuns` (so the file) keeps the first column. Returns the
+ * number of distinct columns (columns at or past it repeat earlier ones), or null when the grid has no such duplicate.
+ */
+function wrapPeriod(g: Grib2Grid): number | null {
+  const period = Math.round(360 / Math.abs(g.di));
+  return period < g.ni && Math.abs(period * g.di - 360) < 1e-6 ? period : null;
+}
+
+/**
  * The grid node that answers a point: the NEAREST of the (up to four) corners of its cell whose own stored value is not NaN
  * in at least one of the slots of `slotIdx` (equirectangular distance, ties -> the lower grid index). Null when the series
  * does not cover the point or no corner has a value.
@@ -121,13 +130,11 @@ function nearestValuedNode(series: LevelSeries, lat: number, lon: number, slotId
   const g = series.grid;
   const cell = locateGridCell(g, lat, lon);
   if (!cell) return null;
-  // A grid stored 0..360 inclusive holds the wrap meridian twice; `columnRuns` (so the file) keeps the first column.
-  const period = Math.round(360 / Math.abs(g.di));
-  const wraps = period < g.ni && Math.abs(period * g.di - 360) < 1e-6;
+  const period = wrapPeriod(g);
   const ks = new Map<number, [number, number]>();
   for (const j of [cell.j0, cell.j1])
     for (const i0 of [cell.i0, cell.i1]) {
-      const i = wraps ? i0 % period : i0;
+      const i = period !== null ? i0 % period : i0;
       ks.set(j * g.ni + i, [i, j]);
     }
   const cosLat = Math.cos((lat * Math.PI) / 180);
@@ -247,7 +254,9 @@ async function solve(req: Request, end: number, data: WaterLevelData | null, tur
         let any = false;
         scan: for (const si of idx) {
           const v = s.slots[si].values;
+          const dup = wrapPeriod(s.grid);
           for (let k = 0; k < v.length; k++) {
+            if (dup !== null && k % s.grid.ni >= dup) continue; // the duplicate wrap column(s): not in the file
             if (!Number.isNaN(v[k])) {
               any = true;
               break scan;
@@ -299,7 +308,13 @@ export async function runS104Levels(
   check();
   const req = validate(points, startRaw, endRaw, opts);
 
-  const data = (await holder?.get()) ?? null;
+  let data: WaterLevelData | null;
+  try {
+    data = (await holder?.get()) ?? null;
+  } catch (e) {
+    check(); // aborted or stopped meanwhile: that answer, not the load error
+    throw e;
+  }
   check();
 
   const yieldMs = tuning.yieldMs ?? S100_DEFAULT_YIELD_MS;

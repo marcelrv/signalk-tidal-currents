@@ -472,7 +472,7 @@ interface TidalCurrentsS100ApiV1 {
       }
   >;
   // Water levels at points as JSON (no file). Feature-detect: `handle.capabilities?.s104Levels`.
-  s104Levels(
+  s104Levels?(
     points: [lon: number, lat: number][], // 1..400
     start: string,
     end: string,
@@ -483,7 +483,7 @@ interface TidalCurrentsS100ApiV1 {
     sources: { id: string; dataDynamicity: 5; s100VerticalDatum: number; servedDatum: string; via?: { toDatum: string; grid: string }; datumValidated: false; etag: string }[];
     points: { at: [number, number]; node?: [number, number]; source: string | null; times: string[]; heights: (number | null)[] }[];
   }>;
-  capabilities: { s104Levels: { opts: ['verticalDatum', 'signal']; fields: ['node', 'via', 'etag'] } };
+  capabilities?: { readonly s104Levels: { readonly opts: readonly ['verticalDatum', 'signal']; readonly fields: readonly ['node', 'via', 'etag'] } };
   // Change events: one diff event per coalesced (500 ms) download / delete / priority change / reload.
   // Feature-detect: `typeof handle.onChange === 'function'` (older providers report apiVersion 1 without it).
   onChange(

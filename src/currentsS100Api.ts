@@ -314,8 +314,11 @@ export interface S104LevelsResult {
 export interface TidalCurrentsS100ApiV1 {
   readonly apiVersion: 1;
   readonly providerId: string;
-  /** Optional features beyond the base contract. Additive options / fields are announced here and do not bump `apiVersion`. */
-  readonly capabilities: S100Capabilities;
+  /**
+   * Optional features beyond the base contract. Additive options / fields are announced here and do not bump `apiVersion`.
+   * Optional in the type: a handle of an older plugin version (still apiVersion 1) has none, so feature-detect it.
+   */
+  readonly capabilities?: S100Capabilities;
   /**
    * What S-100 data (S-111 currents, S-104 water level) the plugin can serve for a box: the same JSON as
    * `GET /plugins/signalk-tidal-currents/coverage?bbox=west,south,east,north[&quantity=]`. Metadata only, nothing is
@@ -396,8 +399,11 @@ export interface TidalCurrentsS100ApiV1 {
    * `suggestion.end`; never a cut answer), 503 (plugin stopped, also when it restarted during the call), 500. An aborted
    * `signal` rejects with an `AbortError`. Needs no writer; the work is split into time slices, so the event loop keeps running.
    */
-  s104Levels(points: [lon: number, lat: number][], start: string, end: string, opts?: S104LevelsOptions): Promise<S104LevelsResult>;
+  s104Levels?(points: [lon: number, lat: number][], start: string, end: string, opts?: S104LevelsOptions): Promise<S104LevelsResult>;
 }
+
+/** The handle this plugin version publishes: the V1 contract with every optional member present. */
+export type TidalCurrentsS100Api = TidalCurrentsS100ApiV1 & Required<Pick<TidalCurrentsS100ApiV1, 'capabilities' | 's104Levels'>>;
 
 /**
  * Builds the handle. `isRunning` gates every call: while it returns false
@@ -407,7 +413,7 @@ export function createS100Api(
   state: ApiState,
   isRunning: () => boolean,
   hub: ChangeHub = createChangeHub(state, isRunning),
-): TidalCurrentsS100ApiV1 {
+): TidalCurrentsS100Api {
   return Object.freeze({
     apiVersion: S100_API_VERSION,
     providerId: CURRENTS_API_PROVIDER_ID,

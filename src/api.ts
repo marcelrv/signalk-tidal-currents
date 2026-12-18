@@ -25,7 +25,7 @@
 
 import { GribSource, GridSeries, gribLatticeWindow, gribSeriesDefinedAt, gribSummary } from './gribcurrents.js';
 import type { ChangeHub } from './changeEvents.js';
-import { CURRENTS_API_PROVIDER_ID } from './currentsApi.js';
+import { CURRENTS_API_PROVIDER_ID, CurrentsApiError } from './currentsApi.js';
 import type {
   S104InProcessOptions,
   S104InProcessResult,
@@ -598,6 +598,9 @@ export async function s104InProcess(
   return runS104InProcess(state, bbox, opts, stillRunning);
 }
 
+/** `S104_LEVELS_MAX_POINTS` of s100S104Levels.ts (not imported: that module loads lazily); a list longer than this is only counted. */
+const S104_LEVELS_SNAPSHOT_MAX = 400;
+
 /** The in-process `tidalCurrentsS100.s104Levels`: water levels at points as JSON, through the same lazy import (no writer, no queue). */
 export async function s104LevelsInProcess(
   state: ApiState,
@@ -610,8 +613,26 @@ export async function s104LevelsInProcess(
   // The lifecycle is the one the call arrived in: a stop/restart while the import is pending answers 503, not new-lifecycle data.
   const holder = state.waterLevel;
   const running = (): boolean => state.waterLevel === holder && (stillRunning === undefined || stillRunning());
-  const { runS104Levels } = await import('./s100S104Levels.js');
-  return runS104Levels(state, points, start, end, opts, running);
+  // The request as it was when the call was made: a caller reusing its arrays or options meanwhile changes nothing here. Holes
+  // become undefined (still a 400); an over-long list is only counted, so an empty array of its length stands for it.
+  const pts = !Array.isArray(points)
+    ? points
+    : points.length <= S104_LEVELS_SNAPSHOT_MAX
+      ? Array.from(points as unknown[], (p) => (Array.isArray(p) ? p.slice() : p))
+      : new Array<unknown>(points.length);
+  const o: S104LevelsOptions = {};
+  if (opts?.verticalDatum !== undefined) o.verticalDatum = opts.verticalDatum;
+  if (opts?.signal !== undefined) o.signal = opts.signal;
+  let mod: typeof import('./s100S104Levels.js');
+  try {
+    mod = await import('./s100S104Levels.js');
+  } catch (e) {
+    // Gone meanwhile: the caller gets the abort or the 503, as after any other await.
+    if (o.signal?.aborted) throw Object.assign(new Error('The operation was aborted'), { name: 'AbortError' });
+    if (!running()) throw new CurrentsApiError(503, { error: `${CURRENTS_API_PROVIDER_ID} is not running` });
+    throw e;
+  }
+  return mod.runS104Levels(state, pts, start, end, o, running);
 }
 
 /**

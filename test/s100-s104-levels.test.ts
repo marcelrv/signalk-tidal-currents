@@ -649,3 +649,80 @@ test('a restart while the lazy import is pending is a 503, not an answer from th
   assert.equal((await rejects(p)).status, 503);
   assert.notEqual((await api.s104Levels([IN_BOX], T(0), T(1))).points[0].source, null);
 });
+
+test('the request is taken as it was at the call: changing the caller’s points or options afterwards changes nothing', async () => {
+  const api = apiOf(stateOf(mixedDir()));
+  const pts: [number, number][] = [[IN_BOX[0], IN_BOX[1]]];
+  const o: { verticalDatum?: number } = { verticalDatum: 23 };
+  const p = api.s104Levels(pts, T(0), T(1), o);
+  pts[0][0] = 30.12; // inside the mllw grid
+  pts[0][1] = 40.13;
+  o.verticalDatum = 12;
+  const r = await p;
+  assert.deepEqual(r.points[0].at, IN_BOX);
+  assert.equal(r.sources.length, 1);
+  assert.equal(r.sources[0].s100VerticalDatum, 23);
+  assert.equal(r.points[0].heights[0], 2);
+});
+
+test('a water-level load that fails after an abort or a stop answers the AbortError / 503; otherwise the 500', async () => {
+  const failing = (ms = 20) => ({
+    get: async (): Promise<never> => {
+      await new Promise((r) => setTimeout(r, ms));
+      throw new Error('load failed');
+    },
+    invalidate: () => undefined,
+  });
+  const ac = new AbortController();
+  const p1 = apiOf(stateOf(null, { waterLevel: failing() as never })).s104Levels([IN_BOX], T(0), T(1), { signal: ac.signal });
+  setTimeout(() => ac.abort(), 5); // while the load runs
+  await assert.rejects(p1, (e: Error) => e.name === 'AbortError');
+
+  let running = true;
+  const p2 = createS100Api(stateOf(null, { waterLevel: failing() as never }), () => running).s104Levels([IN_BOX], T(0), T(1));
+  setTimeout(() => (running = false), 5);
+  assert.equal((await rejects(p2)).status, 503);
+
+  assert.equal((await rejects(apiOf(stateOf(null, { waterLevel: failing(0) as never })).s104Levels([IN_BOX], T(0), T(1)))).status, 500);
+});
+
+test('a higher series valued only in its duplicate 360° column shadows nothing (that column is not in the file)', async () => {
+  // H (finer by cell area, so ranked first): lon 0..360 by 60 (column 6 = 360 = column 0), lat 4..6 by 0.1; only column 6 has values.
+  const h: EncodeField = {
+    ...fld(1, 0, 4, 0, 0.1, 3, 0),
+    category: 3,
+    decScale: 3,
+    dLat: 0.1,
+    dLon: 60,
+    ni: 7,
+    nj: 21,
+    values: Array.from({ length: 7 * 21 }, (_, k) => (k % 7 === 6 ? 9 : NaN)),
+  };
+  // L: nodes at lon 269.5 and 359.5, lat 4..6 by 1.
+  const l: EncodeField = {
+    ...fld(1, 0, 4, 269.5, 1, 3, 0),
+    category: 3,
+    decScale: 3,
+    dLat: 1,
+    dLon: 90,
+    ni: 2,
+    nj: 3,
+    values: new Array(6).fill(2),
+  };
+  const dir = dataDirOf({ 'H_wl_lat.grb2': [h], 'L_wl_lat.grb2': [l] });
+  const data = load(dir);
+  assert.equal(data.groups[0].series.length, 2);
+  const r = await apiOf(stateOf(dir)).s104Levels([[-0.5, 5]], T(0), T(0));
+  assert.deepEqual(r.points[0].node, [-0.5, 5]);
+  assert.equal(r.points[0].source, data.seriesIds.get(data.groups[0].series[1]));
+  assert.deepEqual(r.points[0].heights, [2]);
+});
+
+test('an over-long point list is refused by its length at the call, even when the caller shortens it afterwards', async () => {
+  const pts: [number, number][] = Array.from({ length: 401 }, () => [IN_BOX[0], IN_BOX[1]]);
+  const p = apiOf(stateOf(mixedDir())).s104Levels(pts, T(0), T(1));
+  pts.length = 1;
+  const e = await rejects(p);
+  assert.equal(e.status, 400);
+  assert.match((e.body as any).error, /got 401/);
+});
