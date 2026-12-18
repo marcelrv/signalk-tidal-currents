@@ -3,7 +3,7 @@ import { useMemo, useState } from 'react';
 import { useAppStore } from '../../store/useAppStore';
 import { CatalogSourceType } from '../../api/types';
 import { filterRowsByInstalled, matchesFilters, rowsForSources } from '../../lib/sources';
-import { TYPE_BADGE, TYPE_DETAIL, TYPE_QUALIFIER, typeLabelLong } from '../../lib/waterLevel';
+import { TYPE_BADGE, TYPE_DETAIL, typeLabelLong } from '../../lib/waterLevel';
 import { useTheme } from '../../theme/ThemeProvider';
 import { THEME_COLORS, ThemePalette } from '../../theme/palette';
 import { Icon } from '../shared/Icon';
@@ -29,8 +29,9 @@ const WATER_LEVEL: CatalogSourceType = 'grib2-waterlevel';
  * chip, the currently-active tag chips, and — last, pushed to the right so it
  * doesn't read as a fourth kind of current — the Water level pill. Counts
  * follow the other active filters (tags, search, Installed), so a pill's
- * number is what the list shows when that pill alone is selected. Below 1280px
- * (incl. 1024×600 helm panels) the pills drop the "(GRIB2)" part to keep Water level in view.
+ * number is what the list shows when that pill alone is selected. The pills
+ * use the short names (the content column is too narrow for "(GRIB2)"
+ * and Water level both); the format is in the tooltip and accessible name.
  *
  * The full tag vocabulary (a dozen+ entries in the real catalog) opens in a
  * bottom sheet instead of being splashed across the screen — on a 7" helm
@@ -112,10 +113,7 @@ export function QuickFilters({ availableTags }: { availableTags: string[] }) {
               className={`h-2 w-2 shrink-0 rounded-full ${active ? 'ring-2 ring-bg' : 'ring-1 ring-fg/30'}`}
               style={{ backgroundColor: colors[color] }}
             />
-            <span>
-              {TYPE_BADGE[value]}
-              <span className="hidden xl:inline"> ({TYPE_QUALIFIER[value]})</span>
-            </span>
+            <span>{TYPE_BADGE[value]}</span>
             <span className="tabular-nums opacity-80">{countOf(value)}</span>
           </button>
         );
@@ -173,7 +171,10 @@ export function QuickFilters({ availableTags }: { availableTags: string[] }) {
             aria-pressed={waterLevelActive}
             aria-label={`Water level, ${datasetCount(countOf(WATER_LEVEL))}`}
             title={TYPE_DETAIL[WATER_LEVEL]}
-            className={`flex items-center gap-1.5 border ${pillClass(false)} ${waterLevelActive ? 'font-semibold text-bg' : 'text-muted'}`}
+            // Not pillClass(): its text-muted would beat text-bg on the active (type-coloured) background.
+            className={`flex min-h-9 shrink-0 items-center gap-1.5 rounded-full border px-3.5 text-xs transition-colors ${
+              waterLevelActive ? 'font-semibold text-bg' : 'bg-surface-2 font-medium text-muted'
+            }`}
             style={{ borderColor: waterLevelColor, backgroundColor: waterLevelActive ? waterLevelColor : undefined }}
           >
             <span
