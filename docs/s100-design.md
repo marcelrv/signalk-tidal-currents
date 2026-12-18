@@ -20,11 +20,11 @@ released with the S-111/S-104 writer, 1.4.1 with ISO 19115 bounds for files
 crossing ±180°. A review of this plan against the
 code and that release changed the plan below (in-process interface, one
 coding format per file, native grids, child process, antimeridian, no cost for
-users who do not use S-100). Status: the groundwork (sampler, types,
-writer) is merged in #21; `/coverage` and the `tidalCurrentsS100` handle are
-in #23; `GET /s111` and the in-process `s111()` (subproject 6) are implemented
-in this PR, with the measurements in [s100-bench.md](s100-bench.md). `/s104`
-and change events are next.
+users who do not use S-100). Status: all merged. The groundwork (sampler,
+types, writer) in #21; `/coverage` and the `tidalCurrentsS100` handle in #23;
+`GET /s111` and the in-process `s111()` (subproject 6) in #33, with the
+measurements in [s100-bench.md](s100-bench.md); change events in #37; `/s104`
+and `s104()` in #38; `s104Levels()` in #39; the S-100 file names in #40.
 
 ## Decisions and rejected options
 
