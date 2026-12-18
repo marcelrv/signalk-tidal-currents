@@ -898,11 +898,11 @@ const s100OpenApi = {
               'No body. Not produced by the plugin: it can only come from the host HTTP layer (the Express weak ETag) answering If-None-Match. Clients must not rely on it; the body `etag` is the contract.',
           },
           '400': S100_ERROR_RESPONSE(
-            'Bad or repeated bbox, or a quantity other than current / waterLevel. Only answered once data is loaded (current data, or water level for the default and `quantity=waterLevel`): while none is, the same request gets 503.',
+            'Bad or repeated bbox, or a quantity other than current / waterLevel. Only answered once data the request can use is loaded (current data, or water level for the default and `quantity=waterLevel`; an invalid quantity never counts water level): while none is, the same request gets 503.',
           ),
           '500': S100_ERROR_RESPONSE('The coverage could not be computed. Fixed message `coverage unavailable`: no internal detail.'),
           '503': S100_ERROR_RESPONSE(
-            'The plugin is stopped, or no data is loaded at all (no GRIB, UTCEF or harmonic current data and, unless `quantity=current`, no water-level data either: water level alone answers the default and `quantity=waterLevel` with 200). Takes precedence over parameter validation: an invalid bbox or quantity gets 503 while nothing is loaded, and 400 once it is. Fixed messages: no internal detail.',
+            'The plugin is stopped, or no data is loaded at all (no GRIB, UTCEF or harmonic current data and, unless `quantity=current`, no water-level data either: water level alone answers the default and `quantity=waterLevel` with 200). Takes precedence over parameter validation: an invalid bbox or quantity gets 503 while no data the request can use is loaded, and 400 once it is. Water level counts only for the default and `quantity=waterLevel`, so with water level alone an invalid quantity gets 503. Fixed messages: no internal detail.',
           ),
         },
       },
