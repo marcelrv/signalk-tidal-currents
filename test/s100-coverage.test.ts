@@ -1100,7 +1100,7 @@ process.exit(0);
     );
     assert.equal(lines[at('s111 http')], 'MARK s111 http 400');
     assert.equal(lines[at('s111 handle')], 'MARK s111 handle CurrentsApiError 400');
-    const s111Loads = loads(s111Begin, lines.length).filter(own).filter(s100);
+    const s111Loads = loads(s111Begin, at('s104 begin')).filter(own).filter(s100);
     for (const name of ['s100S111Route', 's100S111', 's100Writer', 's100Queue', 's100Pool', 's100Generation', 's100Http'])
       assert.ok(
         s111Loads.some((u) => u.endsWith(`/${name}.js`)),

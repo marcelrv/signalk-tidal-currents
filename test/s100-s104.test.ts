@@ -22,6 +22,7 @@ import { createGribSource } from '../dist/gribcurrents.js';
 import { LevelSeries, WaterLevelData, levelSeriesInRange, waterLevelSeriesSample } from '../dist/gribwaterlevel.js';
 import { WATER_LEVEL_DATUM_VALIDATED, waterLevelSourceEtag, waterLevelSourcesOf } from '../dist/s100Coverage.js';
 import { generationStats } from '../dist/s100Generation.js';
+import { prepareLevelSeries } from '../dist/s100SampleLevel.js';
 import { S100BudgetError, S100NoDataError, columnRuns, rowIndexes } from '../dist/s100Sample.js';
 import {
   levelCellMask,
@@ -426,6 +427,10 @@ test('503 without water level (also with current data), a failing load is a fixe
   const hint = errOf(await run(state, q(1, '', '30,40,31,41')));
   assert.equal(hint.status, 404);
   assert.match(hint.body.error, /without a served vertical datum.*\/coverage/);
+  const hintLate = errOf(await run(state, `bbox=30,40,31,41&start=${iso(T0 + 50 * HOUR)}&end=${iso(T0 + 60 * HOUR)}`));
+  assert.equal(hintLate.status, 404);
+  assert.match(hintLate.body.error, /in the box/, 'the hint is box-only, like /coverage: a window with no values still points to it');
+  assert.match(hintLate.body.error, /without a served vertical datum.*\/coverage/);
   const late = errOf(await run(state, `bbox=${BOX}&start=${iso(T0 + 50 * HOUR)}&end=${iso(T0 + 60 * HOUR)}`));
   assert.equal(late.status, 404, 'a window after the data');
 });
@@ -480,7 +485,8 @@ test('res keeps every res-th node from index 0, and the window brings in the bra
   const [inst] = out.instances;
   assert.deepEqual(inst.times, [T0 + 2 * HOUR, T0 + 4 * HOUR], 'a window between two slots still gets times that cover it');
   assert.deepEqual([inst.grid.columns, inst.grid.rows], [3, 3]);
-  assert.deepEqual(inst.grid.spacing, [0.2, 0.2].map((x) => (inst.grid.spacing[0] === x ? x : inst.grid.spacing[1])) as [number, number]);
+  near(inst.grid.spacing[0], 0.2, 1e-9);
+  near(inst.grid.spacing[1], 0.2, 1e-9);
   assert.deepEqual(
     Array.from(out.values[0].heights[0]),
     [0, 2, 4, 10, 12, 14, 20, 22, 24].map((v) => v + 200),
@@ -635,6 +641,17 @@ test('over the budget: S100BudgetError with verified suggestions for res and end
     dataDirOf({ 'A_wl_lat.grb2': levels([0, 1, 2, 3], (h) => (h < 2 ? Array.from({ length: 25 }, (_, k) => (k % 2 ? NaN : 1)) : NaN)) }),
   );
   await assert.rejects(sampleS104Grid(sampleOf(land), { budget: 60 }), (e: any) => e instanceof S100BudgetError);
+  // The only value is at node (1, 1) of slot 3: res=2 skips the node and the shortened end skips the slot, so both fitting
+  // candidates would hold nothing: they are in `bound`, none in `suggestion`.
+  const only = load(
+    dataDirOf({ 'A_wl_lat.grb2': levels([0, 1, 2, 3], (h) => Array.from({ length: 25 }, (_, k) => (h === 3 && k === 6 ? 1 : NaN))) }),
+  );
+  await assert.rejects(sampleS104Grid(sampleOf(only), { budget: 60 }), (e: any) => {
+    assert.ok(e instanceof S100BudgetError);
+    assert.deepEqual(e.suggestion, {});
+    assert.deepEqual(e.bound, { stride: 2, end: T0 + HOUR });
+    return true;
+  });
   // The ok path with the suggestion.
   const out = await sampleS104Grid({ ...req, stride: 2 }, { budget: 60 });
   assert.equal(out.instances[0].grid.columns, 3);
@@ -756,6 +773,7 @@ test('ETag: changes when a water-level file or a separation grid changes (load s
   // A changed water-level file.
   const wl = path.join(dir, 'waterlevel', 'A_wl_lat.grb2');
   fs.writeFileSync(wl, encodeGrib2File(levels([0, 1, 2], 3, { n: 5, d: 0.2 })));
+  fs.utimesSync(wl, new Date(Date.now() + 9000), new Date(Date.now() + 9000));
   const d3 = load(dir);
   assert.notEqual(s104Etag(d3, req, s104Contributing(d3, req) as any), e2);
   // The coverage etag of one contributing series changes -> the file ETag changes (even with the same fileSigs elsewhere).
@@ -778,6 +796,7 @@ test('the job recomputes after a reload: the answer carries the new ETag', async
   first.reader.destroy();
   const wl = path.join(dir, 'waterlevel', 'A_wl_lat.grb2');
   fs.writeFileSync(wl, encodeGrib2File(levels([0, 1, 2, 3], 2)));
+  fs.utimesSync(wl, new Date(Date.now() + 9000), new Date(Date.now() + 9000));
   state.waterLevel!.invalidate();
   const second = await run(state, q(3));
   assert.equal(second.kind, 'file');
@@ -1083,4 +1102,24 @@ test('real writer: the file reads back with verticalDatum and the sampled height
     mds.close();
   }
   await until(() => leftovers().length === 0, 'the temp dirs are gone');
+});
+
+test('prepareLevelSeries rejects with AbortError when the signal aborts between chunks, and before a series', async () => {
+  const data = load(dataDirOf({ 'A_wl_lat.grb2': levels([0, 1, 2], 1, { n: 60, d: 0.01 }) }));
+  const ac = new AbortController();
+  let turns = 0;
+  await assert.rejects(
+    prepareLevelSeries(
+      data.series,
+      async () => {
+        if (++turns === 2) ac.abort();
+      },
+      ac.signal,
+    ),
+    (e: any) => e.name === 'AbortError',
+  );
+  assert.equal(turns, 2, 'it stopped at the first check after the abort');
+  const pre = new AbortController();
+  pre.abort();
+  await assert.rejects(prepareLevelSeries(data.series, undefined, pre.signal), (e: any) => e.name === 'AbortError');
 });
