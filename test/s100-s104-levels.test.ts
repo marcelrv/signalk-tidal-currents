@@ -105,6 +105,8 @@ test('capabilities: present, deep-frozen, and the handle stays apiVersion 1', ()
 test('validation: points, times and verticalDatum are refused with a 400', async () => {
   const api = apiOf(stateOf(mixedDir()));
   const ok: [number, number][] = [IN_BOX];
+  const holey = [IN_BOX, IN_BOX, IN_BOX];
+  delete holey[1];
   const cases: Array<[string, () => Promise<unknown>]> = [
     ['points not an array', () => api.s104Levels('x' as never, T(0), T(1))],
     ['no points', () => api.s104Levels([], T(0), T(1))],
@@ -117,7 +119,7 @@ test('validation: points, times and verticalDatum are refused with a 400', async
     ['lon below -180', () => api.s104Levels([[-181, 0]], T(0), T(1))],
     ['lat above 90', () => api.s104Levels([[0, 90.5]], T(0), T(1))],
     ['a sparse array', () => api.s104Levels(new Array(3) as never, T(0), T(1))],
-    ['a hole between points', () => api.s104Levels([IN_BOX, , IN_BOX] as never, T(0), T(1))],
+    ['a hole between points', () => api.s104Levels(holey as never, T(0), T(1))],
     ['no start', () => api.s104Levels(ok, undefined as never, T(1))],
     ['no end', () => api.s104Levels(ok, T(0), undefined as never)],
     ['unparseable start', () => api.s104Levels(ok, 'yesterday', T(1))],
