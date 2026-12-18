@@ -326,7 +326,12 @@ interface GridPiece {
  */
 const unselectable = isUnselectableSourceId;
 
-function currentSources(state: ApiState, ctx: ResolveCtx, box: BboxWrap): SourceOut[] {
+/**
+ * `skipCounts`: the box-independent listing of {@link coverageSnapshot}. Nothing is counted or scanned per node or per
+ * station for the box (no `nodesInBox`, no `gridNodesInBox` / `gridHasValueInBox` / `ranksIn`): every dataset counts as
+ * reaching the box, and `nodesInBox` is meaningless. Off for `/coverage`, whose output is unchanged.
+ */
+function currentSources(state: ApiState, ctx: ResolveCtx, box: BboxWrap, skipCounts = false): SourceOut[] {
   const statMemo: StatMemo = new Map();
   const versions = state.datasetVersions?.();
   const out: SourceOut[] = [];
@@ -366,7 +371,7 @@ function currentSources(state: ApiState, ctx: ResolveCtx, box: BboxWrap): Source
     if (utcefByFile) return utcefByFile;
     utcefByFile = new Map();
     const items = ctx.utcef!.currentStations;
-    const inBox = new Set(ranksIn(ctx.utcefIndex!.points, box));
+    const inBox = skipCounts ? null : new Set(ranksIn(ctx.utcefIndex!.points, box));
     for (let r = 0; r < items.length; r++) {
       const st = items[r];
       const key = st.file ?? '';
@@ -375,7 +380,7 @@ function currentSources(state: ApiState, ctx: ResolveCtx, box: BboxWrap): Source
       s.arcs.push({ start: st.longitude, width: 0 });
       if (st.latitude < s.south) s.south = st.latitude;
       if (st.latitude > s.north) s.north = st.latitude;
-      if (inBox.has(r)) s.inBox++;
+      if (!inBox || inBox.has(r)) s.inBox++;
       if (st.file !== undefined) s.files.add(st.file);
     }
     return utcefByFile;
@@ -447,6 +452,7 @@ function currentSources(state: ApiState, ctx: ResolveCtx, box: BboxWrap): Source
   const gridInBox = new Map<GridSeries['grid'], boolean>();
   const fileInBox = new Map<string, boolean>();
   const fileTouchesBox = (file: string): boolean => {
+    if (skipCounts) return true;
     let r = fileInBox.get(file);
     if (r !== undefined) return r;
     r = false;
@@ -531,7 +537,7 @@ function currentSources(state: ApiState, ctx: ResolveCtx, box: BboxWrap): Source
         const arcs = capable.map((s) => ({ start: s.longitude, width: 0 }));
         const south = capable.reduce((a, s) => Math.min(a, s.latitude), 90);
         const north = capable.reduce((a, s) => Math.max(a, s.latitude), -90);
-        const inBox = ranksIn(index, box).filter((r) => isVectorCapable(index.items[r])).length;
+        const inBox = skipCounts ? capable.length : ranksIn(index, box).filter((r) => isVectorCapable(index.items[r])).length;
         // The pair the data was loaded from (recorded at load time): two stats, no directory walk.
         const loaded = ctx.harmonics!.loadedFiles;
         const ident: Ident = {
@@ -587,10 +593,10 @@ function currentSources(state: ApiState, ctx: ResolveCtx, box: BboxWrap): Source
         arcs.push({ start: g.lon0, width: g.globalLon || lonSpan >= 360 - g.di / 2 ? 360 : lonSpan });
         south = Math.min(south, g.lat0);
         north = Math.max(north, g.lat0 + (g.nj - 1) * g.dj);
-        const here = gridNodesInBox(g, box);
+        const here = skipCounts ? 1 : gridNodesInBox(g, box);
         nodes += here;
         // Listed only if the sampler would write a value in the box (a node's own stored u and v at this depth), not just a node.
-        if (here > 0 && !defined) defined = gridHasValueInBox(slots === series.slots ? series : { ...series, slots }, box);
+        if (here > 0 && !defined) defined = skipCounts || gridHasValueInBox(slots === series.slots ? series : { ...series, slots }, box);
         if (!finest || g.di * g.dj < finest.di * finest.dj) finest = g;
         for (const s of slots) times.add(s.time);
       }
@@ -623,6 +629,48 @@ function currentSources(state: ApiState, ctx: ResolveCtx, box: BboxWrap): Source
   };
   for (const make of order) make();
   return out;
+}
+
+// ── Change snapshot ──
+
+/** One current entry of the box-independent listing, as the change events key and compare them. */
+export interface CoverageSnapshotEntry {
+  quantity: 'current' | 'waterLevel';
+  id: string;
+  depth: CoverageDepthDto | null;
+  /** = `/coverage` `sources[].etag` of this entry. */
+  etag: string;
+  /** Position in the listing (the user's priority order). */
+  rank: number;
+  extent: { west: number; south: number; east: number; north: number };
+}
+
+const WORLD_BOX: BboxWrap = {
+  west: -180,
+  south: -90,
+  east: 180,
+  north: 90,
+  crosses: false,
+  parts: [{ west: -180, south: -90, east: 180, north: 90 }],
+};
+
+/**
+ * The entries of every dataset in priority order, for change events: the same enumeration and the same per-entry ETag as
+ * `/coverage` (so an event's `etag` equals what `/coverage` reports), over the whole world and WITHOUT counting nodes
+ * or stations for a box: O(datasets) (plus one pass over a UTCEF dataset's stations for its extent). Water level joins
+ * with subproject 8b. Empty when no current data is loaded.
+ */
+export function coverageSnapshot(state: ApiState): CoverageSnapshotEntry[] {
+  if (noCurrentData(state)) return [];
+  const ctx = createResolveCtxForBox(state, stationReachKm(state), WORLD_BOX);
+  return currentSources(state, ctx, WORLD_BOX, true).map((s, rank) => ({
+    quantity: 'current',
+    id: s.dto.id,
+    depth: s.dto.depth ?? null,
+    etag: s.dto.etag,
+    rank,
+    extent: s.dto.extent,
+  }));
 }
 
 /** The source-type order of the resolver (the dataset stack orders within a type); shared with the `/s111` ETag. */

@@ -441,10 +441,18 @@ interface TidalCurrentsS100ApiV1 {
         destroy(): void;
       }
   >;
-  // s104(...) and onChange(listener) are reserved for later versions and not on the handle yet.
+  // Change events: one diff event per coalesced (500 ms) download / delete / priority change / reload.
+  onChange(listener: (event: S100ChangeEvent) => void): () => void; // returns unsubscribe (idempotent)
+  // s104(...) is reserved for a later version and not on the handle yet.
 }
 ```
 
+- `onChange(listener)` calls `listener(event)` asynchronously with `{ seq, instance, at, reasons, changes }`; each
+  change is `{ id, quantity, depth, change: 'added'|'updated'|'removed'|'reranked', etag, rank, bbox }` (`etag` equals the
+  `/coverage` entry, `bbox` the affected area, `west > east` crosses ±180, `null` = everything). Reasons: `download`,
+  `delete`, `priority`, `reload`, `restart`. A different `instance` (every plugin start) means resync from `/coverage`.
+  Listeners survive stop/start. With no listener the plugin computes nothing. The same events stream as SSE from
+  `GET /plugins/signalk-tidal-currents/s100/events` (no replay). Water-level entries follow with the water-level work.
 - `coverage` returns exactly the JSON of
   `GET /plugins/signalk-tidal-currents/coverage?bbox=west,south,east,north[&quantity=current|waterLevel]`:
   the data sources that reach the box in the user's priority order (extent,

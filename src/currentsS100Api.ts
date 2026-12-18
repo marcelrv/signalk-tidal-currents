@@ -18,6 +18,9 @@
  * src/api.ts: the lazy import of src/s100S111Route.ts) and resolves with the
  * file as a once-consumable body; errors reject with the same status and body.
  *
+ * `onChange(listener)` registers on the change hub (src/changeEvents.ts, core: a Set and `notify`; the diff code,
+ * src/s100Events.ts, loads on the first debounced run, i.e. only once somebody listens).
+ *
  * Zero cost: this module imports NO S-100 runtime code (only the api.ts stubs,
  * whose dynamic imports run on the first `coverage()` / `s111()` call). Creating the
  * handle is one tiny frozen object. It is deliberately not named `s100*` so
@@ -32,12 +35,15 @@
 import type { Writable } from 'node:stream';
 
 import { ApiState, handleCoverage, s111InProcess } from './api.js';
+import { ChangeHub, S100ChangeEvent, createChangeHub } from './changeEvents.js';
 import { CURRENTS_API_PROVIDER_ID, CurrentsApiError, definedOnly, invoke } from './currentsApi.js';
 
 /** PropertyValues name the handle is emitted under. */
 export const S100_API_PROPERTY = 'tidalCurrentsS100';
 /** Contract version; bump only on a change that would break a consumer. */
 export const S100_API_VERSION = 1;
+
+export type { S100Change, S100ChangeBbox, S100ChangeEvent, S100ChangeReason } from './changeEvents.js';
 
 /** S-100 vertical depth of a current source / file: metres below datum 3 (MSL); `null` = surface values. */
 export interface CoverageDepthDto {
@@ -214,17 +220,31 @@ export interface TidalCurrentsS100ApiV1 {
    * (plugin stopped, no data loaded, or the generation queue is full: `retryAfterSec`), 500.
    */
   s111(bbox: S100Bbox, opts?: S111InProcessOptions): Promise<S111InProcessResult>;
-  /** Declared for the contract, NOT on the object yet (types only), as are `s104` (8c) and `onChange` (subproject 7). Consumers must feature-detect them.
+  /**
+   * Change events: `listener` is called (asynchronously, never inside the trigger's call stack, each listener in its own
+   * try/catch) with one {@link S100ChangeEvent} after a download, delete, priority/stack change or hand-dropped file
+   * changed what `/coverage` lists. Events are DIFFS of the box-independent listing (added / updated / removed / reranked
+   * per entry with the affected `bbox`), coalesced over 500 ms, never empty. Returns an idempotent `unsubscribe`.
+   * Subscribing is the only cost: with no listener the plugin computes nothing. Listeners survive stop/start of the
+   * plugin; nothing fires while it is stopped; on each start (when a listener exists) `instance` changes, `seq` restarts
+   * at 1 and one event with reasons ['restart'] lists everything current as `added`: resync from that.
+   * The same events are served as SSE at `GET /plugins/signalk-tidal-currents/s100/events`.
+   */
+  onChange(listener: (event: S100ChangeEvent) => void): () => void;
+  /** Declared for the contract, NOT on the object yet (types only), as is `s104` (8c). Consumers must feature-detect it.
    * Same contract as `GET /s104` (no `step`, grid only): `start`, `end`, `source`, `layout: 'grid'`, `res`. */
   s104?(bbox: S100Bbox, opts: { start?: string; end?: string; source?: string; layout?: 'grid'; res?: number }): Promise<unknown>;
-  onChange?(listener: (event: unknown) => void): () => void;
 }
 
 /**
  * Builds the handle. `isRunning` gates every call: while it returns false
  * (before start(), after stop()) `coverage` rejects with status 503.
  */
-export function createS100Api(state: ApiState, isRunning: () => boolean): TidalCurrentsS100ApiV1 {
+export function createS100Api(
+  state: ApiState,
+  isRunning: () => boolean,
+  hub: ChangeHub = createChangeHub(state, isRunning),
+): TidalCurrentsS100ApiV1 {
   return Object.freeze({
     apiVersion: S100_API_VERSION,
     providerId: CURRENTS_API_PROVIDER_ID,
@@ -237,6 +257,10 @@ export function createS100Api(state: ApiState, isRunning: () => boolean): TidalC
         {},
         definedOnly({ bbox: `${b.west},${b.south},${b.east},${b.north}`, quantity: opts?.quantity }),
       ) as Promise<CoverageDto>;
+    },
+    onChange(listener: (event: S100ChangeEvent) => void) {
+      if (typeof listener !== 'function') throw new TypeError('onChange: listener must be a function');
+      return hub.subscribe(listener);
     },
     s111(bbox: S100Bbox, opts?: S111InProcessOptions) {
       if (!isRunning()) return Promise.reject(new CurrentsApiError(503, { error: `${CURRENTS_API_PROVIDER_ID} is not running` }));
