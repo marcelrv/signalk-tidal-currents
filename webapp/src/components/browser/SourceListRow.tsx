@@ -2,7 +2,7 @@ import { useAppStore } from '../../store/useAppStore';
 import { DatasetEntry } from '../../api/types';
 import { SourceRow, displayStatus, estimatedSizeBytes } from '../../lib/sources';
 import { formatBytes } from '../../lib/format';
-import { TYPE_BADGE } from '../../lib/waterLevel';
+import { TYPE_BADGE, TYPE_DETAIL } from '../../lib/waterLevel';
 import { StatusDot } from '../shared/StatusBadge';
 import { ExpiryCountdown } from '../shared/ExpiryCountdown';
 import { DeleteDatasetButton } from '../shared/DeleteDatasetButton';
@@ -52,7 +52,9 @@ export function SourceListRow({
         <span className="min-w-0 flex-1">
           <span className="block truncate text-sm font-medium leading-tight">{row.name}</span>
           <span className="mt-0.5 flex items-center gap-1.5 truncate text-xs text-muted">
-            <span className="shrink-0 font-medium">{TYPE_BADGE[row.source.type]}</span>
+            <span className="shrink-0 font-medium" title={TYPE_DETAIL[row.source.type]}>
+              {TYPE_BADGE[row.source.type]}
+            </span>
             <span aria-hidden>·</span>
             <span className="truncate">{row.regionName}</span>
             <span aria-hidden>·</span>

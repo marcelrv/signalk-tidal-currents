@@ -3,16 +3,17 @@ import { useMemo, useState } from 'react';
 import { useAppStore } from '../../store/useAppStore';
 import { CatalogSourceType } from '../../api/types';
 import { rowsForSources } from '../../lib/sources';
-import { isWaterLevelType } from '../../lib/waterLevel';
+import { isWaterLevelType, TYPE_DETAIL, typeLabelLong } from '../../lib/waterLevel';
 import { useTheme } from '../../theme/ThemeProvider';
-import { THEME_COLORS } from '../../theme/palette';
+import { THEME_COLORS, ThemePalette } from '../../theme/palette';
 import { Icon } from '../shared/Icon';
 import { Modal } from '../shared/Modal';
 
-const TYPES: Array<{ value: CatalogSourceType; label: string }> = [
-  { value: 'utcef', label: 'UTCEF' },
-  { value: 'grib2', label: 'GRIB2' },
-  { value: 'harmonic', label: 'Harmonic' },
+/** Currents types, in default priority order (forecast wins, then astronomical, then legacy stations). */
+const TYPES: Array<{ value: CatalogSourceType; color: keyof ThemePalette }> = [
+  { value: 'grib2', color: 'typeGrib2' },
+  { value: 'utcef', color: 'typeUtcef' },
+  { value: 'harmonic', color: 'typeHarmonic' },
 ];
 
 /** Water level has its own pill (and colour) and is NOT part of "All": it only shows while selected. */
@@ -20,9 +21,11 @@ const WATER_LEVEL: CatalogSourceType = 'grib2-waterlevel';
 
 /**
  * Quick filters shared by both List and Map views (PRD §5.1). Everything
- * lives on ONE horizontally-scrollable line: the type pills, an "Installed"
- * toggle (shown once anything is installed), a single "Tags"
- * chip, and the currently-active tag chips. The full tag vocabulary (a dozen+
+ * lives on ONE horizontally-scrollable line: the currents type pills (each
+ * with its map colour dot and row count, so they double as the map legend),
+ * an "Installed" toggle (shown once anything is installed), a single "Tags"
+ * chip, the currently-active tag chips, and — last, pushed to the right so it
+ * doesn't read as a fourth kind of current — the Water level pill. The full tag vocabulary (a dozen+
  * entries in the real catalog) opens in a bottom sheet instead of being
  * splashed across the screen — on a 7" helm display the old tag wall consumed
  * more height than the dataset list itself.
@@ -34,11 +37,18 @@ export function QuickFilters({ availableTags }: { availableTags: string[] }) {
   const [tagsOpen, setTagsOpen] = useState(false);
   const catalog = useAppStore((s) => s.catalog);
   const { theme } = useTheme();
-  const waterLevelColor = THEME_COLORS[theme].typeWaterLevel;
-  const waterLevelCount = useMemo(
-    () => rowsForSources((catalog?.document?.sources ?? []).filter((s) => isWaterLevelType(s.type))).length,
-    [catalog],
-  );
+  const colors = THEME_COLORS[theme];
+  const waterLevelColor = colors.typeWaterLevel;
+  // Rows per catalog type, counted like the list counts them (one row per region file).
+  const counts = useMemo(() => {
+    const byType = new Map<string, number>();
+    for (const row of rowsForSources(catalog?.document?.sources ?? [])) {
+      byType.set(row.source.type, (byType.get(row.source.type) ?? 0) + 1);
+    }
+    return byType;
+  }, [catalog]);
+  const waterLevelCount = [...counts].reduce((n, [type, c]) => (isWaterLevelType(type) ? n + c : n), 0);
+  const currentsCount = TYPES.reduce((n, { value }) => n + (counts.get(value) ?? 0), 0);
   const waterLevelActive = filters.types.has(WATER_LEVEL);
 
   const toggleType = (t: CatalogSourceType) => {
@@ -66,37 +76,28 @@ export function QuickFilters({ availableTags }: { availableTags: string[] }) {
         onClick={() => setFilters({ types: new Set() })}
         className={pillClass(filters.types.size === 0)}
         aria-pressed={filters.types.size === 0}
+        title="All currents datasets (water level is a separate layer)"
       >
         All
+        {currentsCount > 0 && <span className="ml-1.5 tabular-nums opacity-80">{currentsCount}</span>}
       </button>
-      {TYPES.map(({ value, label }) => (
-        <button
-          key={value}
-          type="button"
-          onClick={() => toggleType(value)}
-          className={pillClass(filters.types.has(value))}
-          aria-pressed={filters.types.has(value)}
-        >
-          {label}
-        </button>
-      ))}
-      {waterLevelCount > 0 && (
-        <button
-          type="button"
-          onClick={() => toggleType(WATER_LEVEL)}
-          aria-pressed={waterLevelActive}
-          className={`flex items-center gap-1.5 border ${pillClass(false)} ${waterLevelActive ? 'font-semibold text-bg' : 'text-muted'}`}
-          style={{ borderColor: waterLevelColor, backgroundColor: waterLevelActive ? waterLevelColor : undefined }}
-        >
-          <span
-            aria-hidden
-            className="h-2 w-2 rounded-full"
-            style={{ backgroundColor: waterLevelActive ? 'currentColor' : waterLevelColor }}
-          />
-          Water level
-          <span className="tabular-nums opacity-80">{waterLevelCount}</span>
-        </button>
-      )}
+      {TYPES.map(({ value, color }) => {
+        const active = filters.types.has(value);
+        return (
+          <button
+            key={value}
+            type="button"
+            onClick={() => toggleType(value)}
+            className={`flex items-center gap-1.5 ${pillClass(active)}`}
+            aria-pressed={active}
+            title={TYPE_DETAIL[value]}
+          >
+            <span aria-hidden className="h-2 w-2 shrink-0 rounded-full ring-1 ring-bg/40" style={{ backgroundColor: colors[color] }} />
+            {typeLabelLong(value)}
+            <span className="tabular-nums opacity-80">{counts.get(value) ?? 0}</span>
+          </button>
+        );
+      })}
       {(hasInstalled || filters.installedOnly) && (
         <>
           <span aria-hidden className="mx-0.5 h-5 w-px shrink-0 bg-border" />
@@ -139,6 +140,27 @@ export function QuickFilters({ availableTags }: { availableTags: string[] }) {
               <Icon name="x" className="h-3 w-3" />
             </button>
           ))}
+        </>
+      )}
+      {(waterLevelCount > 0 || waterLevelActive) && (
+        <>
+          <span aria-hidden className="ml-auto mr-0.5 h-5 w-px shrink-0 bg-border" />
+          <button
+            type="button"
+            onClick={() => toggleType(WATER_LEVEL)}
+            aria-pressed={waterLevelActive}
+            title={TYPE_DETAIL[WATER_LEVEL]}
+            className={`flex items-center gap-1.5 border ${pillClass(false)} ${waterLevelActive ? 'font-semibold text-bg' : 'text-muted'}`}
+            style={{ borderColor: waterLevelColor, backgroundColor: waterLevelActive ? waterLevelColor : undefined }}
+          >
+            <span
+              aria-hidden
+              className="h-2 w-2 rounded-full"
+              style={{ backgroundColor: waterLevelActive ? 'currentColor' : waterLevelColor }}
+            />
+            Water level
+            <span className="tabular-nums opacity-80">{waterLevelCount}</span>
+          </button>
         </>
       )}
       {tagsOpen && (

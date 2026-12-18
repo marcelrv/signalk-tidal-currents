@@ -101,7 +101,8 @@ Both, deliberately:
 
 **The recommended way is the bundled Tidal Currents Manager webapp**
 (Signal K Admin UI → Webapps): it browses the tide/current catalog and
-downloads UTCEF, GRIB2, and harmonic datasets for your area with one tap —
+downloads Forecast (GRIB2), Astronomical (UTCEF), and Stations (legacy
+harmonic) datasets for your area with one tap —
 including storage checks, update detection, and per-dataset priorities, all
 into a single Data Directory automatically. For most users that's the whole
 story; the rest of this section is for advanced or offline setups.
