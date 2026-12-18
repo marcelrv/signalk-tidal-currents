@@ -460,6 +460,8 @@ function pluginConstructor(app: any) {
       };
       // S-100 change events: before each snapshot (only when somebody listens) the loaders are brought up to date with the
       // disk, since the snapshot's ETags come from live file stats while the loaders re-stat at most once a minute.
+      // Note: a broken harmonic pair, or a GRIB/UTCEF directory with an unstable file (pendingRetry), is re-parsed on each run
+      // while somebody listens (a run is at most one per debounce window and only after a trigger); accepted.
       state.refreshSources = () => {
         if (harmonicStamp() !== loadedStamp) attemptLoad();
         state.grib?.invalidate();
@@ -467,10 +469,10 @@ function pluginConstructor(app: any) {
         state.utcef?.invalidate();
         state.utcef?.get();
       };
+      // The manifest's CONTENT (small), not its size and mtime: a coarse-mtime filesystem can hide a same-size rewrite.
       const manifestStamp = (): string => {
         try {
-          const st = fs.statSync(manifestPath);
-          return `${st.size}:${st.mtimeMs}`;
+          return fs.readFileSync(manifestPath, 'utf8');
         } catch {
           return 'none';
         }
@@ -484,7 +486,7 @@ function pluginConstructor(app: any) {
         const manifestBefore = manifestStamp();
         // The follow-up may rewrite the manifest (a datum grid recorded in `datumDeps`), which changes which grid a
         // water-level source is served through and so its etag, after the debounce of the line above. Only when it did
-        // (also when it failed halfway): compared by the manifest's size and mtime.
+        // (also when it failed halfway): compared by its content.
         const afterFollowUp = () => {
           if (!running || manifestStamp() === manifestBefore) return;
           state.waterLevel?.invalidate();
@@ -962,7 +964,7 @@ const s100OpenApi = {
           '(box independent): per entry `added`, `updated` (its `etag` changed), `removed`, or `reranked` (same `etag`, the priority order moved), ' +
           'each with the area it affects (`bbox`, west > east crosses +-180, null = everything). Triggers: a download, a delete, a priority or stack change and a file ' +
           'dropped in by hand, coalesced into one event (500 ms after the last trigger, at most 2 s); an event is never empty, except the `restart` event, which may list no entry (it tells you the new `instance`). `rank` is the position in the full, box-independent listing (not the in-box rank of /coverage), and moving one entry can mark every entry whose relative place moved as `reranked`. The listing is built without counting nodes, so a dataset, depth or water-level series with no valued node in any box can appear as an extra `added` entry that /coverage never lists (harmless). A hand change in `waterlevel/` is noticed only when a change event run (any trigger) or an S-100 request checks the folder (no timer polls it). Framing: `:connected`, then `event: ready` ' +
-          '(`{instance, seq}`, sent once the plugin holds its baseline: whatever changes after it arrives as an event), then `event: change` with `id: <seq>` and the event as `data`; `:hb` every 15 s; `event: stopped` when the plugin stops, then the ' +
+          '(`{instance, seq}`, sent once the plugin holds its baseline: whatever changes after it arrives as an event; while the baseline keeps failing a client gets only `:connected` and heartbeats until it succeeds), then `event: change` with `id: <seq>` and the event as `data`; `:hb` every 15 s; `event: stopped` when the plugin stops, then the ' +
           'stream ends. No replay: after a reconnect, or when `instance` differs from the one you know, or `seq` skips, read /coverage again. ' +
           'On a plugin start with a listener the first event has reasons `["restart"]` and lists everything current as `added`. Same access rules and ' +
           'viewer cap as /downloads/events (non-admin viewers: at most 32 streams shared with it, then 503). Plugin router only (not on `/signalk/v2/api/currents`).',

@@ -148,7 +148,7 @@ export function createChangeHub(state: ApiState, isRunning: () => boolean, opts:
   let runs = 0;
   let retryMs = RETRY_MS;
   let failureLogged = false;
-  let baselineWaiters: Set<() => void> | null = null;
+  let baselineWaiters: Set<{ cb: () => void; active: boolean }> | null = null;
 
   const count = (): number => listeners?.size ?? 0;
 
@@ -227,6 +227,13 @@ export function createChangeHub(state: ApiState, isRunning: () => boolean, opts:
       } finally {
         computing = false;
       }
+      // Triggers that arrived while this run awaited (the import, the water-level read) are in the snapshot just taken:
+      // this run reports them (a 'reload' stays pending: it re-arms a follow-up).
+      for (const r of [...pending]) {
+        if (r === 'reload') continue;
+        reasons.add(r);
+        pending.delete(r);
+      }
       const triggered = reasons.size > 0; // before the run's own reload is added
       if (reloadDuringRun && reasons.size === 0) reasons.add('reload');
       // 'reload' means a change the plugin did not cause itself: a manager action reads the sources right after it.
@@ -238,7 +245,14 @@ export function createChangeHub(state: ApiState, isRunning: () => boolean, opts:
       // The baseline is held: tell whoever waits for it (before any event of this run).
       const waiters = baselineWaiters;
       baselineWaiters = null;
-      for (const w of waiters ?? []) w();
+      for (const w of waiters ?? []) {
+        if (!w.active) continue;
+        try {
+          w.cb();
+        } catch (e) {
+          warn(`a baseline callback threw: ${e instanceof Error ? e.message : String(e)}`);
+        }
+      }
       if (restart) {
         // New instance: everything current as `added`, whatever the last snapshot was.
         emitEvent(new Set<S100ChangeReason>(['restart']), mod.diffSnapshots(null, next));
@@ -247,8 +261,9 @@ export function createChangeHub(state: ApiState, isRunning: () => boolean, opts:
         if (changes.length > 0) emitEvent(reasons, changes);
       } else if (prev === null && triggered && reasons.size > 0) {
         // A trigger arrived before this first baseline was held: the baseline already includes its effect, and nothing
-        // before it can be diffed. Report everything as `added`, like a restart (the consumer re-reads).
-        emitEvent(reasons, mod.diffSnapshots(null, next));
+        // before it can be diffed. Report everything as `added`, like a restart (the consumer re-reads). Never empty.
+        const all = mod.diffSnapshots(null, next);
+        if (all.length > 0) emitEvent(reasons, all);
       }
     } catch (e) {
       // A run of a cancelled epoch is not a failure of the new one.
@@ -345,8 +360,12 @@ export function createChangeHub(state: ApiState, isRunning: () => boolean, opts:
         cb();
         return () => {};
       }
-      (baselineWaiters ??= new Set()).add(cb);
-      return () => void baselineWaiters?.delete(cb);
+      const w = { cb, active: true };
+      (baselineWaiters ??= new Set()).add(w);
+      return () => {
+        w.active = false; // also while the callbacks are being dispatched
+        baselineWaiters?.delete(w);
+      };
     },
     onStopped(cb) {
       (stopCallbacks ??= new Set()).add(cb);

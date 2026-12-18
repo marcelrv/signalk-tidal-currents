@@ -188,6 +188,16 @@ export type S111InProcessResult =
       destroy(): void;
     };
 
+/** Options of `tidalCurrentsS100.onChange`. */
+export interface S100OnChangeOptions {
+  /**
+   * Called once the plugin holds its baseline (at once when it already does), with the `instance` and the `seq` of the last
+   * event emitted so far: an event with a higher `seq` (same `instance`) is newer than anything you read after this call.
+   * The same moment as the `ready` frame of `GET /s100/events`.
+   */
+  onReady?(info: { instance: string; seq: number }): void;
+}
+
 export interface TidalCurrentsS100ApiV1 {
   readonly apiVersion: 1;
   readonly providerId: string;
@@ -228,9 +238,12 @@ export interface TidalCurrentsS100ApiV1 {
    * Subscribing is the only cost: with no listener the plugin computes nothing. Listeners survive stop/start of the
    * plugin; nothing fires while it is stopped; on each start (when a listener exists) `instance` changes, `seq` restarts
    * at 1 and one event with reasons ['restart'] lists everything current as `added`: resync from that.
+   * Ordering rule (one): events received while your first `/coverage` read is pending are queued and applied after you
+   * install the response; applying them is idempotent revalidation (If-None-Match), so order does not matter beyond that.
+   * `opts.onReady` says when the baseline is held, with the `instance` and the last `seq`, as the SSE `ready` frame does.
    * The same events are served as SSE at `GET /plugins/signalk-tidal-currents/s100/events`.
    */
-  onChange(listener: (event: S100ChangeEvent) => void): () => void;
+  onChange(listener: (event: S100ChangeEvent) => void, opts?: S100OnChangeOptions): () => void;
   /** Declared for the contract, NOT on the object yet (types only), as is `s104` (8c). Consumers must feature-detect it.
    * Same contract as `GET /s104` (no `step`, grid only): `start`, `end`, `source`, `layout: 'grid'`, `res`. */
   s104?(bbox: S100Bbox, opts: { start?: string; end?: string; source?: string; layout?: 'grid'; res?: number }): Promise<unknown>;
@@ -258,9 +271,15 @@ export function createS100Api(
         definedOnly({ bbox: `${b.west},${b.south},${b.east},${b.north}`, quantity: opts?.quantity }),
       ) as Promise<CoverageDto>;
     },
-    onChange(listener: (event: S100ChangeEvent) => void) {
+    onChange(listener: (event: S100ChangeEvent) => void, opts?: S100OnChangeOptions) {
       if (typeof listener !== 'function') throw new TypeError('onChange: listener must be a function');
-      return hub.subscribe(listener);
+      const unsubscribe = hub.subscribe(listener);
+      const onReady = opts?.onReady;
+      const unReady = typeof onReady === 'function' ? hub.onBaseline(() => onReady({ instance: hub.instance, seq: hub.seq })) : null;
+      return () => {
+        unReady?.();
+        unsubscribe();
+      };
     },
     s111(bbox: S100Bbox, opts?: S111InProcessOptions) {
       if (!isRunning()) return Promise.reject(new CurrentsApiError(503, { error: `${CURRENTS_API_PROVIDER_ID} is not running` }));

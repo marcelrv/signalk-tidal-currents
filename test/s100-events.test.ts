@@ -1610,3 +1610,121 @@ test(
     slow.close();
   }),
 );
+
+// ── Review round 3 ──
+
+test(
+  'events: a trigger that arrives while the first baseline awaits the water-level read is reported (the snapshot already holds its effect)',
+  withTimers(async () => {
+    const r = rig({ 'a.grb2': A() }, [entry('a')]);
+    let release: (() => void) | null = null;
+    r.state.waterLevel = {
+      get: () => new Promise((res) => (release = () => res(null))),
+      invalidate() {},
+    };
+    r.hub.subscribe((e) => r.events.push(e));
+    await settle(1); // the baseline run waits for the water-level read
+    r.write('b.grb2', A());
+    r.stack = [...r.stack, entry('b')];
+    r.hub.notify('download'); // arrives during the await
+    (release as unknown as () => void)();
+    await flush();
+    assert.equal(r.events.length, 1);
+    assert.deepEqual(r.events[0].reasons, ['download']);
+    assert.deepEqual(
+      r.events[0].changes.map((c) => [c.id, c.change]),
+      [
+        ['A', 'added'],
+        ['B', 'added'],
+      ],
+    );
+    r.state.waterLevel = undefined;
+    await settle(2000);
+    assert.equal(r.events.length, 1, 'the follow-up does not re-emit it');
+  }),
+);
+
+test(
+  'events: a trigger during a later run is reported by that run, with its reasons',
+  withTimers(async () => {
+    const r = rig({ 'a.grb2': A() }, [entry('a')]);
+    await listen(r);
+    let release: (() => void) | null = null;
+    r.state.waterLevel = { get: () => new Promise((res) => (release = () => res(null))), invalidate() {} };
+    r.write('b.grb2', A());
+    r.stack = [...r.stack, entry('b')];
+    r.hub.notify('download');
+    await settle(500); // the run waits for the water-level read
+    r.hub.notify('priority'); // during the await
+    (release as unknown as () => void)();
+    await flush();
+    r.state.waterLevel = undefined;
+    assert.equal(r.events.length, 1);
+    assert.deepEqual(r.events[0].reasons, ['download', 'priority']);
+  }),
+);
+
+test(
+  'events: an empty first-baseline event is never emitted (a restart event with no entry still is)',
+  withTimers(async () => {
+    const state: ApiState = { data: null, error: 'no data' };
+    const hub = createChangeHub(state, () => true, { warn: () => {} });
+    const got: S100ChangeEvent[] = [];
+    hub.subscribe((e) => got.push(e));
+    hub.notify('priority');
+    await settle(1);
+    assert.equal(got.length, 0);
+    hub.onStart();
+    await settle(1);
+    assert.equal(got.length, 1);
+    assert.deepEqual(got[0].reasons, ['restart']);
+    assert.deepEqual(got[0].changes, []);
+  }),
+);
+
+test(
+  'events: a baseline callback that throws does not stop the others; a remover works while the callbacks are dispatched',
+  withTimers(async () => {
+    const r = rig({ 'a.grb2': A() }, [entry('a')]);
+    const warnings: string[] = [];
+    const hub = createChangeHub(r.state, () => true, { warn: (m) => warnings.push(m) });
+    hub.subscribe(() => {});
+    const calls: string[] = [];
+    let offSecond: () => void = () => {};
+    hub.onBaseline(() => {
+      calls.push('first');
+      offSecond(); // removes the next one during dispatch
+    });
+    offSecond = hub.onBaseline(() => calls.push('second'));
+    hub.onBaseline(() => {
+      throw new Error('cb boom');
+    });
+    hub.onBaseline(() => calls.push('last'));
+    await settle(1);
+    assert.deepEqual(calls, ['first', 'last']);
+    assert.equal(warnings.filter((w) => /baseline callback threw/.test(w)).length, 1);
+  }),
+);
+
+test(
+  'events: in-process onChange({ onReady }) reports instance and seq once the baseline is held, and not after an unsubscribe',
+  withTimers(async () => {
+    const r = rig({ 'a.grb2': A() }, [entry('a')]);
+    const api = createS100Api(r.state, () => true, r.hub);
+    const ready: Array<{ instance: string; seq: number }> = [];
+    const un = api.onChange(() => {}, { onReady: (i) => ready.push(i) });
+    assert.deepEqual(ready, []);
+    await settle(1);
+    assert.deepEqual(ready, [{ instance: r.hub.instance, seq: 0 }]);
+    const later: unknown[] = [];
+    api.onChange(() => {}, { onReady: (i) => later.push(i) });
+    assert.equal(later.length, 1, 'already held: at once');
+    un();
+    const r2 = rig({ 'a.grb2': A() }, [entry('a')]);
+    const api2 = createS100Api(r2.state, () => true, r2.hub);
+    let never = 0;
+    api2.onChange(() => {}, { onReady: () => never++ })();
+    await settle(1);
+    assert.equal(never, 0);
+  }),
+);
