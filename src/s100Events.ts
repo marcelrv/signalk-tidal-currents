@@ -52,6 +52,7 @@ export async function loadLevel(state: ApiState): Promise<WaterLevelData | null>
   const holder = state.waterLevel;
   if (!holder) return null;
   try {
+    holder.refresh?.(); // a hand change in waterlevel/ is seen now, not after the throttle
     return await holder.get();
   } catch (e) {
     if (!loggedFailures.has(holder)) {

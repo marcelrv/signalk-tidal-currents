@@ -371,41 +371,54 @@ test(
 );
 
 test(
-  'events: runs never overlap; a notify during a run is handled by the next one',
+  'events: runs never overlap; a change that lands during a run is reported by the next one',
   withTimers(async () => {
     const r = rig({ 'a.grb2': A() }, [entry('a')]);
-    let running = 0;
-    let maxRunning = 0;
-    let gate: (() => void) | null = null;
+    let injected = false;
     const slow = createChangeHub(r.state, () => true, {
       load: async () => {
-        running++;
-        maxRunning = Math.max(maxRunning, running);
-        if (gate === null && slow.stats.snapshotHeld) await new Promise<void>((res) => (gate = res));
-        running--;
-        return import('../dist/s100Events.js') as Promise<S100EventsModule>;
+        const mod = await import('../dist/s100Events.js');
+        return {
+          ...mod,
+          diffSnapshots(prev, next) {
+            const out = mod.diffSnapshots(prev, next);
+            if (prev !== null && !injected) {
+              // After this run's snapshot was taken: a change only the follow-up run can see.
+              injected = true;
+              r.write('c.grb2', A());
+              r.stack = [...r.stack, entry('c')];
+              slow.notify('delete');
+              assert.equal(slow.stats.timerArmed, false, 'no second run while this one is busy');
+            }
+            return out;
+          },
+        } as S100EventsModule;
       },
       warn: () => {},
     });
     const got: S100ChangeEvent[] = [];
-    slow.subscribe((e) => got.push(e));
+    slow.subscribe((e) => {
+      got.push(e);
+    });
     await settle(1); // baseline
     r.write('b.grb2', A());
     r.stack = [entry('a'), entry('b')];
     slow.notify('download');
-    mock.timers.tick(500); // run 1 starts and waits at the gate
-    await flush();
-    slow.notify('delete'); // arrives during run 1: no second concurrent run, no timer yet
-    mock.timers.tick(500);
-    await flush();
-    assert.equal(running, 1);
-    (gate as unknown as () => void)();
-    await flush();
-    mock.timers.tick(500); // the re-armed run
-    await flush();
-    assert.equal(maxRunning, 1);
+    await settle(500); // run 1 reports B and, while busy, C appears
     assert.equal(got.length, 1);
     assert.deepEqual(got[0].reasons, ['download']);
+    assert.deepEqual(
+      got[0].changes.map((c) => [c.id, c.change]),
+      [['B', 'added']],
+    );
+    assert.equal(slow.stats.timerArmed, true, 'the follow-up run is armed');
+    await settle(500);
+    assert.equal(got.length, 2);
+    assert.deepEqual(got[1].reasons, ['delete']);
+    assert.deepEqual(
+      got[1].changes.map((c) => [c.id, c.change]),
+      [['C', 'added']],
+    );
   }),
 );
 
@@ -667,9 +680,9 @@ test(
       Connection: 'keep-alive',
       'X-Accel-Buffering': 'no',
     });
-    assert.equal(res.chunks[0], ':connected\n\n');
-    assert.equal(res.chunks[1], `event: ready\ndata: ${JSON.stringify({ instance: r.hub.instance, seq: 0 })}\n\n`);
+    assert.deepEqual(res.chunks, [':connected\n\n'], '`ready` waits for the baseline');
     await settle(1); // the connection is the first listener: baseline
+    assert.equal(res.chunks[1], `event: ready\ndata: ${JSON.stringify({ instance: r.hub.instance, seq: 0 })}\n\n`);
     r.write('c.grb2', A());
     r.stack = [...r.stack, entry('c')];
     r.hub.notify('download');
@@ -766,25 +779,60 @@ test(
 );
 
 test('sse: /s100/events is on the plugin router (behind access readonly), not on the v2 mount, and is declared in the spec', () => {
-  const admin: string[] = [];
-  const pub: string[] = [];
-  const rec = (out: string[]) => (p: string) => void out.push(p);
+  const registered: Array<{ method: string; path: string; level: string }> = [];
+  const rec = (level: string) => (method: string) => (p: string) => void registered.push({ method, path: p, level });
+  const group = (level: string) => ({
+    get: rec(level)('GET'),
+    post: rec(level)('POST'),
+    put: rec(level)('PUT'),
+    delete: rec(level)('DELETE'),
+  });
   const plugin = pluginConstructor({});
-  plugin.registerWithRouter({
-    get: rec(admin),
-    post: rec(admin),
-    put: rec(admin),
-    delete: rec(admin),
-    access: () => ({ get: rec(pub), post: rec(pub), put: rec(pub), delete: rec(pub) }),
-  } as any);
-  assert.ok(pub.includes('/s100/events'));
-  assert.ok(!admin.includes('/s100/events'));
+  plugin.registerWithRouter({ ...group('admin'), access: (l: string) => group(l) } as any);
+  const events = registered.filter((x) => x.path === '/s100/events');
+  assert.deepEqual(events, [{ method: 'GET', path: '/s100/events', level: 'readonly' }]);
   const v2: string[] = [];
   registerRoutes({ get: (p: string) => void v2.push(p) }, { data: null, error: null });
   assert.ok(!v2.some((p) => p.includes('s100')));
   const spec = plugin.getOpenApi();
   assert.ok(spec.paths['/s100/events'].get.responses['200']);
   assert.ok(spec.components.schemas.S100ChangeEvent);
+});
+
+test('sse: through the real wiring, /downloads/events and /s100/events share ONE cap of public viewers', () => {
+  const dir = fs.mkdtempSync(path.join(ROOT, 'ev-cap-'));
+  fs.writeFileSync(path.join(dir, 'a.grb2'), encodeGrib2File(A()));
+  const plugin = pluginConstructor({
+    getDataDirPath: () => dir,
+    setPluginStatus() {},
+    setPluginError() {},
+    handleMessage() {},
+    securityStrategy: { isDummy: () => false },
+  });
+  const routes = new Map<string, (req: any, res: any) => void>();
+  const rec = (m: string) => (p: string, h: (req: any, res: any) => void) => void routes.set(`${m} ${p}`, h);
+  const group = { get: rec('GET'), post: rec('POST'), put: rec('PUT'), delete: rec('DELETE') };
+  plugin.registerWithRouter({ ...group, access: () => group } as any);
+  plugin.start({ dataDir: dir, publishDelta: false, catalogUrl: 'http://127.0.0.1:9/catalog.json' });
+  try {
+    const open = (route: string) => {
+      const res = new FakeRes();
+      routes.get(route)!({ params: {}, query: {}, skPrincipal: { permissions: 'readonly' } }, res);
+      return res;
+    };
+    const downloads = Array.from({ length: MAX_PUBLIC_SSE_CLIENTS }, () => open('GET /downloads/events'));
+    assert.ok(downloads.every((d) => d.head?.status === 200));
+    const refused = open('GET /s100/events');
+    assert.equal(refused.code, 503);
+    assert.equal(refused.head, null);
+    downloads[0].close();
+    const admitted = open('GET /s100/events');
+    assert.equal(admitted.head?.status, 200);
+    admitted.close();
+    for (const d of downloads.slice(1)) d.close();
+  } finally {
+    plugin.stop();
+  }
 });
 
 // ── Water level ──
@@ -1257,13 +1305,18 @@ test('events: through the plugin, a manager delete is ONE event with reasons [de
   plugin.start({ dataDir: dir, publishDelta: false, catalogUrl: 'http://127.0.0.1:9/catalog.json' });
   const got: S100ChangeEvent[] = [];
   const un = (emitted.tidalCurrentsS100 as ReturnType<typeof createS100Api>).onChange((e) => got.push(e));
-  await new Promise((res) => setTimeout(res, 300)); // the baseline
+  // The SSE `ready` frame says the baseline is held (no fixed sleep).
+  const sse = new FakeRes();
+  routes.get('GET /s100/events')!({ params: {}, query: {} }, sse);
+  await waitFor(() => sse.text.includes('event: ready'));
+  assert.ok(sse.text.includes('event: ready'));
   let code = 200;
   const res = { status: (c: number) => ((code = c), res), json: () => {} };
   routes.get('DELETE /datasets/:id')!({ params: { id: 'orphan:grib:b.grb2' }, query: {} }, res);
   await waitFor(() => got.length > 0);
   await new Promise((r2) => setTimeout(r2, 700)); // nothing else follows
   un();
+  sse.close();
   plugin.stop();
   assert.equal(code, 200);
   assert.equal(got.length, 1);
@@ -1343,4 +1396,217 @@ process.exit(0);
     assert.deepEqual(lines.slice(0, quiet).filter(isEvents), [], 's100Events.js loaded without a listener');
     assert.equal(lines.slice(quiet, listening).filter(isEvents).length, 1, 'a listener loads it');
   },
+);
+
+// ── Review round 2 ──
+
+test(
+  'events: a file replaced by hand before the loader re-reads is announced with the etag of the data the loader then serves',
+  withTimers(async () => {
+    const r = rig({ 'a.grb2': A(), 'b.grb2': A() }, [entry('a'), entry('b')]);
+    // A loader that only re-stats once a minute, as in production.
+    r.state.grib = createGribSource(r.dir, 60_000);
+    r.state.grib.get();
+    let refreshes = 0;
+    r.state.refreshSources = () => {
+      refreshes++;
+      r.state.grib!.invalidate();
+      r.state.grib!.get();
+    };
+    await listen(r);
+    assert.equal(refreshes, 1, 'the baseline run refreshes the loaders first');
+    r.write('a.grb2', series(52.9, 4.9, 0.1, 9, [0, 1, 2]));
+    r.hub.notify('priority'); // any trigger: nobody told the loader about the file
+    await settle(500);
+    assert.equal(refreshes, 2);
+    assert.equal(r.events.length, 1);
+    const ch = r.events[0].changes.find((c) => c.id === 'A')!;
+    assert.equal(ch.change, 'updated');
+    const served = cover(r.state).sources.find((x) => x.id === 'A')!; // the loader now serves the new file
+    assert.equal(ch.etag, served.etag);
+    assert.deepEqual(ch.bbox, served.extent);
+    // The later loader reload changes no etag, so no event is missing.
+    r.state.grib.invalidate();
+    r.state.grib.get();
+    assert.equal(cover(r.state).sources.find((x) => x.id === 'A')!.etag, ch.etag);
+  }),
+);
+
+test(
+  'events: a trigger that lands before the first baseline is held is reported as everything added; the ready callback follows the baseline',
+  withTimers(async () => {
+    const r = rig({ 'a.grb2': A(), 'b.grb2': A() }, [entry('a'), entry('b')]);
+    const order: string[] = [];
+    r.hub.subscribe((e) => order.push(`event ${e.reasons.join(',')}`));
+    r.hub.onBaseline(() => order.push('baseline'));
+    r.hub.notify('download'); // before the baseline run
+    await settle(1);
+    assert.equal(r.events.length, 0);
+    assert.deepEqual(order, ['baseline', 'event download']);
+    // A listener subscribing after the baseline is held is called back at once.
+    let late = 0;
+    r.hub.onBaseline(() => late++);
+    assert.equal(late, 1);
+    // A callback removed before the baseline never runs.
+    const r2 = rig({ 'a.grb2': A() }, [entry('a')]);
+    let never = 0;
+    r2.hub.subscribe(() => {});
+    const off = r2.hub.onBaseline(() => never++);
+    off();
+    await settle(1);
+    assert.equal(never, 0);
+    // No trigger: the baseline is silent.
+    const r3 = rig({ 'a.grb2': A() }, [entry('a')]);
+    await listen(r3);
+  }),
+);
+
+test(
+  'events: the first-baseline event lists every entry as added with the reasons that arrived',
+  withTimers(async () => {
+    const r = rig({ 'a.grb2': A(), 'b.grb2': A() }, [entry('a'), entry('b')]);
+    const got: S100ChangeEvent[] = [];
+    r.hub.subscribe((e) => got.push(e));
+    r.hub.notify('priority');
+    await settle(1);
+    assert.equal(got.length, 1);
+    assert.deepEqual(got[0].reasons, ['priority']);
+    assert.deepEqual(
+      got[0].changes.map((c) => [c.id, c.change]),
+      [
+        ['A', 'added'],
+        ['B', 'added'],
+      ],
+    );
+  }),
+);
+
+test('holder: after a failed load the next successful one is reported', async () => {
+  const dataDir = fs.mkdtempSync(path.join(ROOT, 'evwl-'));
+  const manifestPath = path.join(dataDir, 'install-manifest.json');
+  const f = path.join(dataDir, 'waterlevel', 'A_wl_lat.grb2');
+  fs.mkdirSync(path.dirname(f), { recursive: true });
+  fs.writeFileSync(f, encodeGrib2File([level(1)]));
+  let fail = true;
+  let calls = 0;
+  const holder = createWaterLevelHolder(
+    dataDir,
+    manifestPath,
+    async () => {
+      if (fail) throw new Error('boom');
+      return { loadWaterLevelStore };
+    },
+    undefined,
+    () => calls++,
+  );
+  await assert.rejects(holder.get(), /boom/);
+  await new Promise((res) => setImmediate(res));
+  assert.equal(calls, 0);
+  fail = false;
+  assert.ok(await holder.get());
+  assert.equal(calls, 1, 'the recovered load is reported');
+  holder.invalidate();
+  await holder.get();
+  assert.equal(calls, 1, 'an ordinary reload is not');
+});
+
+test(
+  'events: a persistent failure backs off (5 s doubling), logs the stack once, and a new epoch is not delayed by a stale failure',
+  withTimers(async () => {
+    const r = rig({ 'a.grb2': A() }, [entry('a')]);
+    const warnings: string[] = [];
+    let attempts = 0;
+    const hub = createChangeHub(r.state, () => true, {
+      load: async () => {
+        attempts++;
+        throw new Error('still broken');
+      },
+      warn: (m) => warnings.push(m),
+    });
+    const un = hub.subscribe(() => {});
+    await settle(1);
+    assert.equal(attempts, 1);
+    await settle(4999);
+    assert.equal(attempts, 1);
+    await settle(1); // +5 s
+    assert.equal(attempts, 2);
+    await settle(9999);
+    assert.equal(attempts, 2);
+    await settle(1); // +10 s
+    assert.equal(attempts, 3);
+    assert.equal(warnings.length, 3);
+    assert.match(warnings[0], /failed: Error: still broken[\s\S]* at /, 'the first one carries the stack');
+    assert.ok(!/ at /.test(warnings[1]) && /failed again/.test(warnings[1]), 'later ones are one short line');
+    un();
+    // A failure of a cancelled epoch does not delay the next epoch's baseline.
+    let release: (() => void) | null = null;
+    let slowAttempts = 0;
+    const hub2 = createChangeHub(r.state, () => true, {
+      load: async () => {
+        slowAttempts++;
+        if (slowAttempts === 1) {
+          await new Promise<void>((res) => (release = res));
+          throw new Error('stale failure');
+        }
+        return import('../dist/s100Events.js') as Promise<S100EventsModule>;
+      },
+      warn: () => {},
+    });
+    const un2 = hub2.subscribe(() => {});
+    await settle(1); // run 1 waits
+    un2(); // cancels its epoch
+    hub2.subscribe(() => {}); // a new epoch: baseline owed (busy: cannot arm yet)
+    (release as unknown as () => void)();
+    await flush();
+    await settle(1); // armed at once, not after the 5 s back-off
+    assert.equal(hub2.stats.snapshotHeld, true);
+  }),
+);
+
+test(
+  'sse: HEAD answers the headers only; a socket that is already gone is cleaned up at once; a dropped client is destroyed',
+  withTimers(async () => {
+    const { r, routes, admission } = sseRig({ secure: true });
+    const head = new FakeRes();
+    routes.get('/s100/events')!({ params: {}, query: {}, method: 'HEAD', skPrincipal: { permissions: 'readonly' } }, head);
+    assert.equal(head.head!.status, 200);
+    assert.deepEqual(head.chunks, []);
+    assert.equal(head.ended, 1);
+    assert.equal(r.hub.stats.listeners, 0, 'no subscription');
+    const slots = Array.from({ length: MAX_PUBLIC_SSE_CLIENTS }, () =>
+      admission.admit({ skPrincipal: { permissions: 'readonly' } }, new FakeRes()),
+    );
+    assert.ok(
+      slots.every((x) => typeof x === 'function'),
+      'and no slot',
+    );
+    slots.forEach((x) => x!());
+    // The socket closed before the handler could attach 'close'.
+    const gone = new FakeRes();
+    Object.defineProperty(gone, 'destroyed', { value: true });
+    routes.get('/s100/events')!({ params: {}, query: {}, skPrincipal: { permissions: 'readonly' } }, gone);
+    assert.equal(gone.ended, 1);
+    assert.equal(r.hub.stats.listeners, 0);
+    const again = Array.from({ length: MAX_PUBLIC_SSE_CLIENTS }, () =>
+      admission.admit({ skPrincipal: { permissions: 'readonly' } }, new FakeRes()),
+    );
+    assert.ok(
+      again.every((x) => typeof x === 'function'),
+      'its slot is back',
+    );
+    // Over the buffer cap: ended AND destroyed.
+    const slow = new FakeRes();
+    let destroyed = 0;
+    (slow as any).destroy = () => destroyed++;
+    routes.get('/s100/events')!({ params: {}, query: {}, skPrincipal: { permissions: 'admin' } }, slow);
+    Object.defineProperty(slow, 'writableLength', { value: 2 * 1024 * 1024 });
+    r.write('c.grb2', A());
+    r.stack = [...r.stack, entry('c')];
+    await settle(1);
+    r.hub.notify('download');
+    await settle(500);
+    assert.equal(slow.ended, 1);
+    assert.equal(destroyed, 1);
+    slow.close();
+  }),
 );

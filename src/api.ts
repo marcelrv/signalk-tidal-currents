@@ -76,6 +76,8 @@ export interface Res {
   writeHead?(status: number, headers: Record<string, string>): unknown;
   write?(chunk: string): boolean;
   readonly writableLength?: number;
+  readonly destroyed?: boolean;
+  readonly writableEnded?: boolean;
   readonly writableFinished?: boolean;
   readonly headersSent?: boolean;
 }
@@ -117,6 +119,12 @@ export interface ApiState {
   datasetVersions?: () => ReadonlyMap<string, DatasetVersion>;
   /** Lazy water-level data for S-100 (8b): nothing is loaded until an S-100 caller asks and `waterlevel/` exists. Set by `start()`; unset in most tests. */
   waterLevel?: WaterLevelHolder | null;
+  /**
+   * Brings the loaders up to date with the disk NOW (legacy harmonic pair, GRIB, UTCEF; reloads only what changed). Set by
+   * the plugin; read by the S-100 change events before each snapshot, whose ETags come from live file stats, so the data
+   * they describe must be the data being served.
+   */
+  refreshSources?: () => void;
 }
 
 /** Version fields of a manifest install, as far as the manifest knows them. */
@@ -596,25 +604,36 @@ function registerS100EventsRoute(router: RouterLike, hub: ChangeHub, admission: 
       res.status(503).json({ error: `${CURRENTS_API_PROVIDER_ID} is not running` });
       return;
     }
-    const release = admission.admit(req, res);
-    if (!release) return;
-    res.writeHead!(200, {
+    const headers = {
       'Content-Type': 'text/event-stream',
       'Cache-Control': 'no-cache, no-transform',
       Connection: 'keep-alive',
       'X-Accel-Buffering': 'no',
-    });
+    };
+    if (req.method === 'HEAD') {
+      // Headers only: no subscription, slot or heartbeat.
+      res.writeHead!(200, headers);
+      res.end?.();
+      return;
+    }
+    const release = admission.admit(req, res);
+    if (!release) return;
+    res.writeHead!(200, headers);
     let closed = false;
     const write = (chunk: string): void => {
       if (closed) return;
       res.write!(chunk);
       // A client that does not read must not make the server buffer without bound: drop it (releases everything).
-      if ((res.writableLength ?? 0) > S100_EVENTS_MAX_BUFFERED) cleanup();
+      if ((res.writableLength ?? 0) > S100_EVENTS_MAX_BUFFERED) {
+        cleanup();
+        res.destroy?.(); // frees what is buffered, which end() would still try to flush
+      }
     };
     write(':connected\n\n');
-    write(`event: ready\ndata: ${JSON.stringify({ instance: hub.instance, seq: hub.seq })}\n\n`);
     const heartbeat = setInterval(() => write(':hb\n\n'), S100_EVENTS_HEARTBEAT_MS);
     const unsubscribe = hub.subscribe((ev) => write(`event: change\nid: ${ev.seq}\ndata: ${JSON.stringify(ev)}\n\n`));
+    // `ready` once the hub holds its baseline: whatever changes after it arrives as an event.
+    const unReady = hub.onBaseline(() => write(`event: ready\ndata: ${JSON.stringify({ instance: hub.instance, seq: hub.seq })}\n\n`));
     const unStopped = hub.onStopped(() => {
       write('event: stopped\ndata: {}\n\n');
       cleanup();
@@ -624,11 +643,14 @@ function registerS100EventsRoute(router: RouterLike, hub: ChangeHub, admission: 
       closed = true;
       clearInterval(heartbeat);
       unsubscribe();
+      unReady();
       unStopped();
       release!();
       res.end?.();
     }
-    res.on?.('close', cleanup);
+    // The socket may already be gone (it closed while the admission ran): 'close' would never come.
+    if (res.destroyed || res.writableEnded) cleanup();
+    else res.on?.('close', cleanup);
   });
 }
 

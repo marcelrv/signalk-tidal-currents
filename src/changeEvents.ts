@@ -72,6 +72,7 @@ export const CHANGE_DEBOUNCE_MS = 500;
 export const CHANGE_MAX_WAIT_MS = 2000;
 /** Retry delay after a failed run (a snapshot that threw). */
 const RETRY_MS = 5000;
+const RETRY_MAX_MS = 300_000;
 
 const REASON_ORDER: S100ChangeReason[] = ['restart', 'download', 'delete', 'priority', 'reload'];
 
@@ -88,6 +89,12 @@ export interface ChangeHub {
   onStart(): void;
   /** The plugin stop()ped: pending work is dropped, the snapshot freed; listeners stay registered; stop callbacks run. */
   onStop(): void;
+  /**
+   * Calls `cb` once the hub holds its baseline snapshot (at once when it already does), so anything that changes after it
+   * arrives as an event. Returns the remover (no call after it). Dropped, uncalled, when the plugin stops or the last
+   * listener leaves.
+   */
+  onBaseline(cb: () => void): () => void;
   /** Registers a callback for stop() (the SSE connections end themselves with it); returns the remover. */
   onStopped(cb: () => void): () => void;
   readonly instance: string;
@@ -139,6 +146,9 @@ export function createChangeHub(state: ApiState, isRunning: () => boolean, opts:
   let computing = false;
   let reloadDuringRun = false;
   let runs = 0;
+  let retryMs = RETRY_MS;
+  let failureLogged = false;
+  let baselineWaiters: Set<() => void> | null = null;
 
   const count = (): number => listeners?.size ?? 0;
 
@@ -210,26 +220,42 @@ export function createChangeHub(state: ApiState, isRunning: () => boolean, opts:
       computing = true;
       let next: Snapshot;
       try {
+        // The ETags come from live file stats: the loaders must serve what the disk holds before they are read (their
+        // reloads are part of this run).
+        state.refreshSources?.();
         next = mod.takeSnapshot(state, level);
       } finally {
         computing = false;
       }
+      const triggered = reasons.size > 0; // before the run's own reload is added
       if (reloadDuringRun && reasons.size === 0) reasons.add('reload');
       // 'reload' means a change the plugin did not cause itself: a manager action reads the sources right after it.
       if (reasons.has('download') || reasons.has('delete') || reasons.has('priority')) reasons.delete('reload');
       const prev = snapshot;
       snapshot = next;
+      retryMs = RETRY_MS;
+      failureLogged = false;
+      // The baseline is held: tell whoever waits for it (before any event of this run).
+      const waiters = baselineWaiters;
+      baselineWaiters = null;
+      for (const w of waiters ?? []) w();
       if (restart) {
         // New instance: everything current as `added`, whatever the last snapshot was.
         emitEvent(new Set<S100ChangeReason>(['restart']), mod.diffSnapshots(null, next));
       } else if (prev !== null && reasons.size > 0) {
         const changes = mod.diffSnapshots(prev, next);
         if (changes.length > 0) emitEvent(reasons, changes);
+      } else if (prev === null && triggered && reasons.size > 0) {
+        // A trigger arrived before this first baseline was held: the baseline already includes its effect, and nothing
+        // before it can be diffed. Report everything as `added`, like a restart (the consumer re-reads).
+        emitEvent(reasons, mod.diffSnapshots(null, next));
       }
-      // prev === null: this run was the baseline; whatever triggered before it is in it by definition.
     } catch (e) {
-      failed = true;
-      warn(`S-100 change detection failed: ${errText(e)}`);
+      // A run of a cancelled epoch is not a failure of the new one.
+      failed = myEpoch === epoch;
+      if (failed && failureLogged) warn(`S-100 change detection failed again: ${e instanceof Error ? e.message : String(e)}`);
+      else warn(`S-100 change detection failed: ${errText(e)}`);
+      if (failed) failureLogged = true;
       if (myEpoch === epoch) {
         // Nothing was emitted: what this run took is still owed.
         if (restart) restartOwed = true;
@@ -239,8 +265,10 @@ export function createChangeHub(state: ApiState, isRunning: () => boolean, opts:
       busy = false;
       if (count() > 0 && isRunning()) {
         // cancel() empties the state, so what is owed here always belongs to the current epoch.
-        if (failed) armNow(RETRY_MS);
-        else if (restartOwed || snapshot === null)
+        if (failed) {
+          armNow(retryMs);
+          retryMs = Math.min(retryMs * 2, RETRY_MAX_MS);
+        } else if (restartOwed || snapshot === null)
           armNow(0); // a restart event, or the baseline a cancelled run never took
         else if (pending.size > 0) armTrailing();
       }
@@ -262,6 +290,9 @@ export function createChangeHub(state: ApiState, isRunning: () => boolean, opts:
 
   const cancel = (): void => {
     epoch++;
+    baselineWaiters = null;
+    retryMs = RETRY_MS;
+    failureLogged = false;
     clearTimers();
     pending = new Set();
     restartOwed = false;
@@ -308,6 +339,14 @@ export function createChangeHub(state: ApiState, isRunning: () => boolean, opts:
           warn(`a stop callback threw: ${errText(e)}`);
         }
       }
+    },
+    onBaseline(cb) {
+      if (snapshot !== null) {
+        cb();
+        return () => {};
+      }
+      (baselineWaiters ??= new Set()).add(cb);
+      return () => void baselineWaiters?.delete(cb);
     },
     onStopped(cb) {
       (stopCallbacks ??= new Set()).add(cb);

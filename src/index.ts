@@ -458,24 +458,47 @@ function pluginConstructor(app: any) {
         invalidateRank();
         updateStatus();
       };
+      // S-100 change events: before each snapshot (only when somebody listens) the loaders are brought up to date with the
+      // disk, since the snapshot's ETags come from live file stats while the loaders re-stat at most once a minute.
+      state.refreshSources = () => {
+        if (harmonicStamp() !== loadedStamp) attemptLoad();
+        state.grib?.invalidate();
+        state.grib?.get();
+        state.utcef?.invalidate();
+        state.utcef?.get();
+      };
+      const manifestStamp = (): string => {
+        try {
+          const st = fs.statSync(manifestPath);
+          return `${st.size}:${st.mtimeMs}`;
+        } catch {
+          return 'none';
+        }
+      };
       unsubscribeAnyDone?.();
       unsubscribeAnyDone = downloadEngine.onAnyDone((job) => {
         if (job.state !== 'done') return;
         onDataChanged('download');
         // Water-level companions (8d): reads one boolean and the job's type
         // when the switch is off, nothing else.
+        const manifestBefore = manifestStamp();
+        // The follow-up may rewrite the manifest (a datum grid recorded in `datumDeps`), which changes which grid a
+        // water-level source is served through and so its etag, after the debounce of the line above. Only when it did
+        // (also when it failed halfway): compared by the manifest's size and mtime.
+        const afterFollowUp = () => {
+          if (!running || manifestStamp() === manifestBefore) return;
+          state.waterLevel?.invalidate();
+          changeHub.notify('download');
+        };
         onDownloadDone(
           mgr,
           job,
           () => mgr.autoDownload.waterLevel(),
           (id) => mgr.autoDownload.undecline(id),
         )
-          .then(() => {
-            // The follow-up may have rewritten the manifest (a datum grid recorded in `datumDeps`), which changes which
-            // grid a water-level source is served through and so its etag, after the debounce of the line above.
-            if (!running) return;
-            state.waterLevel?.invalidate();
-            changeHub.notify('download');
+          .then(afterFollowUp, (e) => {
+            afterFollowUp();
+            throw e;
           })
           .catch((e) => console.warn(`[${PLUGIN_ID}] water-level follow-up failed: ${e}`));
       });
@@ -724,6 +747,7 @@ function pluginConstructor(app: any) {
       state.utcef = null;
       state.error = 'stopped';
       state.datasetVersions = undefined;
+      state.refreshSources = undefined;
       state.waterLevel = null;
       app.setPluginStatus('Stopped');
     },
@@ -937,8 +961,8 @@ const s100OpenApi = {
           'The same events as `onChange(listener)` on the in-process `tidalCurrentsS100` handle. An event is a DIFF of what /coverage lists ' +
           '(box independent): per entry `added`, `updated` (its `etag` changed), `removed`, or `reranked` (same `etag`, the priority order moved), ' +
           'each with the area it affects (`bbox`, west > east crosses +-180, null = everything). Triggers: a download, a delete, a priority or stack change and a file ' +
-          'dropped in by hand, coalesced into one event (500 ms after the last trigger, at most 2 s); an event is never empty, except the `restart` event, which may list no entry (it tells you the new `instance`). `rank` is the position in the full, box-independent listing (not the in-box rank of /coverage), and moving one entry can mark every entry whose relative place moved as `reranked`. The listing is built without counting nodes, so a dataset, depth or water-level series with no valued node in any box can appear as an extra `added` entry that /coverage never lists (harmless). Framing: `:connected`, then `event: ready` ' +
-          '(`{instance, seq}`), then `event: change` with `id: <seq>` and the event as `data`; `:hb` every 15 s; `event: stopped` when the plugin stops, then the ' +
+          'dropped in by hand, coalesced into one event (500 ms after the last trigger, at most 2 s); an event is never empty, except the `restart` event, which may list no entry (it tells you the new `instance`). `rank` is the position in the full, box-independent listing (not the in-box rank of /coverage), and moving one entry can mark every entry whose relative place moved as `reranked`. The listing is built without counting nodes, so a dataset, depth or water-level series with no valued node in any box can appear as an extra `added` entry that /coverage never lists (harmless). A hand change in `waterlevel/` is noticed only when a change event run (any trigger) or an S-100 request checks the folder (no timer polls it). Framing: `:connected`, then `event: ready` ' +
+          '(`{instance, seq}`, sent once the plugin holds its baseline: whatever changes after it arrives as an event), then `event: change` with `id: <seq>` and the event as `data`; `:hb` every 15 s; `event: stopped` when the plugin stops, then the ' +
           'stream ends. No replay: after a reconnect, or when `instance` differs from the one you know, or `seq` skips, read /coverage again. ' +
           'On a plugin start with a listener the first event has reasons `["restart"]` and lists everything current as `added`. Same access rules and ' +
           'viewer cap as /downloads/events (non-admin viewers: at most 32 streams shared with it, then 503). Plugin router only (not on `/signalk/v2/api/currents`).',
