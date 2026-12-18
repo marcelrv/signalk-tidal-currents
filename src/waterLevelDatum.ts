@@ -87,7 +87,7 @@ function conversionRank(datum: string): number {
  */
 export interface ConversionCandidate<G = string> {
   toDatum: string;
-  /** The grid's `datum_method`. */
+  /** The grid's `datum_method`; null/undefined = not recorded (not refused, as for a file). */
   method: string | null | undefined;
   grid: G;
   unusableReason?: string;
@@ -141,7 +141,6 @@ export function resolveServedDatum<G = string>(
       unusable ??= c.unusableReason;
       continue;
     }
-    if (!c.method) continue;
     const converted = waterLevelEligibility(c.toDatum, c.method);
     if (!converted.s104Eligible) continue;
     return {

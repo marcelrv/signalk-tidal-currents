@@ -95,15 +95,37 @@ test('a model-native file with a matching separation grid is served as lat: valu
   near(waterLevelAt(data, 52.9, 5.0, T0)!, wl[1] + 0.5);
 });
 
-test('the grid is found from its name alone only up to the datums: without a recorded datum_method it is not applied', () => {
+test('a hand-dropped grid known only from its name (no manifest) is applied, method null', () => {
   const dir = wlDir({ 'B_wl_native.grb2': [level(1)], [SEP]: [level(0.5)] });
   const data = loadWaterLevelDir(dir)!;
   const d = data.series[0].datum;
-  assert.equal(d.eligible, false);
-  assert.equal(d.fileDatum, 'model_native');
-  assert.match(d.reason!, /no datum_method/);
-  near(data.series[0].slots[0].values[0], 1);
-  assert.deepEqual(data.datumGrids, []);
+  assert.equal(d.eligible, true);
+  assert.equal(d.servedDatum, 'lat');
+  assert.deepEqual(d.via, { toDatum: 'lat', grid: SEP });
+  near(data.series[0].slots[0].values[0], 1.5);
+});
+
+test('a pre-8b grid install (no datumMethod, fromDatum, toDatum or regionId) takes its metadata from the file name and is applied', () => {
+  const dir = wlDir({ 'B/B_wl_native.grb2': [level(1)], [SEP]: [level(0.5)] });
+  const old = sepInstall(SEP);
+  delete old.datumMethod;
+  delete old.fromDatum;
+  delete old.toDatum;
+  delete old.regionId;
+  const data = loadWaterLevelDir(dir, { installs: [old] })!;
+  assert.equal(data.series[0].datum.eligible, true);
+  assert.equal(data.series[0].datum.via!.grid, SEP);
+  near(data.series[0].slots[0].values[0], 1.5);
+});
+
+test('a grid whose recorded method is raw or unknown is refused with a reason', () => {
+  const dir = wlDir({ 'B/B_wl_native.grb2': [level(1)], [SEP]: [level(0.5)] });
+  for (const m of ['raw', 'magic']) {
+    const data = loadWaterLevelDir(dir, { installs: [sepInstall(SEP, { datumMethod: m })] })!;
+    assert.equal(data.series[0].datum.eligible, false);
+    assert.match(data.series[0].datum.reason!, new RegExp(`datum_method '${m}'`));
+    near(data.series[0].slots[0].values[0], 1);
+  }
 });
 
 test('a separation grid on another grid geometry is refused, not applied, with the reason', () => {

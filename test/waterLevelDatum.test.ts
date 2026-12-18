@@ -85,8 +85,9 @@ test('resolveServedDatum: chart datum is preferred, a conversion that lands on a
   assert.equal(resolveServedDatum('model_native', 'raw', [msl, mllw]).via?.grid, 'mllw-grid');
   const noCode = { toDatum: 'chs_cd', method: 'official_grid', grid: 'cd' };
   assert.equal(resolveServedDatum('model_native', 'raw', [noCode, msl]).via?.grid, 'msl-grid');
-  const noMethod = { toDatum: 'lat', method: undefined, grid: 'x' };
-  assert.equal(resolveServedDatum('model_native', 'raw', [noMethod]).eligible, false);
+  // A conversion with no recorded method is not refused (only raw / unknown methods are).
+  assert.equal(resolveServedDatum('model_native', 'raw', [{ toDatum: 'lat', method: undefined, grid: 'x' }]).via?.grid, 'x');
+  assert.equal(resolveServedDatum('model_native', 'raw', [{ toDatum: 'lat', method: 'raw', grid: 'x' }]).eligible, false);
 });
 
 test('resolveServedDatum: not eligible keeps the direct reason, or the unusable grid reason when there is one; a datum is never defaulted', () => {

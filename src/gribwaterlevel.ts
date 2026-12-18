@@ -35,6 +35,7 @@ import {
   ConversionCandidate,
   ServedDatum,
   WATERLEVEL_DIR,
+  WATER_LEVEL_DATUM_METHODS,
   WATER_LEVEL_FILE_TAGS,
   resolveServedDatum,
   unknownServedDatum,
@@ -312,7 +313,8 @@ export function loadWaterLevelDir(dir: string, opts: LoadWaterLevelOptions = {})
       const l = loadSeparation(sep);
       if (typeof l === 'string') bad(l);
       else if (!sameGrid(l.grid, grid)) bad('separation grid does not match the water-level grid');
-      else if (!sep.method) bad(`separation grid ${sep.rel} has no datum_method (only the manifest records it)`);
+      else if (sep.method && (sep.method === 'raw' || !WATER_LEVEL_DATUM_METHODS.includes(sep.method)))
+        bad(`separation grid ${sep.rel} has datum_method '${sep.method}', which a separation grid cannot have`);
       else usable.push({ toDatum: sep.toDatum, method: sep.method, grid: sep.rel, sep, values: l.values });
     }
     // Several usable grids for one target datum: the one the install lists in `datumDeps`, else the lexically last name.

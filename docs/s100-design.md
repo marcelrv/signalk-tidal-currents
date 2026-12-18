@@ -347,7 +347,8 @@ Order: OpenAPI and the in-process contract first, then `/coverage`, then
      never applied, and the reason is reported. A grid's metadata comes from
      its manifest install (`regionId`, `fromDatum`, `toDatum`,
      `datumMethod`), else its name (`<region>_sep_<from>_<to>_<hash>.grb2`,
-     which has no method, so a hand-dropped grid is not applied). Published
+     which has no method: a grid with no recorded method is still applied,
+     method reported as null; `raw` or an unknown method makes it unusable). Published
      `model_native` grids already include the model mean dynamic topography
      step, so model_native + grid gives `lat`. Several usable grids for one
      target datum: the one in the install's `datumDeps`, else the
