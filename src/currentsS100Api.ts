@@ -18,6 +18,9 @@
  * src/api.ts: the lazy import of src/s100S111Route.ts) and resolves with the
  * file as a once-consumable body; errors reject with the same status and body.
  *
+ * `onChange(listener)` registers on the change hub (src/changeEvents.ts, core: a Set and `notify`; the diff code,
+ * src/s100Events.ts, loads on the first debounced run, i.e. only once somebody listens).
+ *
  * Zero cost: this module imports NO S-100 runtime code (only the api.ts stubs,
  * whose dynamic imports run on the first `coverage()` / `s111()` call). Creating the
  * handle is one tiny frozen object. It is deliberately not named `s100*` so
@@ -32,12 +35,15 @@
 import type { Writable } from 'node:stream';
 
 import { ApiState, handleCoverage, s111InProcess } from './api.js';
+import { ChangeHub, S100ChangeEvent, createChangeHub } from './changeEvents.js';
 import { CURRENTS_API_PROVIDER_ID, CurrentsApiError, definedOnly, invoke } from './currentsApi.js';
 
 /** PropertyValues name the handle is emitted under. */
 export const S100_API_PROPERTY = 'tidalCurrentsS100';
 /** Contract version; bump only on a change that would break a consumer. */
 export const S100_API_VERSION = 1;
+
+export type { S100Change, S100ChangeBbox, S100ChangeEvent, S100ChangeReason } from './changeEvents.js';
 
 /** S-100 vertical depth of a current source / file: metres below datum 3 (MSL); `null` = surface values. */
 export interface CoverageDepthDto {
@@ -182,6 +188,17 @@ export type S111InProcessResult =
       destroy(): void;
     };
 
+/** Options of `tidalCurrentsS100.onChange`. */
+export interface S100OnChangeOptions {
+  /**
+   * Called once the plugin holds its baseline (at once when it already does), with the `instance` and the `seq` of the last
+   * event emitted so far: an event with a higher `seq` (same `instance`) is newer than anything you read after this call.
+   * The same moment as the `ready` frame of `GET /s100/events`. Called asynchronously, also across a plugin stop/start (it
+   * fires at the next held baseline, with the new `instance`); an exception it throws, or a rejection of the promise it returns, is logged.
+   */
+  onReady?(info: { instance: string; seq: number }): unknown;
+}
+
 export interface TidalCurrentsS100ApiV1 {
   readonly apiVersion: 1;
   readonly providerId: string;
@@ -214,17 +231,37 @@ export interface TidalCurrentsS100ApiV1 {
    * (plugin stopped, no data loaded, or the generation queue is full: `retryAfterSec`), 500.
    */
   s111(bbox: S100Bbox, opts?: S111InProcessOptions): Promise<S111InProcessResult>;
-  /** Declared for the contract, NOT on the object yet (types only), as are `s104` (8c) and `onChange` (subproject 7). Consumers must feature-detect them.
+  /**
+   * Change events: `listener` is called (asynchronously, never inside the trigger's call stack, each listener in its own
+   * try/catch) with one {@link S100ChangeEvent} after a download, delete, priority/stack change or hand-dropped file
+   * changed what `/coverage` lists. Events are DIFFS of the box-independent listing (added / updated / removed / reranked
+   * per entry with the affected `bbox`), coalesced (500 ms after the last trigger, at most 2 s), never empty (except the 'restart' event, which may list no entry). Returns an idempotent `unsubscribe`.
+   * Subscribing is the only cost: with no listener the plugin computes nothing. Listeners survive stop/start of the
+   * plugin; nothing fires while it is stopped; on each start (when a listener exists) `instance` changes, `seq` restarts
+   * at 1 and one event with reasons ['restart'] lists everything current as `added`: resync from that.
+   * Consumer flow: subscribe, wait for `onReady` (in process) or `ready` (SSE), THEN read `/coverage`; on each event, (a) re-read
+   * `/coverage` for every query box you hold that intersects a change `bbox` (this catches `added` datasets that intersect no
+   * cached file, and changes that landed during the first read), and (b) revalidate (If-None-Match) your cached files whose
+   * box intersects a change `bbox` (keep one request per box or file in flight, repeat it if another event for that box
+   * arrives meanwhile).
+   * `opts.onReady` says when the baseline is held, with the `instance` and the last `seq`, as the SSE `ready` frame does.
+   * The same events are served as SSE at `GET /plugins/signalk-tidal-currents/s100/events`.
+   */
+  onChange(listener: (event: S100ChangeEvent) => void, opts?: S100OnChangeOptions): () => void;
+  /** Declared for the contract, NOT on the object yet (types only), as is `s104` (8c). Consumers must feature-detect it.
    * Same contract as `GET /s104` (no `step`, grid only): `start`, `end`, `source`, `layout: 'grid'`, `res`. */
   s104?(bbox: S100Bbox, opts: { start?: string; end?: string; source?: string; layout?: 'grid'; res?: number }): Promise<unknown>;
-  onChange?(listener: (event: unknown) => void): () => void;
 }
 
 /**
  * Builds the handle. `isRunning` gates every call: while it returns false
  * (before start(), after stop()) `coverage` rejects with status 503.
  */
-export function createS100Api(state: ApiState, isRunning: () => boolean): TidalCurrentsS100ApiV1 {
+export function createS100Api(
+  state: ApiState,
+  isRunning: () => boolean,
+  hub: ChangeHub = createChangeHub(state, isRunning),
+): TidalCurrentsS100ApiV1 {
   return Object.freeze({
     apiVersion: S100_API_VERSION,
     providerId: CURRENTS_API_PROVIDER_ID,
@@ -237,6 +274,45 @@ export function createS100Api(state: ApiState, isRunning: () => boolean): TidalC
         {},
         definedOnly({ bbox: `${b.west},${b.south},${b.east},${b.north}`, quantity: opts?.quantity }),
       ) as Promise<CoverageDto>;
+    },
+    onChange(listener: (event: S100ChangeEvent) => void, opts?: S100OnChangeOptions) {
+      if (typeof listener !== 'function') throw new TypeError('onChange: listener must be a function');
+      const unsubscribe = hub.subscribe(listener);
+      const onReady = opts?.onReady;
+      let off = false;
+      const warn = (e: unknown) =>
+        console.warn(`[${CURRENTS_API_PROVIDER_ID}] an onChange onReady callback failed: ${e instanceof Error ? e.message : String(e)}`);
+      // Never inside this call (a throwing callback must not leak the listener), and kept across a stop/start. Delivery is bound
+      // to the baseline it reports: if the plugin stopped or restarted before the microtask ran, wait for the next baseline.
+      let unReady: (() => void) | null = null;
+      const waitReady = (): void => {
+        if (typeof onReady !== 'function') return;
+        unReady = hub.onBaseline(
+          () => {
+            const info = { instance: hub.instance, seq: hub.seq };
+            queueMicrotask(() => {
+              if (off) return;
+              if (!isRunning() || hub.instance !== info.instance) {
+                waitReady();
+                return;
+              }
+              try {
+                const r: unknown = onReady(info);
+                if (r && typeof (r as PromiseLike<unknown>).then === 'function') Promise.resolve(r).catch(warn);
+              } catch (e) {
+                warn(e);
+              }
+            });
+          },
+          { keep: true },
+        );
+      };
+      waitReady();
+      return () => {
+        off = true;
+        unReady?.();
+        unsubscribe();
+      };
     },
     s111(bbox: S100Bbox, opts?: S111InProcessOptions) {
       if (!isRunning()) return Promise.reject(new CurrentsApiError(503, { error: `${CURRENTS_API_PROVIDER_ID} is not running` }));

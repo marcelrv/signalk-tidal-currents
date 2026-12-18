@@ -822,7 +822,7 @@ test('tidalCurrentsS100.coverage and GET /coverage answer with the same JSON; th
   assert.ok(Object.isFrozen(api));
   assert.equal(typeof api.s111, 'function');
   assert.equal(api.s104, undefined);
-  assert.equal(api.onChange, undefined);
+  assert.equal(typeof api.onChange, 'function'); // subproject 7
   // currentsApi is back to the pre-S-100 surface.
   const legacy = createCurrentsApi(state, () => running) as unknown as Record<string, unknown>;
   for (const k of ['getCoverage', 'getS111', 'getS104', 'onChange']) assert.equal(legacy[k], undefined, k);
@@ -957,7 +957,7 @@ test('zero cost (static): index.ts, api.ts, currentsApi.ts and currentsS100Api.t
     }
     // The handle file is deliberately not named s100*, so the name pattern cannot protect it: allow-list its value imports.
     if (file === 'currentsS100Api.ts')
-      assert.deepEqual([...valueSpecs].sort(), ['./api.js', './currentsApi.js'], 'currentsS100Api.ts value imports');
+      assert.deepEqual([...valueSpecs].sort(), ['./api.js', './changeEvents.js', './currentsApi.js'], 'currentsS100Api.ts value imports');
     // A dynamic import of S-100 code or its dependencies is allowed in api.ts only, and only the /coverage and /s111 stubs.
     const dynMatches = [...code.matchAll(/\bimport\(\s*['"]([^'"]+)['"]/g)];
     const dyn = dynMatches.map((m) => m[1]);
@@ -1194,7 +1194,7 @@ test('openapi: the plugin spec is well formed, every $ref resolves, every operat
   for (const r of refs) resolveRef(spec, r);
   // The standalone document holds the drafts too; the plugin spec advertises only the mounted /coverage, as an independent copy.
   for (const r of refsOf(s100OpenApi)) resolveRef(s100OpenApi, r);
-  assert.deepEqual(Object.keys(s100OpenApi.paths), ['/coverage', '/s111', '/s104']);
+  assert.deepEqual(Object.keys(s100OpenApi.paths), ['/coverage', '/s100/events', '/s111', '/s104']);
   assert.ok(spec.paths['/coverage']);
   assert.ok(spec.paths['/s111'], '/s111 is mounted');
   assert.deepEqual(spec.paths['/s111'], (s100OpenApi.paths as any)['/s111']);

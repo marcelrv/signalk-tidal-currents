@@ -913,7 +913,7 @@ export interface UtcefSource {
   invalidate(): void;
 }
 
-export function createUtcefSource(dir: string, checkIntervalMs = 60_000): UtcefSource {
+export function createUtcefSource(dir: string, checkIntervalMs = 60_000, onReload?: () => void): UtcefSource {
   let data: UtcefData | null = null;
   let signature = '';
   let pendingRetry = false; // an unstable file was skipped: reload at the next check whatever the signature says
@@ -956,6 +956,7 @@ export function createUtcefSource(dir: string, checkIntervalMs = 60_000): UtcefS
             data = null;
             error = e instanceof Error ? e.message : String(e);
           }
+          onReload?.(); // S-100 change events (one null check): the file set changed and the data was reloaded or dropped
         }
       }
       return data;

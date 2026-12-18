@@ -3,10 +3,10 @@
   "info": {
     "title": "Tidal Currents S-100 API (draft)",
     "version": "0.1.0",
-    "description": "S-111 surface currents and S-104 water level from the Tidal Currents plugin. `/coverage` and `/s111` are implemented (plugin router only, and in process on `tidalCurrentsS100`); `/s104` is a draft (x-status: draft) and is NOT mounted yet. Vertical datum mapping is provisional (router-data#29)."
+    "description": "S-111 surface currents and S-104 water level from the Tidal Currents plugin. `/coverage`, `/s111` and the change feed `/s100/events` are implemented (plugin router only, and in process on `tidalCurrentsS100`); `/s104` is a draft (x-status: draft) and is NOT mounted yet. Vertical datum mapping is provisional (router-data#29)."
   },
   "x-decisions": [
-    "Transport: the charts provider reads the in-process PropertyValue `tidalCurrentsS100` (`{ apiVersion, coverage(), s111() }` today; `s104()` is added with its endpoint, which is still a draft), which returns the same answers as these routes. HTTP stays for other clients and tests.",
+    "Transport: the charts provider reads the in-process PropertyValue `tidalCurrentsS100` (`{ apiVersion, coverage(), s111(), onChange() }` today; `s104()` is added with its endpoint, which is still a draft), which returns the same answers as these routes. HTTP stays for other clients and tests.",
     "Files: grid and station data are separate files (one dataCodingFormat per file), as /coverage `files[]` splits them. The provider keys datasets by FILE NAME: every file answer must carry a distinct file name (see `Content-Disposition` on /s111 and /s104; `fileName` in the in-process answer).",
     "Time axes: instances with different time steps (GRIB 1 h, UTCEF 30 min) in one file, and an instance that is FILL at a step where another has data, are fine for the provider's reader.",
     "Bounds: a file whose box crosses +-180 states ISO 19115 bounds, west > east within -180..180 (as /coverage reports them). @dirkwa/s-100 1.4.1 writes that, root bounds included."
@@ -22,7 +22,7 @@
         "summary": "What S-100 data can be served for a box",
         "x-status": "implemented",
         "x-decisions": [
-          "Transport: the charts provider reads the in-process PropertyValue `tidalCurrentsS100` (`{ apiVersion, coverage(), s111() }` today; `s104()` is added with its endpoint, which is still a draft), which returns the same answers as these routes. HTTP stays for other clients and tests.",
+          "Transport: the charts provider reads the in-process PropertyValue `tidalCurrentsS100` (`{ apiVersion, coverage(), s111(), onChange() }` today; `s104()` is added with its endpoint, which is still a draft), which returns the same answers as these routes. HTTP stays for other clients and tests.",
           "Files: grid and station data are separate files (one dataCodingFormat per file), as /coverage `files[]` splits them. The provider keys datasets by FILE NAME: every file answer must carry a distinct file name (see `Content-Disposition` on /s111 and /s104; `fileName` in the in-process answer).",
           "Time axes: instances with different time steps (GRIB 1 h, UTCEF 30 min) in one file, and an instance that is FILL at a step where another has data, are fine for the provider's reader.",
           "Bounds: a file whose box crosses +-180 states ISO 19115 bounds, west > east within -180..180 (as /coverage reports them). @dirkwa/s-100 1.4.1 writes that, root bounds included."
@@ -98,12 +98,41 @@
         }
       }
     },
+    "/s100/events": {
+      "get": {
+        "summary": "Server-sent events: what changed in the S-100 data (change feed)",
+        "x-status": "implemented",
+        "description": "The same events as `onChange(listener)` on the in-process `tidalCurrentsS100` handle. An event is a DIFF of what /coverage lists (box independent): per entry `added`, `updated` (its `etag` changed), `removed`, or `reranked` (same `etag`, the priority order moved), each with the area it affects (`bbox`, west > east crosses +-180, null = everything). Triggers: a download, a delete, a priority or stack change and a file dropped in by hand, coalesced into one event (500 ms after the last trigger, at most 2 s); an event is never empty, except the `restart` event, which may list no entry (it tells you the new `instance`). `rank` is the position in the full, box-independent listing (not the in-box rank of /coverage), and moving one entry can mark every entry whose relative place moved as `reranked`. The listing is built without counting nodes, so a dataset, depth or water-level series with no valued node in any box can appear as an extra `added` entry that /coverage never lists (harmless). A hand change in `waterlevel/` is noticed only when a change event run (any trigger) or an S-100 request checks the folder (no timer polls it). Framing: `:connected`, then `event: ready` (`{instance, seq}`, sent once the plugin holds its baseline: whatever changes after it arrives as an event; while the baseline keeps failing a client gets only `:connected` and heartbeats until it succeeds), then `event: change` with `id: <seq>` and the event as `data`; `:hb` every 15 s; `event: stopped` when the plugin stops, then the stream ends. Consumer flow: wait for `ready`, THEN read /coverage; on each event (a) re-read /coverage for every query box you hold that intersects a change `bbox` (catches `added` datasets that intersect no cached file, and changes that landed during the first read) and (b) revalidate (If-None-Match) your cached files whose box intersects it, one request per box or file in flight, repeated if another event for that box arrives meanwhile. No replay: after a reconnect, or when `instance` differs from the one you know, or `seq` skips, read /coverage again and revalidate every cached file with `If-None-Match` and its stored file ETag, using the original request (a 200 replaces it, a 404 drops it): a priority or stack reorder changes merged files without changing any source `etag`. On a plugin start with a listener the first event has reasons `[\"restart\"]` and lists everything current as `added`. Same access rules and viewer cap as /downloads/events (non-admin viewers: at most 32 streams shared with it, then 503). Plugin router only (not on `/signalk/v2/api/currents`).",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "text/event-stream": {
+                "schema": {
+                  "$ref": "#/components/schemas/S100ChangeEvent"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The plugin is stopped, or too many live viewers (non-admin cap).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/s111": {
       "get": {
         "summary": "S-111 surface currents file",
         "x-status": "implemented",
         "x-decisions": [
-          "Transport: the charts provider reads the in-process PropertyValue `tidalCurrentsS100` (`{ apiVersion, coverage(), s111() }` today; `s104()` is added with its endpoint, which is still a draft), which returns the same answers as these routes. HTTP stays for other clients and tests.",
+          "Transport: the charts provider reads the in-process PropertyValue `tidalCurrentsS100` (`{ apiVersion, coverage(), s111(), onChange() }` today; `s104()` is added with its endpoint, which is still a draft), which returns the same answers as these routes. HTTP stays for other clients and tests.",
           "Files: grid and station data are separate files (one dataCodingFormat per file), as /coverage `files[]` splits them. The provider keys datasets by FILE NAME: every file answer must carry a distinct file name (see `Content-Disposition` on /s111 and /s104; `fileName` in the in-process answer).",
           "Time axes: instances with different time steps (GRIB 1 h, UTCEF 30 min) in one file, and an instance that is FILL at a step where another has data, are fine for the provider's reader.",
           "Bounds: a file whose box crosses +-180 states ISO 19115 bounds, west > east within -180..180 (as /coverage reports them). @dirkwa/s-100 1.4.1 writes that, root bounds included."
@@ -320,7 +349,7 @@
         "summary": "S-104 water level file (DRAFT, not mounted)",
         "x-status": "draft",
         "x-decisions": [
-          "Transport: the charts provider reads the in-process PropertyValue `tidalCurrentsS100` (`{ apiVersion, coverage(), s111() }` today; `s104()` is added with its endpoint, which is still a draft), which returns the same answers as these routes. HTTP stays for other clients and tests.",
+          "Transport: the charts provider reads the in-process PropertyValue `tidalCurrentsS100` (`{ apiVersion, coverage(), s111(), onChange() }` today; `s104()` is added with its endpoint, which is still a draft), which returns the same answers as these routes. HTTP stays for other clients and tests.",
           "Files: grid and station data are separate files (one dataCodingFormat per file), as /coverage `files[]` splits them. The provider keys datasets by FILE NAME: every file answer must carry a distinct file name (see `Content-Disposition` on /s111 and /s104; `fileName` in the in-process answer).",
           "Time axes: instances with different time steps (GRIB 1 h, UTCEF 30 min) in one file, and an instance that is FILL at a step where another has data, are fine for the provider's reader.",
           "Bounds: a file whose box crosses +-180 states ISO 19115 bounds, west > east within -180..180 (as /coverage reports them). @dirkwa/s-100 1.4.1 writes that, root bounds included."
@@ -477,6 +506,121 @@
         "properties": {
           "error": {
             "type": "string"
+          }
+        }
+      },
+      "S100ChangeEvent": {
+        "type": "object",
+        "description": "One change event (the `data` of `event: change`; the argument of `onChange` listeners).",
+        "required": [
+          "seq",
+          "instance",
+          "at",
+          "reasons",
+          "changes"
+        ],
+        "properties": {
+          "seq": {
+            "type": "integer",
+            "description": "+1 per emitted event, per plugin instance."
+          },
+          "instance": {
+            "type": "string",
+            "description": "Random id per plugin start(); a different value means resync everything."
+          },
+          "at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "reasons": {
+            "type": "array",
+            "description": "The union of the triggers coalesced into this event.",
+            "items": {
+              "type": "string",
+              "enum": [
+                "download",
+                "delete",
+                "priority",
+                "reload",
+                "restart"
+              ]
+            }
+          },
+          "changes": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": [
+                "id",
+                "quantity",
+                "depth",
+                "change",
+                "etag",
+                "rank",
+                "bbox"
+              ],
+              "properties": {
+                "id": {
+                  "type": "string",
+                  "description": "The /coverage sources[].id."
+                },
+                "quantity": {
+                  "type": "string",
+                  "enum": [
+                    "current",
+                    "waterLevel"
+                  ],
+                  "description": "`waterLevel` entries rank after the currents."
+                },
+                "depth": {
+                  "$ref": "#/components/schemas/CoverageDepth"
+                },
+                "change": {
+                  "type": "string",
+                  "enum": [
+                    "added",
+                    "updated",
+                    "removed",
+                    "reranked"
+                  ]
+                },
+                "etag": {
+                  "type": "string",
+                  "nullable": true,
+                  "description": "The entry's /coverage sources[].etag now; null when removed."
+                },
+                "rank": {
+                  "type": "integer",
+                  "nullable": true,
+                  "description": "Position now in the priority order; null when removed."
+                },
+                "bbox": {
+                  "type": "object",
+                  "nullable": true,
+                  "description": "Affected area: old + new on update, old on remove, new on add and rerank; west > east crosses +-180; null = everything.",
+                  "required": [
+                    "west",
+                    "south",
+                    "east",
+                    "north"
+                  ],
+                  "properties": {
+                    "west": {
+                      "type": "number"
+                    },
+                    "south": {
+                      "type": "number"
+                    },
+                    "east": {
+                      "type": "number"
+                    },
+                    "north": {
+                      "type": "number"
+                    }
+                  }
+                }
+              }
+            }
           }
         }
       },

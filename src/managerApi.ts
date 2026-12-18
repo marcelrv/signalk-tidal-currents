@@ -20,6 +20,7 @@ import { computeInstallStatus } from './datasetStatus.js';
 import { DownloadEngine, DownloadJob, FileSelector, selectInstall } from './downloads.js';
 import { InstallOrigin, currentsInstalls, readManifest, removeInstall, upsertInstall, writeManifestAtomic } from './manifest.js';
 import { DEFAULT_PRIORITY, SourceType, isValidDatasetStack, isValidPriorityOrder, resolveDatasetStack } from './priority.js';
+import { MAX_PUBLIC_SSE_CLIENTS, SseAdmission, createSseAdmission } from './sseAdmission.js';
 import { DiskBudget, StorageStats, cleanupCandidates, statStorage } from './storage.js';
 import { listDataFilesRecursive } from './utcef.js';
 import { CompanionEligibility, catalogFileOf, companionEligibility, planCascade, waterLevelUsesGrid } from './waterLevelCompanions.js';
@@ -40,10 +41,11 @@ interface MReq {
 export interface ManagerRouteOptions {
   /** True when the server enforces security. Without it (tests) a missing principal is treated as "security off". */
   securityEnabled?: () => boolean;
+  /** The SSE admission (one counter) shared with the other SSE routes (`/s100/events`). Default: a private one built from `securityEnabled`. */
+  sseAdmission?: SseAdmission;
 }
 
-/** Concurrent SSE streams allowed for non-admin viewers (shared by both feeds) — beyond it they get a 503 and the webapp falls back to polling. */
-export const MAX_PUBLIC_SSE_CLIENTS = 32;
+export { MAX_PUBLIC_SSE_CLIENTS };
 
 /** Upper bound on how long non-admin /datasets, /storage and /priority reads reuse one computed result (the scans are synchronous — anonymous visitors must not be able to trigger them at will). Any change made through the plugin invalidates the shared copy at once; the TTL only bounds staleness for files dropped into the data directory by hand. */
 export const PUBLIC_SCAN_TTL_MS = 30_000;
@@ -104,7 +106,7 @@ export interface ManagerState {
    * request no longer sees the removed data (download completion takes the
    * same path through the engine's onAnyDone). Optional: tests omit it.
    */
-  onDataChanged?(): void;
+  onDataChanged?(reason?: 'download' | 'delete'): void;
 }
 
 /** Defense against path traversal: the resolved path must land inside the managed Data Directory. */
@@ -486,10 +488,8 @@ export function registerManagerRoutes(
    * `allow_readonly` visitors get 'readonly'); a MISSING one must not fail
    * open to admin, so it is only trusted when security is known to be off.
    */
-  const isAdminRequest = (req: MReq) => {
-    if (opts.securityEnabled ? !opts.securityEnabled() : !req.skPrincipal) return true;
-    return req.skPrincipal?.permissions === 'admin';
-  };
+  const sse = opts.sseAdmission ?? createSseAdmission(opts.securityEnabled);
+  const isAdminRequest = (req: MReq) => sse.isAdminRequest(req);
   /**
    * Returns the per-request view of a download job. Read-only visitors must
    * not learn the server's filesystem layout or the operator's config. Error
@@ -586,21 +586,7 @@ export function registerManagerRoutes(
     }
   };
 
-  let publicSseClients = 0;
-  /** Admits an SSE subscriber; returns a release callback, or null (503 already sent) when non-admin viewers are at the cap. */
-  const admitSse = (req: MReq, res: MRes): (() => void) | null => {
-    if (isAdminRequest(req)) return () => {};
-    if (publicSseClients >= MAX_PUBLIC_SSE_CLIENTS) {
-      res.status(503).json({ error: 'too many live viewers — poll /downloads instead' });
-      return null;
-    }
-    publicSseClients++;
-    let released = false;
-    return () => {
-      if (!released) publicSseClients--;
-      released = true;
-    };
-  };
+  const admitSse = (req: MReq, res: MRes): (() => void) | null => sse.admit(req, res);
 
   reads.get('/catalog', (req, res) => {
     const state = catalogView(mgr.catalog.get());
@@ -680,7 +666,7 @@ export function registerManagerRoutes(
       if (mainFailure) {
         // Keep the install tracked: untracking it would hide the files that are still there.
         for (const d of newlyDeclined) mgr.autoDownload.undecline(d);
-        mgr.onDataChanged?.();
+        mgr.onDataChanged?.('delete');
         invalidatePublic();
         res.status(500).json({ error: `could not delete ${install.id}: ${mainFailure}` });
         return;
@@ -713,7 +699,7 @@ export function registerManagerRoutes(
         removed.push(extra.id);
       }
       writeManifestAtomic(mgr.manifestPath, next);
-      mgr.onDataChanged?.();
+      mgr.onDataChanged?.('delete');
       invalidatePublic();
       res.json({ ok: true, ...(removed.length > 0 ? { removed } : {}), ...(failed.length > 0 ? { failed } : {}) });
       return;
@@ -766,13 +752,13 @@ export function registerManagerRoutes(
         fs.unlinkSync(target);
       } catch (e) {
         if ((e as NodeJS.ErrnoException).code !== 'ENOENT') {
-          mgr.onDataChanged?.();
+          mgr.onDataChanged?.('delete');
           invalidatePublic();
           res.status(500).json({ error: `could not delete ${filename}: ${(e as NodeJS.ErrnoException).code ?? 'error'}` });
           return;
         }
       }
-      mgr.onDataChanged?.();
+      mgr.onDataChanged?.('delete');
       invalidatePublic();
       res.json({ ok: true });
       return;

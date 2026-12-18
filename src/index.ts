@@ -27,12 +27,15 @@ import * as path from 'path';
 
 import { registerRoutes, registerS100Routes, resolveVector, resolvedStationName, ApiState, RouterLike } from './api.js';
 import { CURRENTS_API_PROPERTY, createCurrentsApi } from './currentsApi.js';
+import { createChangeHub } from './changeEvents.js';
+import type { S100ChangeReason } from './changeEvents.js';
 import { S100_API_PROPERTY, createS100Api } from './currentsS100Api.js';
 import { AUTO_DOWNLOAD_CHOICES, AutoDownloadController, createAutoDownloadScheduler } from './autoDownload.js';
 import { createCatalogClient } from './catalog.js';
 import { DownloadEngine, cancelAllJobs, createDownloadEngine } from './downloads.js';
 import { GRIB_EXT_RE, createGribSource, gribSlotCount } from './gribcurrents.js';
 import { HarmonicsData, findHarmonicFiles, loadHarmonicsDir } from './harmonics.js';
+import { createSseAdmission } from './sseAdmission.js';
 import { ManagerReadRouterLike, ManagerRouterLike, ManagerState, registerManagerRoutes } from './managerApi.js';
 import { ManifestInstall, currentsInstalls, readManifest } from './manifest.js';
 import { createDiskBudget } from './storage.js';
@@ -166,7 +169,9 @@ function pluginConstructor(app: any) {
   // Separate in-process handle for the S-100 side (src/currentsS100Api.ts, property `tidalCurrentsS100`):
   // same lifecycle as `currentsApi`. Creating it is one tiny frozen object; the S-100 code behind it loads on
   // the first `coverage()` call.
-  const s100Api = createS100Api(state, () => running);
+  // Change events (subproject 7): the hub is a listener Set + notify; with no listener every notify below is one size check.
+  const changeHub = createChangeHub(state, () => running);
+  const s100Api = createS100Api(state, () => running, changeHub);
   let s100ApiEmitted = false;
 
   // A stable object reference (like `state` above), mutated in place by
@@ -319,8 +324,8 @@ function pluginConstructor(app: any) {
         console.warn(`[${PLUGIN_ID}] could not create/chmod directory ${dataDir}: ${e}`);
       }
 
-      state.grib = createGribSource(dataDir);
-      state.utcef = createUtcefSource(dataDir);
+      state.grib = createGribSource(dataDir, undefined, () => changeHub.notify('reload'));
+      state.utcef = createUtcefSource(dataDir, undefined, () => changeHub.notify('reload'));
       state.preferGrib = config.preferGrib;
       // One station reach for REST, /grid and the deltas (capped at 50 km in stationReachKm).
       state.maxStationKm = config.maxStationDistanceKm;
@@ -357,7 +362,7 @@ function pluginConstructor(app: any) {
       mgr.diskBudget = createDiskBudget(dataDir, downloadEngine);
       mgr.manifestPath = manifestPath;
       // Water level for S-100: nothing is loaded here, the holder imports its loader on the first request that needs it.
-      state.waterLevel = createWaterLevelHolder(dataDir, manifestPath);
+      state.waterLevel = createWaterLevelHolder(dataDir, manifestPath, undefined, undefined, () => changeHub.notify('reload'));
 
       mgr.dataDir = dataDir;
       // Version info for the /coverage ETags: read from the manifest at request time (no cache, nothing read at start).
@@ -441,8 +446,9 @@ function pluginConstructor(app: any) {
       // reflected new data at all until the next restart. Force an immediate
       // recheck of all three + a status refresh the moment ANY job succeeds
       // or a dataset is deleted.
-      const onDataChanged = () => {
+      const onDataChanged = (reason: S100ChangeReason = 'download') => {
         if (!running) return; // a job finishing after stop() must not reload data or touch the status of a stopped plugin
+        changeHub.notify(reason);
         // Legacy harmonics have no reload throttle of their own: make state.data match the files on disk
         // (a deleted pair clears it, a downloaded one loads it), but only when the pair changed.
         if (harmonicStamp() !== loadedStamp) attemptLoad();
@@ -452,18 +458,52 @@ function pluginConstructor(app: any) {
         invalidateRank();
         updateStatus();
       };
+      // S-100 change events: before each snapshot (only when somebody listens) the loaders are brought up to date with the
+      // disk, since the snapshot's ETags come from live file stats while the loaders re-stat at most once a minute.
+      // Note: a broken harmonic pair, or a GRIB/UTCEF directory with an unstable file (pendingRetry), is re-parsed on each run
+      // while somebody listens (a run is at most one per debounce window and only after a trigger); accepted.
+      state.refreshSources = () => {
+        if (harmonicStamp() !== loadedStamp) attemptLoad();
+        state.grib?.invalidate();
+        state.grib?.get();
+        state.utcef?.invalidate();
+        state.utcef?.get();
+        invalidateRank(); // a file the reloads just found gets its stack id and priority in this snapshot, not after the 5 s rank memo
+      };
+      // The manifest's CONTENT (small), not its size and mtime: a coarse-mtime filesystem can hide a same-size rewrite.
+      const manifestStamp = (): string => {
+        try {
+          return fs.readFileSync(manifestPath, 'utf8');
+        } catch {
+          return 'none';
+        }
+      };
       unsubscribeAnyDone?.();
       unsubscribeAnyDone = downloadEngine.onAnyDone((job) => {
         if (job.state !== 'done') return;
-        onDataChanged();
+        onDataChanged('download');
         // Water-level companions (8d): reads one boolean and the job's type
         // when the switch is off, nothing else.
+        const manifestBefore = manifestStamp();
+        // The follow-up may rewrite the manifest (a datum grid recorded in `datumDeps`), which changes which grid a
+        // water-level source is served through and so its etag, after the debounce of the line above. Only when it did
+        // (also when it failed halfway): compared by its content.
+        const afterFollowUp = () => {
+          if (!running || manifestStamp() === manifestBefore) return;
+          state.waterLevel?.invalidate();
+          changeHub.notify('download');
+        };
         onDownloadDone(
           mgr,
           job,
           () => mgr.autoDownload.waterLevel(),
           (id) => mgr.autoDownload.undecline(id),
-        ).catch((e) => console.warn(`[${PLUGIN_ID}] water-level follow-up failed: ${e}`));
+        )
+          .then(afterFollowUp, (e) => {
+            afterFollowUp();
+            throw e;
+          })
+          .catch((e) => console.warn(`[${PLUGIN_ID}] water-level follow-up failed: ${e}`));
       });
       mgr.onDataChanged = onDataChanged;
 
@@ -473,12 +513,14 @@ function pluginConstructor(app: any) {
         state.sourcePriority = order;
         savePriorityOverrideAtomic(dataDir, order, currentDatasets);
         invalidateRank();
+        changeHub.notify('priority');
       };
       mgr.getDatasetStack = () => currentDatasets;
       mgr.setDatasetStack = (ids) => {
         currentDatasets = ids;
         savePriorityOverrideAtomic(dataDir, currentPriority, ids);
         invalidateRank();
+        changeHub.notify('priority');
       };
 
       // Fire-and-forget: refresh the catalog if there's no cached copy yet,
@@ -645,6 +687,7 @@ function pluginConstructor(app: any) {
       // server then shows the plugin as failed). The emit follows `running`:
       // an onPropertyValues callback runs synchronously and may call at once.
       running = true;
+      changeHub.onStart(); // a new instance id; listeners (if any) get the 'restart' event
       if (!currentsApiEmitted && typeof app.emitPropertyValue === 'function') {
         try {
           app.emitPropertyValue(CURRENTS_API_PROPERTY, currentsApi);
@@ -665,6 +708,7 @@ function pluginConstructor(app: any) {
 
     stop() {
       running = false;
+      changeHub.onStop(); // drops pending work, ends the /s100/events connections; in-process listeners stay registered
       unsubscribeAnyDone?.();
       unsubscribeAnyDone = null;
       // The old engine must not keep running: a job finishing after a restart would commit without the
@@ -706,6 +750,7 @@ function pluginConstructor(app: any) {
       state.utcef = null;
       state.error = 'stopped';
       state.datasetVersions = undefined;
+      state.refreshSources = undefined;
       state.waterLevel = null;
       app.setPluginStatus('Stopped');
     },
@@ -722,13 +767,17 @@ function pluginConstructor(app: any) {
       const reads: RouterLike & ManagerReadRouterLike = typeof router.access === 'function' ? router.access('readonly') : router;
       registerRoutes(reads, state);
       // S-100 (/coverage): this router only, never the /signalk/v2/api/currents mount (it has no access gate).
-      registerS100Routes(reads, state, () => running);
+      // True unless the server runs the dummy (security disabled) strategy, so a request lacking a principal fails closed — never admin — with security on.
+      // One SSE admission (one counter) serves the manager's /downloads/events feeds and /s100/events.
+      const securityEnabled = () => {
+        const sec = app.securityStrategy;
+        return !!sec && !(typeof sec.isDummy === 'function' && sec.isDummy());
+      };
+      const sseAdmission = createSseAdmission(securityEnabled);
+      registerS100Routes(reads, state, () => running, { hub: changeHub, admission: sseAdmission });
       registerManagerRoutes(router, mgr, reads, {
-        /** True unless the server runs the dummy (security disabled) strategy, so a request lacking a principal fails closed — never admin — with security on. */
-        securityEnabled: () => {
-          const sec = app.securityStrategy;
-          return !!sec && !(typeof sec.isDummy === 'function' && sec.isDummy());
-        },
+        sseAdmission,
+        securityEnabled,
       });
     },
 
@@ -740,7 +789,7 @@ function pluginConstructor(app: any) {
 
 /** What was agreed with the charts provider (tidal-currents#19); carried on every S-100 operation as `x-decisions`. */
 const S100_DECISIONS = [
-  'Transport: the charts provider reads the in-process PropertyValue `tidalCurrentsS100` (`{ apiVersion, coverage(), s111() }` today; `s104()` is added with its endpoint, which is still a draft), which returns the same answers as these routes. HTTP stays for other clients and tests.',
+  'Transport: the charts provider reads the in-process PropertyValue `tidalCurrentsS100` (`{ apiVersion, coverage(), s111(), onChange() }` today; `s104()` is added with its endpoint, which is still a draft), which returns the same answers as these routes. HTTP stays for other clients and tests.',
   'Files: grid and station data are separate files (one dataCodingFormat per file), as /coverage `files[]` splits them. The provider keys datasets by FILE NAME: every file answer must carry a distinct file name (see `Content-Disposition` on /s111 and /s104; `fileName` in the in-process answer).',
   "Time axes: instances with different time steps (GRIB 1 h, UTCEF 30 min) in one file, and an instance that is FILL at a step where another has data, are fine for the provider's reader.",
   'Bounds: a file whose box crosses +-180 states ISO 19115 bounds, west > east within -180..180 (as /coverage reports them). @dirkwa/s-100 1.4.1 writes that, root bounds included.',
@@ -843,7 +892,7 @@ const s100OpenApi = {
     title: 'Tidal Currents S-100 API (draft)',
     version: '0.1.0',
     description:
-      'S-111 surface currents and S-104 water level from the Tidal Currents plugin. `/coverage` and `/s111` are implemented ' +
+      'S-111 surface currents and S-104 water level from the Tidal Currents plugin. `/coverage`, `/s111` and the change feed `/s100/events` are implemented ' +
       '(plugin router only, and in process on `tidalCurrentsS100`); `/s104` is a draft (x-status: draft) and is NOT mounted yet. Vertical datum mapping is provisional (router-data#29).',
   },
   'x-decisions': S100_DECISIONS,
@@ -904,6 +953,25 @@ const s100OpenApi = {
           '503': S100_ERROR_RESPONSE(
             'The plugin is stopped, or no data is loaded at all (no GRIB, UTCEF or harmonic current data and, unless `quantity=current`, no water-level data either: water level alone answers the default and `quantity=waterLevel` with 200). Takes precedence over parameter validation: an invalid bbox or quantity gets 503 while no data the request can use is loaded, and 400 once it is. Water level counts only for the default and `quantity=waterLevel`, so with water level alone an invalid quantity gets 503. Fixed messages: no internal detail.',
           ),
+        },
+      },
+    },
+    '/s100/events': {
+      get: {
+        summary: 'Server-sent events: what changed in the S-100 data (change feed)',
+        'x-status': 'implemented',
+        description:
+          'The same events as `onChange(listener)` on the in-process `tidalCurrentsS100` handle. An event is a DIFF of what /coverage lists ' +
+          '(box independent): per entry `added`, `updated` (its `etag` changed), `removed`, or `reranked` (same `etag`, the priority order moved), ' +
+          'each with the area it affects (`bbox`, west > east crosses +-180, null = everything). Triggers: a download, a delete, a priority or stack change and a file ' +
+          'dropped in by hand, coalesced into one event (500 ms after the last trigger, at most 2 s); an event is never empty, except the `restart` event, which may list no entry (it tells you the new `instance`). `rank` is the position in the full, box-independent listing (not the in-box rank of /coverage), and moving one entry can mark every entry whose relative place moved as `reranked`. The listing is built without counting nodes, so a dataset, depth or water-level series with no valued node in any box can appear as an extra `added` entry that /coverage never lists (harmless). A hand change in `waterlevel/` is noticed only when a change event run (any trigger) or an S-100 request checks the folder (no timer polls it). Framing: `:connected`, then `event: ready` ' +
+          '(`{instance, seq}`, sent once the plugin holds its baseline: whatever changes after it arrives as an event; while the baseline keeps failing a client gets only `:connected` and heartbeats until it succeeds), then `event: change` with `id: <seq>` and the event as `data`; `:hb` every 15 s; `event: stopped` when the plugin stops, then the ' +
+          'stream ends. Consumer flow: wait for `ready`, THEN read /coverage; on each event (a) re-read /coverage for every query box you hold that intersects a change `bbox` (catches `added` datasets that intersect no cached file, and changes that landed during the first read) and (b) revalidate (If-None-Match) your cached files whose box intersects it, one request per box or file in flight, repeated if another event for that box arrives meanwhile. No replay: after a reconnect, or when `instance` differs from the one you know, or `seq` skips, read /coverage again and revalidate every cached file with `If-None-Match` and its stored file ETag, using the original request (a 200 replaces it, a 404 drops it): a priority or stack reorder changes merged files without changing any source `etag`. ' +
+          'On a plugin start with a listener the first event has reasons `["restart"]` and lists everything current as `added`. Same access rules and ' +
+          'viewer cap as /downloads/events (non-admin viewers: at most 32 streams shared with it, then 503). Plugin router only (not on `/signalk/v2/api/currents`).',
+        responses: {
+          '200': { description: 'OK', content: { 'text/event-stream': { schema: { $ref: '#/components/schemas/S100ChangeEvent' } } } },
+          '503': S100_ERROR_RESPONSE('The plugin is stopped, or too many live viewers (non-admin cap).'),
         },
       },
     },
@@ -1084,6 +1152,44 @@ const s100OpenApi = {
         type: 'object',
         required: ['error'],
         properties: { error: { type: 'string' } },
+      },
+      S100ChangeEvent: {
+        type: 'object',
+        description: 'One change event (the `data` of `event: change`; the argument of `onChange` listeners).',
+        required: ['seq', 'instance', 'at', 'reasons', 'changes'],
+        properties: {
+          seq: { type: 'integer', description: '+1 per emitted event, per plugin instance.' },
+          instance: { type: 'string', description: 'Random id per plugin start(); a different value means resync everything.' },
+          at: { type: 'string', format: 'date-time' },
+          reasons: {
+            type: 'array',
+            description: 'The union of the triggers coalesced into this event.',
+            items: { type: 'string', enum: ['download', 'delete', 'priority', 'reload', 'restart'] },
+          },
+          changes: {
+            type: 'array',
+            items: {
+              type: 'object',
+              required: ['id', 'quantity', 'depth', 'change', 'etag', 'rank', 'bbox'],
+              properties: {
+                id: { type: 'string', description: 'The /coverage sources[].id.' },
+                quantity: { type: 'string', enum: ['current', 'waterLevel'], description: '`waterLevel` entries rank after the currents.' },
+                depth: { $ref: '#/components/schemas/CoverageDepth' },
+                change: { type: 'string', enum: ['added', 'updated', 'removed', 'reranked'] },
+                etag: { type: 'string', nullable: true, description: "The entry's /coverage sources[].etag now; null when removed." },
+                rank: { type: 'integer', nullable: true, description: 'Position now in the priority order; null when removed.' },
+                bbox: {
+                  type: 'object',
+                  nullable: true,
+                  description:
+                    'Affected area: old + new on update, old on remove, new on add and rerank; west > east crosses +-180; null = everything.',
+                  required: ['west', 'south', 'east', 'north'],
+                  properties: { west: { type: 'number' }, south: { type: 'number' }, east: { type: 'number' }, north: { type: 'number' } },
+                },
+              },
+            },
+          },
+        },
       },
       BudgetError: {
         type: 'object',
@@ -1361,6 +1467,7 @@ function coverageComponents(): { schemas: Record<string, unknown> } {
   };
   visit(s100OpenApi.paths['/coverage']);
   visit(s100OpenApi.paths['/s111']);
+  visit(s100OpenApi.paths['/s100/events']);
   return { schemas: out };
 }
 
@@ -1602,6 +1709,7 @@ const openApiSpec = {
     },
     '/coverage': structuredClone(s100OpenApi.paths['/coverage']),
     '/s111': structuredClone(s100OpenApi.paths['/s111']),
+    '/s100/events': structuredClone(s100OpenApi.paths['/s100/events']),
   },
 };
 

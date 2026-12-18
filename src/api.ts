@@ -24,11 +24,13 @@
  */
 
 import { GribSource, GridSeries, gribLatticeWindow, gribSeriesDefinedAt, gribSummary } from './gribcurrents.js';
+import type { ChangeHub } from './changeEvents.js';
 import { CURRENTS_API_PROVIDER_ID } from './currentsApi.js';
 import type { S111InProcessOptions, S111InProcessResult } from './currentsS100Api.js';
 import type { WaterLevelHolder } from './waterLevelHolder.js';
 import { HarmonicsData, IdxStation } from './harmonics.js';
 import { DatasetRankEntry, SourceType } from './priority.js';
+import type { SseAdmission } from './sseAdmission.js';
 import { CurrentSample, isVectorCapable, nearestCurrentStations, stationsInBbox, timeline } from './predict.js';
 import {
   OWN_LOSES,
@@ -53,6 +55,8 @@ export interface Req {
   headers?: Record<string, string | string[] | undefined>;
   /** HTTP method, upper case (Express routes HEAD to the GET handlers). */
   method?: string;
+  /** Set by signalk-server's security layer; absent when security is off. Read by the SSE admission only. */
+  skPrincipal?: { permissions?: string };
 }
 export interface Res {
   json(body: unknown): void;
@@ -68,6 +72,12 @@ export interface Res {
   end?(): unknown;
   destroy?(): unknown;
   removeHeader?(name: string): unknown;
+  /** The SSE route (`/s100/events`) writes through these. */
+  writeHead?(status: number, headers: Record<string, string>): unknown;
+  write?(chunk: string): boolean;
+  readonly writableLength?: number;
+  readonly destroyed?: boolean;
+  readonly writableEnded?: boolean;
   readonly writableFinished?: boolean;
   readonly headersSent?: boolean;
 }
@@ -109,6 +119,12 @@ export interface ApiState {
   datasetVersions?: () => ReadonlyMap<string, DatasetVersion>;
   /** Lazy water-level data for S-100 (8b): nothing is loaded until an S-100 caller asks and `waterlevel/` exists. Set by `start()`; unset in most tests. */
   waterLevel?: WaterLevelHolder | null;
+  /**
+   * Brings the loaders up to date with the disk NOW (legacy harmonic pair, GRIB, UTCEF; reloads only what changed). Set by
+   * the plugin; read by the S-100 change events before each snapshot, whose ETags come from live file stats, so the data
+   * they describe must be the data being served.
+   */
+  refreshSources?: () => void;
 }
 
 /** Version fields of a manifest install, as far as the manifest knows them. */
@@ -539,7 +555,13 @@ export async function s111InProcess(
  * router (behind `router.access('readonly')`), never on the
  * `/signalk/v2/api/currents` mount, which has no access gate.
  */
-export function registerS100Routes(router: RouterLike, state: ApiState, isRunning?: () => boolean): void {
+export function registerS100Routes(
+  router: RouterLike,
+  state: ApiState,
+  isRunning?: () => boolean,
+  /** The change-event hub and the shared SSE admission: `GET /s100/events` is registered only when both are given. */
+  events?: { hub: ChangeHub; admission: SseAdmission },
+): void {
   router.get('/coverage', (req, res) => {
     // Same 503 body as the in-process handle while the plugin is stopped.
     if (isRunning && !isRunning()) {
@@ -560,6 +582,75 @@ export function registerS100Routes(router: RouterLike, state: ApiState, isRunnin
     handleS111(state, req, res, isRunning).catch((e) => {
       console.warn(`[signalk-tidal-currents] /s111: could not answer: ${e instanceof Error ? (e.stack ?? e.message) : String(e)}`);
     });
+  });
+  if (events) registerS100EventsRoute(router, events.hub, events.admission, isRunning);
+}
+
+/** An `/s100/events` connection whose unsent output exceeds this is closed. */
+const S100_EVENTS_MAX_BUFFERED = 1024 * 1024;
+
+/** Heartbeat of an open `/s100/events` connection. */
+const S100_EVENTS_HEARTBEAT_MS = 15_000;
+
+/**
+ * `GET /s100/events` (S-100 change feed, SSE): the same events `tidalCurrentsS100.onChange` delivers. Framing:
+ * `:connected`, `event: ready` ({instance, seq}), then per change `event: change` / `id: <seq>` / `data: <json>`;
+ * `:hb` every 15 s; `event: stopped` when the plugin stops. No replay: a client that reconnects resyncs from /coverage.
+ * Core code only: the S-100 modules load when the hub's first listener (this connection) triggers its first run.
+ */
+function registerS100EventsRoute(router: RouterLike, hub: ChangeHub, admission: SseAdmission, isRunning?: () => boolean): void {
+  router.get('/s100/events', (req, res) => {
+    if (isRunning && !isRunning()) {
+      res.status(503).json({ error: `${CURRENTS_API_PROVIDER_ID} is not running` });
+      return;
+    }
+    const headers = {
+      'Content-Type': 'text/event-stream',
+      'Cache-Control': 'no-cache, no-transform',
+      Connection: 'keep-alive',
+      'X-Accel-Buffering': 'no',
+    };
+    if (req.method === 'HEAD') {
+      // Headers only: no subscription, slot or heartbeat.
+      res.writeHead!(200, headers);
+      res.end?.();
+      return;
+    }
+    const release = admission.admit(req, res);
+    if (!release) return;
+    res.writeHead!(200, headers);
+    let closed = false;
+    const write = (chunk: string): void => {
+      if (closed) return;
+      res.write!(chunk);
+      // A client that does not read must not make the server buffer without bound: drop it (releases everything).
+      if ((res.writableLength ?? 0) > S100_EVENTS_MAX_BUFFERED) {
+        cleanup();
+        res.destroy?.(); // frees what is buffered, which end() would still try to flush
+      }
+    };
+    write(':connected\n\n');
+    const heartbeat = setInterval(() => write(':hb\n\n'), S100_EVENTS_HEARTBEAT_MS);
+    const unsubscribe = hub.subscribe((ev) => write(`event: change\nid: ${ev.seq}\ndata: ${JSON.stringify(ev)}\n\n`));
+    // `ready` once the hub holds its baseline: whatever changes after it arrives as an event.
+    const unReady = hub.onBaseline(() => write(`event: ready\ndata: ${JSON.stringify({ instance: hub.instance, seq: hub.seq })}\n\n`));
+    const unStopped = hub.onStopped(() => {
+      write('event: stopped\ndata: {}\n\n');
+      cleanup();
+    });
+    function cleanup(): void {
+      if (closed) return;
+      closed = true;
+      clearInterval(heartbeat);
+      unsubscribe();
+      unReady();
+      unStopped();
+      release!();
+      res.end?.();
+    }
+    // The socket may already be gone (it closed while the admission ran): 'close' would never come.
+    if (res.destroyed || res.writableEnded) cleanup();
+    else res.on?.('close', cleanup);
   });
 }
 

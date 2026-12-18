@@ -27,6 +27,11 @@ export interface WaterLevelHolder {
   /** The loaded water-level data; null when there is no `waterlevel/` folder or no water-level field in it. */
   get(): Promise<WaterLevelData | null>;
   invalidate(): void;
+  /**
+   * Makes the next `get()` compare the folder with what was loaded NOW instead of waiting for the throttle (a reload only
+   * when it changed; unlike `invalidate()`, which forces one).
+   */
+  refresh?(): void;
 }
 
 type StoreModule = { loadWaterLevelStore(dataDir: string, manifestPath: string): WaterLevelData | null };
@@ -39,11 +44,17 @@ export function createWaterLevelHolder(
   manifestPath: string,
   importStore: () => Promise<StoreModule> = () => import('./waterLevelStore.js'),
   now: () => number = Date.now,
+  /** S-100 change events: called when the folder changed under a kept result (a stamp change, or the folder went away), NOT on `invalidate()`. */
+  onReload?: () => void,
 ): WaterLevelHolder {
   const dir = path.join(dataDir, WATERLEVEL_DIR);
   let pending: Promise<WaterLevelData | null> | null = null;
   let stamp = '';
   let checkedAt = -Infinity;
+  /** get() has seen the folder missing: when it shows up later, subscribers are told (a hand-created folder). */
+  let seenAbsent = false;
+  /** The last load failed: the next one that succeeds is reported, so subscribers see what came back. */
+  let failedBefore = false;
 
   const stat = (p: string): string => {
     try {
@@ -62,26 +73,47 @@ export function createWaterLevelHolder(
   return {
     get() {
       if (!fs.existsSync(dir)) {
+        if (pending) onReload?.();
+        seenAbsent = true;
         pending = null; // the folder went away: forget what was loaded from it
         return Promise.resolve(null);
       }
       const t = now();
       if (pending && t - checkedAt >= WATER_LEVEL_CHECK_MS) {
         checkedAt = t;
-        if (stampOf() !== stamp) pending = null;
+        if (stampOf() !== stamp) {
+          pending = null;
+          onReload?.();
+        }
       }
       if (pending) return pending;
+      if (seenAbsent) {
+        seenAbsent = false;
+        onReload?.(); // the folder appeared after get() saw it missing (not the first load, not invalidate())
+      }
       checkedAt = t;
       stamp = stampOf(); // before the load: a change during it shows at the next check
       const mine: Promise<WaterLevelData | null> = importStore().then((m) => m.loadWaterLevelStore(dataDir, manifestPath));
       pending = mine;
-      mine.catch(() => {
-        if (pending === mine) pending = null;
-      });
+      mine.then(
+        () => {
+          if (failedBefore) {
+            failedBefore = false;
+            onReload?.();
+          }
+        },
+        () => {
+          failedBefore = true;
+          if (pending === mine) pending = null;
+        },
+      );
       return mine;
     },
     invalidate() {
       pending = null;
+    },
+    refresh() {
+      checkedAt = -Infinity;
     },
   };
 }
