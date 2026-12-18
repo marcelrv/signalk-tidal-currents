@@ -26,6 +26,7 @@
 import { GribSource, GridSeries, gribLatticeWindow, gribSeriesDefinedAt, gribSummary } from './gribcurrents.js';
 import { CURRENTS_API_PROVIDER_ID } from './currentsApi.js';
 import type { S111InProcessOptions, S111InProcessResult } from './currentsS100Api.js';
+import type { WaterLevelHolder } from './waterLevelHolder.js';
 import { HarmonicsData, IdxStation } from './harmonics.js';
 import { DatasetRankEntry, SourceType } from './priority.js';
 import { CurrentSample, isVectorCapable, nearestCurrentStations, stationsInBbox, timeline } from './predict.js';
@@ -106,6 +107,8 @@ export interface ApiState {
    * download or delete. Unset in tests and for orphans (no entry): the ETag then uses file stats only.
    */
   datasetVersions?: () => ReadonlyMap<string, DatasetVersion>;
+  /** Lazy water-level data for S-100 (8b): nothing is loaded until an S-100 caller asks and `waterlevel/` exists. Set by `start()`; unset in most tests. */
+  waterLevel?: WaterLevelHolder | null;
 }
 
 /** Version fields of a manifest install, as far as the manifest knows them. */
@@ -480,7 +483,7 @@ export async function handleCoverage(state: ApiState, req: Req, res: Res, stillR
       res.status(503).json({ error: `${CURRENTS_API_PROVIDER_ID} is not running` });
       return;
     }
-    handleCoverageRequest(state, req, res);
+    await handleCoverageRequest(state, req, res);
   } catch (e) {
     // A failed dynamic import is cached by Node until the process restarts (e.g. after an in-place plugin update).
     console.warn(

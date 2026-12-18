@@ -87,9 +87,16 @@ export interface CoverageSourceDto {
   version?: { cycle?: string; downloadedAt?: string; sha256?: string };
   lastUpdated: string | null;
   etag: string;
-  /** Water level only. */
+  /** Water level only. `datum` / `datumMethod` are the file's own; `servedDatum` is what S-104 would carry (the same unless `via`). */
   datum?: string | null;
   datumMethod?: string | null;
+  /** The datum of the served values (the converted one when `via` is set); null when the file's own datum is unknown. */
+  servedDatum?: string | null;
+  /** Set when the level is served through a separation grid (`level_to = level_from + separation`): the datum it lands on and the grid file (path under `waterlevel/`). */
+  via?: { toDatum: string; grid: string };
+  /** Always false for now: no datum is checked against tide-gauge data yet (router-data#56). */
+  datumValidated?: false;
+  /** S-100 vertical datum code of the SERVED level. */
   s100VerticalDatum?: number | null;
   s104Eligible?: boolean;
   notEligibleReason?: string;

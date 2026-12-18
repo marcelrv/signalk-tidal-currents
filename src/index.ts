@@ -48,6 +48,7 @@ import {
 } from './priority.js';
 import { UTCEF_EXT_RE, createUtcefSource, listDataFilesRecursive } from './utcef.js';
 import { WATERLEVEL_DIR } from './waterLevelDatum.js';
+import { createWaterLevelHolder } from './waterLevelHolder.js';
 
 const PLUGIN_ID = 'signalk-tidal-currents';
 // dist/index.js -> ../package.json (package.json is always shipped by npm).
@@ -355,6 +356,8 @@ function pluginConstructor(app: any) {
       activeEngine = downloadEngine;
       mgr.diskBudget = createDiskBudget(dataDir, downloadEngine);
       mgr.manifestPath = manifestPath;
+      // Water level for S-100: nothing is loaded here, the holder imports its loader on the first request that needs it.
+      state.waterLevel = createWaterLevelHolder(dataDir, manifestPath);
 
       mgr.dataDir = dataDir;
       // Version info for the /coverage ETags: read from the manifest at request time (no cache, nothing read at start).
@@ -445,6 +448,7 @@ function pluginConstructor(app: any) {
         if (harmonicStamp() !== loadedStamp) attemptLoad();
         state.grib?.invalidate();
         state.utcef?.invalidate();
+        state.waterLevel?.invalidate();
         invalidateRank();
         updateStatus();
       };
@@ -702,6 +706,7 @@ function pluginConstructor(app: any) {
       state.utcef = null;
       state.error = 'stopped';
       state.datasetVersions = undefined;
+      state.waterLevel = null;
       app.setPluginStatus('Stopped');
     },
 
@@ -863,11 +868,16 @@ const s100OpenApi = {
           'Also available in process: `coverage(bbox, { quantity })` on the separate `tidalCurrentsS100` PropertyValue (`apiVersion` 1), with the same JSON. ' +
           'Registered on `/plugins/signalk-tidal-currents` only, not on `/signalk/v2/api/currents`. ' +
           'With data loaded, a box without sources answers 200 with empty `files` and `sources`.\n\n' +
-          'Water level (S-104) is schema only for now: no source supplies it yet. Vertical datum vocabulary (router-data#45), ' +
+          'Water level (S-104): the plugin lists the water-level files of its `waterlevel/` folder (downloaded by the manager, or dropped there), loaded on the first request that asks for ' +
+          'water level; nothing is loaded without that folder. One entry per grid geometry and served datum. Each FILE has its own vertical datum, ' +
+          'taken from the install manifest, else from the `_wl_<tag>` of its name (router-data rule R1); none, an unknown tag, or the two disagreeing = unknown, never defaulted ' +
+          '(listed, not eligible, with the reason). Vertical datum vocabulary (router-data#45), ' +
           'with the S-100 code each maps to (PROVISIONAL, router-data#29): `msl` = 3, `lat` = 23, `mllw` = 12; `model_native`, `chs_cd`, ' +
           '`igld85`, `lwd` have no code yet (null, not eligible). `datum_method`: `raw`, `model_mdt`, `model_mean`, `provider_field`, ' +
-          '`official_grid`, `tide_model_grid`. A source is S-104 eligible only when its datum has a code, is not `model_native` and the method ' +
-          'is not `raw` (model level is refused until router-data#28). A missing datum is never defaulted.',
+          '`official_grid`, `tide_model_grid`. A file is S-104 eligible when its datum has a code, is not `model_native` and the method ' +
+          'is not `raw`; otherwise through a datum-separation grid of the same region with the identical grid (`level_to = level_from + separation`, chart datum preferred): ' +
+          "`datum` / `datumMethod` stay the file's own, `servedDatum` / `via` / `s100VerticalDatum` describe what is served. `datumValidated` is always false until the " +
+          "tide-gauge validation of router-data#56. `nodesInBox` counts the box's nodes with a value in the first field of the series; a series with none is not listed.",
         parameters: [
           S100_BBOX_PARAM,
           {
@@ -1244,10 +1254,32 @@ const s100OpenApi = {
             nullable: true,
             description: 'Water level: raw, model_mdt, model_mean, provider_field, official_grid, tide_model_grid.',
           },
+          servedDatum: {
+            type: 'string',
+            nullable: true,
+            description:
+              "Water level: the datum of the values /s104 would serve. Equal to `datum` unless `via` is set; null when the file's own datum is unknown.",
+          },
+          via: {
+            type: 'object',
+            required: ['toDatum', 'grid'],
+            description:
+              'Water level, only when the level is served through a datum-separation grid (`level_to = level_from + separation`, applied only while both grids are identical).',
+            properties: {
+              toDatum: { type: 'string', description: 'The datum the separation grid lands on (= `servedDatum`).' },
+              grid: { type: 'string', description: "The separation grid file, a path under the plugin's `waterlevel/` folder." },
+            },
+          },
+          datumValidated: {
+            type: 'boolean',
+            enum: [false],
+            description:
+              'Water level: always false for now. The datum comes from the catalog and the file name, not from a check against tide-gauge data (router-data#56).',
+          },
           s100VerticalDatum: {
             type: 'integer',
             nullable: true,
-            description: 'Water level: S-100 code (3 MSL, 23 LAT, 12 MLLW); PROVISIONAL (router-data#29).',
+            description: 'Water level: S-100 code of the SERVED level (3 MSL, 23 LAT, 12 MLLW); PROVISIONAL (router-data#29).',
           },
           s104Eligible: { type: 'boolean', description: 'Water level: can /s104 serve it.' },
           notEligibleReason: { type: 'string' },
