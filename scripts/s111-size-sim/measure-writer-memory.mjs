@@ -11,7 +11,11 @@
 // 65 x 65 grid x 337 steps answer (speeds and directions as views on one new shared buffer each, like
 // the samplers do per request), write it, drop it; kill the child after every 3; GC, wait 3 s, read the RSS. Modes: `control` (builds and drops the same answers, no writer), `concat`
 // (writeS111File: the whole file in one buffer), `stream` (writeS111Stream
-// consumed in chunks and discarded: nothing big is ever held here).
+// consumed in chunks and discarded: nothing big is ever held here), `pool` (like `stream`, but the
+// answer arrays come from a `createAnswerPool()` lease as in the /s111 endpoint: one reused slab, released after
+// every job, dropped when the burst ends as the 60 s idle timer would).
+//
+// Compare default malloc with the pinned threshold:  MALLOC_MMAP_THRESHOLD_=131072 node --expose-gc <this file>
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import { fileURLToPath } from 'node:url';
@@ -24,8 +28,8 @@ if (!mode) {
   const self = fileURLToPath(import.meta.url);
   const rows = [];
   for (const env of [{}]) {
-    // set MALLOC_MMAP_THRESHOLD_ in the environment to compare
-    for (const m of ['control', 'concat', 'stream']) {
+    // set MALLOC_MMAP_THRESHOLD_ in the environment to compare (the row label shows it)
+    for (const m of ['control', 'concat', 'stream', 'pool']) {
       for (const n of [1, 5, 20]) {
         const childEnv = { ...process.env, ...env };
         const r = spawnSync(process.execPath, ['--expose-gc', self, m, String(n)], { env: childEnv, encoding: 'utf8' });
@@ -39,6 +43,20 @@ if (!mode) {
 }
 
 const { writeS111File, writeS111Stream, s100WriterTestHooks: hooks } = await import(new URL('../../dist/s100Writer.js', import.meta.url));
+const { createAnswerPool } = await import(new URL('../../dist/s100Pool.js', import.meta.url));
+// The pool's idle timer is replaced by a manual one: `dropIdle()` is "60 s without a request" between two bursts.
+let idleFn;
+const pool = createAnswerPool({
+  schedule: (fn) => {
+    idleFn = fn;
+    return { cancel: () => (idleFn = undefined) };
+  },
+});
+const dropIdle = () => {
+  const f = idleFn;
+  idleFn = undefined;
+  f?.();
+};
 const columns = 65;
 const rows = 65;
 const steps = 337;
@@ -46,9 +64,9 @@ const nodes = columns * rows;
 const times = Array.from({ length: steps }, (_, k) => Date.UTC(2027, 0, 1) + k * 1800_000);
 
 /** A fresh answer, like the sampler builds per request: new shared buffers, one view per step. */
-function makeAnswer() {
-  const sp = new Float32Array(nodes * steps);
-  const dr = new Float32Array(nodes * steps);
+function makeAnswer(alloc = (n) => new Float32Array(n)) {
+  const sp = alloc(nodes * steps);
+  const dr = alloc(nodes * steps);
   for (let t = 0; t < steps; t++) {
     for (let i = 0; i < nodes; i++) {
       const ph = (t / 12.42) * 2 * Math.PI + i * 0.013;
@@ -76,6 +94,17 @@ const t0 = performance.now();
 hooks.configure({ idleMs: 600_000 });
 /** One request: a fresh answer, written, dropped. In its own function so no stale reference to the answer or the stream survives. */
 async function oneJob() {
+  if (mode === 'pool') {
+    const lease = pool.lease();
+    try {
+      const st = await writeS111Stream(makeAnswer(lease.alloc));
+      let n = 0;
+      for await (const chunk of st) n += chunk.length;
+      return n / 1e6;
+    } finally {
+      lease.release();
+    }
+  }
   const data = makeAnswer();
   if (mode === 'concat') return (await writeS111File(data)).length / 1e6;
   if (mode === 'stream') {
@@ -89,6 +118,7 @@ async function oneJob() {
 for (let c = 0; c < Number(cyclesArg); c++) {
   for (let w = 0; w < 3; w++) fileMb = await oneJob();
   await hooks.reset(); // kill the child, as the idle timer would
+  dropIdle(); // and the pool's slab
 }
 const ms = Math.round(performance.now() - t0);
 clearInterval(sampler);

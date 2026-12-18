@@ -42,6 +42,9 @@
  *   land nodes `/vector` can answer from a neighbouring corner through float
  *   drift (weights ~1e-15) while the sampler writes FILL: deliberate (no arrows
  *   on land), and parity tests must not include such nodes.
+ * - 413 suggestions (`S100BudgetError.suggestion`) are verified with a probe: the same planning, ownership and value
+ *   code run on the candidate request, stopping at its first written value. A candidate that fits the budget but
+ *   would hold no value is reported in `S100BudgetError.bound` instead.
  * - Budget: nodes x steps is computed BEFORE ownership, so it can over-count
  *   fully shadowed stack datasets (one the higher-priority sources cover
  *   completely still counts). A type-rank fallback layer whose series' files
@@ -52,10 +55,11 @@
 import type { ApiState } from './api.js';
 import { BboxWrap, createResolveCtxForBox } from './bbox.js';
 import { type Grib2Grid } from './grib2.js';
-import { GridSeries, TimeDependence, bracketIndex, gribSeriesDefinedAt, gribSubsetSeries } from './gribcurrents.js';
+import { GridSeries, TimeDependence, bracketIndex, gribSeriesDefinedAt } from './gribcurrents.js';
 import { KNOTS_TO_MS } from './predict.js';
-import { CtxLayer, claimAt, stationReachKm } from './resolve.js';
-import { LEGACY_HARMONIC_ID, S100Dynamicity, S100Instance, S100_MAX_STEPS, S111Data, S111InstanceValues } from './s100Types.js';
+import { selectExplicitSource } from './s100Source.js';
+import { CtxLayer, ResolveCtx, claimAt, stationReachKm } from './resolve.js';
+import { S100Dynamicity, S100Instance, S100_MAX_STEPS, S111Data, S111InstanceValues } from './s100Types.js';
 
 /** Default value budget: nodes x steps summed over all instances (about 32 MB of raw float32 pairs). Dirk's largest request (#19): about 3.5 x 3.5 degrees, 96 h, at the source's own steps. */
 export const S100_DEFAULT_BUDGET = 4_000_000;
@@ -78,17 +82,37 @@ export class S100RequestError extends Error {
   }
 }
 
-/** What would fit: a stride (smallest power of two) and/or a shorter window ending at `end` (epoch ms, start unchanged). */
+/** The request is fine but nothing answers it: no data, nodes or values in the box and window (HTTP 404, where other request errors are 400). */
+export class S100NoDataError extends S100RequestError {
+  constructor(message: string) {
+    super(message);
+    this.name = 'S100NoDataError';
+  }
+}
+
+/**
+ * What would fit the budget: a stride (smallest power of two) and/or a shorter window ending at `end` (epoch ms, start
+ * unchanged). In `S100BudgetError.suggestion` every value is verified: it is only offered when its probe finds a value
+ * (and, without a depth selector, a single depth). In `S100BudgetError.bound` sits the smallest fitting value whose
+ * retry would hold no values (or be refused); no further candidate is searched then.
+ */
 export interface S100Suggestion {
   /** Stations only: smallest power-of-two multiple of the requested step that fits the budget. */
   stepMs?: number;
-  /** Smallest power of two (> the requested stride) whose total fits the budget; absent when even the coarsest stride does not. */
+  /**
+   * Smallest power of two (> the requested stride) whose total fits the budget; absent when even the coarsest stride does not.
+   * Offered in `suggestion` only when a probe finds a value with it; otherwise it is in `bound` and no larger stride is tried.
+   */
   stride?: number;
   /** Latest end (epoch ms) of the window that fits the budget at the requested stride; absent when not even the first time step fits. */
   end?: number;
 }
 
-/** The request would sample more values (nodes x steps) than the budget; thrown BEFORE any sampling. */
+/**
+ * The request would sample more values (nodes x steps) than the budget; thrown BEFORE any sampling. `suggestion` holds
+ * candidates that fit the budget AND keep at least one value (checked with a probe of the sampler); a candidate that
+ * fits but would hold no value is in `bound`.
+ */
 export class S100BudgetError extends Error {
   constructor(
     readonly values: number,
@@ -96,6 +120,8 @@ export class S100BudgetError extends Error {
     readonly suggestion: S100Suggestion,
     /** The largest step count of one instance, set when it is over {@link S100_MAX_STEPS}. */
     readonly steps?: number,
+    /** Candidates that fit the budget but whose retry would hold no values (not worth offering). */
+    readonly bound?: S100Suggestion,
   ) {
     super(
       (steps !== undefined && steps > S100_MAX_STEPS
@@ -104,10 +130,46 @@ export class S100BudgetError extends Error {
         `request needs ${values} values, budget is ${budget}` +
         (suggestion.stepMs ? `; try stepMs=${suggestion.stepMs}` : '') +
         (suggestion.stride ? `; try stride=${suggestion.stride}` : '') +
-        (suggestion.end !== undefined ? `; or end=${new Date(suggestion.end).toISOString()}` : ''),
+        (suggestion.end !== undefined ? `; or end=${new Date(suggestion.end).toISOString()}` : '') +
+        boundNote(bound),
     );
     this.name = 'S100BudgetError';
   }
+}
+
+const boundNote = (b: S100Suggestion | undefined): string => {
+  const parts: string[] = [];
+  if (b?.stepMs) parts.push(`stepMs=${b.stepMs}`);
+  if (b?.stride) parts.push(`stride=${b.stride}`);
+  if (b?.end !== undefined) parts.push(`end=${new Date(b.end).toISOString()}`);
+  return parts.length
+    ? ` (${parts.map((p) => `${p} fits the budget but was not verified as a usable retry (no values, or mixed depths)`).join('; ')})`
+    : '';
+};
+
+/**
+ * Split candidates into verified ones and bounds. `probe` runs the real sampler in probe mode on the retry request
+ * built from ONE candidate field and says whether it would write a value; a request error or a budget miss of the
+ * candidate counts as not verified, an abort propagates. No further candidates are searched for a failed one.
+ */
+export async function verifySuggestion(
+  raw: S100Suggestion,
+  probe: (candidate: S100Suggestion) => Promise<boolean>,
+): Promise<{ suggestion: S100Suggestion; bound?: S100Suggestion }> {
+  const suggestion: S100Suggestion = {};
+  const bound: S100Suggestion = {};
+  for (const key of ['stepMs', 'stride', 'end'] as const) {
+    const v = raw[key];
+    if (v === undefined) continue;
+    let ok = false;
+    try {
+      ok = await probe({ [key]: v });
+    } catch (e) {
+      if (!(e instanceof S100RequestError) && !(e instanceof S100BudgetError)) throw e;
+    }
+    (ok ? suggestion : bound)[key] = v;
+  }
+  return Object.keys(bound).length > 0 ? { suggestion, bound } : { suggestion };
 }
 
 export interface S100SampleRequest {
@@ -160,6 +222,19 @@ export interface S100SampleOptions {
   now?: () => number;
   /** Out-parameter: filled with the work counters (for tests and diagnostics). */
   counters?: S100SampleCounters;
+  /**
+   * Source of the ANSWER arrays (the big per-plan speed and direction buffers). `alloc(n)` returns a `Float32Array`
+   * of exactly length `n` filled with NaN, valid until the caller releases its lease (see `s100Pool.ts`). Default:
+   * a fresh `new Float32Array(n).fill(NaN)`. Never called in probe mode.
+   * The returned S111Data step arrays are views into these arrays and become invalid when the lease is released.
+   */
+  alloc?: (n: number) => Float32Array;
+  /**
+   * A prebuilt resolve context for the request's box (`createResolveCtxForBox(state, stationReachKm(state), box)`), used
+   * instead of building one: `/s111` hashes its ETag from the same context it samples, so both come from one snapshot.
+   * Behaviour is otherwise unchanged; budget probes reuse it.
+   */
+  ctx?: ResolveCtx;
 }
 
 // ── Planning ──
@@ -358,7 +433,7 @@ function suggest(
   plans: Plan[],
   depth?: number,
 ) {
-  // TODO(subproject 6, /s111): CodeRabbit (PR #23) on the suggestion boundaries (stride / end candidates at the budget edge); revisit with the endpoint.
+  // Planned-work bounds only; the caller verifies them with a probe (`verifySuggestion`).
   const suggestion: S100Suggestion = {};
   for (let p = 1; p <= 1 << 20; p *= 2) {
     if (p <= stride) continue;
@@ -371,8 +446,6 @@ function suggest(
   }
   // Latest end that fits at the requested stride: candidates are the slot times after `start`; the value count
   // (bracketing slots included, via plansFor) never decreases with the end, so binary search.
-  // Known limitation: this suggested shorter end is a planned-work bound (slot times of the planned series). In rare
-  // overlapping-grid cases the retry with it can still yield no values; to be handled with the /s111 endpoint (subproject 6).
   const cand = [...new Set(plans.flatMap((pl) => pl.slotIdx.map((i) => pl.series.slots[i].time)))]
     .filter((t) => t >= start && t <= end)
     .sort((a, b) => a - b);
@@ -409,9 +482,22 @@ export function abortError(): Error {
  * sampling) and `AbortError` when `opts.signal` aborts.
  */
 export async function sampleS111Grid(state: ApiState, req: S100SampleRequest, opts: S100SampleOptions = {}): Promise<S111Data> {
+  return (await sampleGrid(state, req, opts, false)) as S111Data;
+}
+
+/**
+ * Cheap plan-only check of a grid request (no sampling, no writing): throws {@link S100RequestError} / {@link S100NoDataError}
+ * as the sampler would, else says whether the planned values (nodes x in-window slots) fit the budget and step cap.
+ * Ownership-dependent emptiness (every node shadowed, all land) is only known by sampling and is not checked.
+ */
+export function precheckS111Grid(state: ApiState, req: S100SampleRequest, opts: S100SampleOptions = {}): { fits: boolean } {
+  const p = planGrid(state, req, opts);
+  return { fits: !(p.total > p.budget || stepsOf(p.plans) > S100_MAX_STEPS) };
+}
+
+/** Validation, the resolve context, the explicit source and the plans of a grid request: everything before the budget. */
+function planGrid(state: ApiState, req: S100SampleRequest, opts: S100SampleOptions) {
   const budget = opts.budget ?? S100_DEFAULT_BUDGET;
-  const yieldMs = opts.yieldMs ?? S100_DEFAULT_YIELD_MS;
-  const now = opts.now ?? (() => performance.now());
   const stride = req.stride ?? 1;
   const source = req.source ?? 'merged';
   const { box, start, end } = req;
@@ -426,42 +512,52 @@ export async function sampleS111Grid(state: ApiState, req: S100SampleRequest, op
   const wantDepth = req.depth === undefined ? undefined : depthKey(req.depth);
   if (opts.signal?.aborted) throw abortError();
 
-  const ctx = createResolveCtxForBox(state, stationReachKm(state), box);
+  const ctx = opts.ctx ?? createResolveCtxForBox(state, stationReachKm(state), box);
   let layers: CtxLayer[] = ctx.layers;
   const explicit = source !== 'merged';
   if (explicit) {
-    const named = ctx.snapshot.find((l) => l.datasetId === source);
-    if (named) {
-      if (named.type !== 'grib2') throw new S100RequestError(`source '${source}' is not a GRIB dataset (only GRIB is sampled here)`);
-      layers = ctx.layers.filter((l) => l.type === 'grib2' && l.datasetId === source);
-    } else if (source.startsWith('grib:') && source.length > 5) {
-      // An unstacked file, as `/coverage` lists it: `grib:<dataset-relative file>`. Served as its own layer over just that file.
-      const file = source.slice(5);
-      if (!ctx.grib || !ctx.fullLayers.some((l) => l.type === 'grib2' && !l.stack) || !ctx.grib.series.some((s) => s.files.includes(file)))
-        throw new S100RequestError(`unknown source '${source}'`);
-      const fallback = ctx.layers.find((l) => l.type === 'grib2' && !l.stack);
-      layers = fallback
-        ? [{ ...fallback, datasetId: source, files: new Set([file]), series: gribSubsetSeries(ctx.grib, new Set([file])) }]
-        : [];
-    } else if (source.startsWith('utcef:') || source === LEGACY_HARMONIC_ID) {
-      throw new S100RequestError(`source '${source}' is not a GRIB dataset (only GRIB is sampled here)`);
-    } else throw new S100RequestError(`unknown source '${source}'`);
-    if (layers.length === 0) throw new S100RequestError(`source '${source}' has no data in the requested box`);
+    const sel = selectExplicitSource(ctx, source, 'grid');
+    if ('error' in sel) throw sel.reason === 'nodata' ? new S100NoDataError(sel.error) : new S100RequestError(sel.error);
+    layers = (sel as Extract<typeof sel, { kind: 'grib' }>).layers;
   } else if (!ctx.layers.some((l) => l.type === 'grib2')) {
-    throw new S100RequestError('no GRIB data in the requested box');
+    throw new S100NoDataError('no GRIB data in the requested box');
   }
 
   const plans = plansFor(layers, box, stride, start, end, wantDepth);
   if (plans.length === 0)
-    throw new S100RequestError(
+    throw new S100NoDataError(
       wantDepth === undefined
         ? 'no GRIB nodes and times inside the requested box and window'
         : `no GRIB nodes and times at depth ${wantDepth} m inside the requested box and window`,
     );
   const total = valuesOf(plans);
+  return { budget, stride, source, box, start, end, wantDepth, ctx, layers, explicit, plans, total };
+}
+
+/**
+ * The sampler. With `probe` it runs the same planning, ownership and value code but returns `true` at the first value
+ * it would write and `false` when it would write none; it allocates no answer arrays and throws a plain
+ * {@link S100BudgetError} without suggestion when the request does not fit (used by {@link verifySuggestion}).
+ */
+async function sampleGrid(state: ApiState, req: S100SampleRequest, opts: S100SampleOptions, probe: boolean): Promise<S111Data | boolean> {
+  const yieldMs = opts.yieldMs ?? S100_DEFAULT_YIELD_MS;
+  const now = opts.now ?? (() => performance.now());
+  const answerAlloc = opts.alloc ?? ((n: number) => new Float32Array(n).fill(NaN));
+  const { budget, stride, box, start, end, wantDepth, ctx, layers, explicit, plans, total } = planGrid(state, req, opts);
   // Plan-wide step cap on purpose (see `fits`): >= every per-file instance emitted, so the writer limit holds; conservative.
-  if (total > budget || stepsOf(plans) > S100_MAX_STEPS)
-    throw new S100BudgetError(total, budget, suggest(layers, box, stride, start, end, budget, plans, wantDepth), stepsOf(plans));
+  if (total > budget || stepsOf(plans) > S100_MAX_STEPS) {
+    if (probe) throw new S100BudgetError(total, budget, {}, stepsOf(plans));
+    const raw = suggest(layers, box, stride, start, end, budget, plans, wantDepth);
+    const probeWith = (c: S100Suggestion): Promise<boolean> =>
+      sampleGrid(
+        state,
+        { ...req, stride: c.stride ?? stride, end: c.end ?? end },
+        { budget, yieldMs: opts.yieldMs, signal: opts.signal, now: opts.now, ctx },
+        true,
+      ) as Promise<boolean>;
+    const { suggestion, bound } = await verifySuggestion(raw, probeWith);
+    throw new S100BudgetError(total, budget, suggestion, stepsOf(plans), bound);
+  }
 
   const counters: S100SampleCounters = opts.counters ?? { claims: 0, layerProbes: 0, samples: 0, nodes: 0, values: 0, claimPasses: 0 };
   Object.assign(counters, { claims: 0, layerProbes: 0, samples: 0, nodes: 0, values: 0, claimPasses: 0 });
@@ -568,8 +664,8 @@ export async function sampleS111Grid(state: ApiState, req: S100SampleRequest, op
     }
     const groups = new Map<string, Group>();
     // ONE buffer per quantity (views per step): big buffers are returned to the OS when freed, many small ones are not.
-    const allSp = new Float32Array(nodes * plan.slotIdx.length).fill(NaN);
-    const allDi = new Float32Array(nodes * plan.slotIdx.length).fill(NaN);
+    const allSp = probe ? new Float32Array(0) : answerAlloc(nodes * plan.slotIdx.length);
+    const allDi = probe ? new Float32Array(0) : answerAlloc(nodes * plan.slotIdx.length);
     let stepNo = 0;
     for (const si of plan.slotIdx) {
       let slotAny = false;
@@ -578,10 +674,10 @@ export async function sampleS111Grid(state: ApiState, req: S100SampleRequest, op
       const t = slot.time;
       const own = await ownFor(t);
       const step = stepNo++;
-      const sp = allSp.subarray(step * nodes, (step + 1) * nodes);
-      const di = allDi.subarray(step * nodes, (step + 1) * nodes);
+      const sp = probe ? allSp : allSp.subarray(step * nodes, (step + 1) * nodes); // a probe stores no per-step views
+      const di = probe ? allDi : allDi.subarray(step * nodes, (step + 1) * nodes);
       let chunk = 0;
-      for (let r = 0; r < plan.rows; r++) {
+      slotNodes: for (let r = 0; r < plan.rows; r++) {
         const la = lat(r);
         const rowBase = (plan.j0 + r * plan.jStep) * g.ni;
         for (let c = 0; c < cols; c++) {
@@ -597,6 +693,15 @@ export async function sampleS111Grid(state: ApiState, req: S100SampleRequest, op
           const u = slot.u[idx];
           const v = slot.v[idx];
           if (Number.isNaN(u) || Number.isNaN(v)) continue;
+          if (probe) {
+            // With a depth selector one value settles it. Without one the real run refuses a window that mixes depths, so
+            // note the depth of every slot that holds a value (its first value is enough) and stop at a second depth.
+            if (wantDepth !== undefined) return true;
+            depths.add(depthKey(slot.depth));
+            if (depths.size > 1) return false;
+            slotAny = true;
+            break slotNodes;
+          }
           const ms = Math.hypot(u, v);
           sp[n] = ms / KNOTS_TO_MS;
           di[n] = ms > 1e-6 ? (((Math.atan2(u, v) * RAD2DEG) % 360) + 360) % 360 : 0;
@@ -619,9 +724,11 @@ export async function sampleS111Grid(state: ApiState, req: S100SampleRequest, op
         grp.any = true;
         grp.depths.add(depthKey(slot.depth)); // decimal scale noise (0.30000000000000004 vs 0.3) is one depth
       }
-      grp.times.push(t);
-      grp.speeds.push(sp);
-      grp.directions.push(di);
+      if (!probe) {
+        grp.times.push(t);
+        grp.speeds.push(sp);
+        grp.directions.push(di);
+      }
     }
     // A single node row / column has no spacing of its own: report a positive one without moving the node.
     const dLon = Math.abs(g.di * stride) || Math.abs(g.dj * stride) || 1;
@@ -644,7 +751,8 @@ export async function sampleS111Grid(state: ApiState, req: S100SampleRequest, op
     }
   }
 
-  if (instances.length === 0) throw new S100RequestError('no GRIB values inside the requested box and window');
+  if (probe) return depths.size > 0;
+  if (instances.length === 0) throw new S100NoDataError('no GRIB values inside the requested box and window');
   counters.claims = ctx.counters.claims;
   counters.layerProbes = ctx.counters.layerProbes;
   // One depth per file (S-111 root attribute): a subsurface field is not written as surface, mixed depths are refused.

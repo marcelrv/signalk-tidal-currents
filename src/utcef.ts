@@ -24,6 +24,7 @@
  * a raw-JSON `.utcef` and the deprecated gzip `.utcef.gz` are also accepted.
  */
 
+import * as crypto from 'crypto';
 import * as fs from 'fs';
 import * as path from 'path';
 import * as zlib from 'zlib';
@@ -93,9 +94,18 @@ export interface UtcefDataSource {
   role?: string;
 }
 
+/** One duplicate-id drop as a digest record: a JSON tuple, so ids and file names containing any separator cannot collide. */
+export const dupRecord = (id: string, loser: string, winner: string): string => JSON.stringify([id, loser, winner]);
+
 export interface UtcefData {
   dir: string;
   files: string[];
+  /** Size:mtime of each listed file as observed by THIS load (what the loaded data is built from, not the live disk), for the files that parsed and contributed stations (a broken file has none). Absent on hand-built data. */
+  fileSigs?: ReadonlyMap<string, string>;
+  /** Digest of the duplicate-station-id drops of this load (JSON tuples `[id, loser file, winner file]`, sorted); '' when none. A file can lose a station to a file that never reaches a given box, so the `/s111` ETag hashes it. */
+  dupSig?: string;
+  /** A file changed while it was read and was left out of this load: the source reloads at its next check even if the directory signature matches. */
+  retry?: boolean;
   title?: string;
   /** Legal copyright/attribution statement (`metadata.copyright`). */
   copyright?: string;
@@ -467,7 +477,10 @@ export function loadUtcefDir(dir: string, cache?: UtcefFileCache): UtcefData | n
   const warnings: string[] = [];
   const currentStations: UtcefCurrentStation[] = [];
   const files: string[] = [];
-  const seenIds = new Set<string>();
+  const fileSigs = new Map<string, string>();
+  const seenIds = new Map<string, string>(); // station id -> the file that kept it
+  const dupLines: string[] = [];
+  let retry = false;
   const present = new Set<string>();
   let title: string | undefined;
   let copyright: string | undefined;
@@ -489,15 +502,34 @@ export function loadUtcefDir(dir: string, cache?: UtcefFileCache): UtcefData | n
     } catch {
       continue; // vanished between listing and stat
     }
-
     let entry = cache?.get(name);
     if (!entry || entry.sig !== sig) {
-      const fileWarnings: string[] = [];
+      // The signature must describe the bytes parsed: stat again after reading. A file replaced meanwhile is read once more
+      // under its new signature; if it changes again it is skipped this round (the next check picks it up).
+      let fileWarnings: string[] = [];
       let parsed: ReturnType<typeof parseUtcef> | null = null;
-      try {
-        parsed = parseUtcef(readUtcefFile(full), name, fileWarnings);
-      } catch (e) {
-        fileWarnings.push(`${name}: ${e instanceof Error ? e.message : String(e)}`);
+      let stable = false;
+      for (let attempt = 0; attempt < 2 && !stable; attempt++) {
+        fileWarnings = [];
+        parsed = null;
+        try {
+          parsed = parseUtcef(readUtcefFile(full), name, fileWarnings);
+        } catch (e) {
+          fileWarnings.push(`${name}: ${e instanceof Error ? e.message : String(e)}`);
+        }
+        let after: string;
+        try {
+          const st = fs.statSync(full);
+          after = `${st.size}:${st.mtimeMs}`;
+        } catch {
+          break; // vanished while reading
+        }
+        if (after === sig) stable = true;
+        else sig = after;
+      }
+      if (!stable) {
+        retry = true; // replaced while read: leave it out this round and reload at the next check
+        continue;
       }
       entry = { sig, parsed, warnings: fileWarnings };
       cache?.set(name, entry);
@@ -518,15 +550,18 @@ export function loadUtcefDir(dir: string, cache?: UtcefFileCache): UtcefData | n
     for (const st of parsed.currentStations) {
       if (seenIds.has(st.id)) {
         warnings.push(`${name}: duplicate station id "${st.id}" — later occurrence ignored`);
+        dupLines.push(dupRecord(st.id, name, seenIds.get(st.id)!));
         continue;
       }
-      seenIds.add(st.id);
+      seenIds.set(st.id, name);
       st.file = name;
       currentStations.push(st);
       added++;
     }
     if (added > 0 || parsed.heightStationCount > 0) {
       files.push(name);
+      // Only a file that parsed and contributed has a load signature: one that fails to parse never moves a /s111 ETag.
+      fileSigs.set(name, sig);
       if (parsed.grid) {
         if (!grids) grids = {};
         grids[name] = parsed.grid;
@@ -541,6 +576,9 @@ export function loadUtcefDir(dir: string, cache?: UtcefFileCache): UtcefData | n
   return {
     dir,
     files,
+    fileSigs,
+    ...(retry ? { retry: true } : {}),
+    dupSig: dupLines.length === 0 ? '' : crypto.createHash('sha1').update(dupLines.sort().join('\n')).digest('hex'),
     title,
     copyright,
     license,
@@ -878,6 +916,7 @@ export interface UtcefSource {
 export function createUtcefSource(dir: string, checkIntervalMs = 60_000): UtcefSource {
   let data: UtcefData | null = null;
   let signature = '';
+  let pendingRetry = false; // an unstable file was skipped: reload at the next check whatever the signature says
   let lastCheck = -Infinity;
   let error: string | null = null;
   // Survives across reloads: only files whose size/mtime changed get re-parsed.
@@ -902,11 +941,17 @@ export function createUtcefSource(dir: string, checkIntervalMs = 60_000): UtcefS
       if (now - lastCheck >= checkIntervalMs) {
         lastCheck = now;
         const sig = currentSignature();
-        if (sig !== signature) {
+        if (pendingRetry || sig !== signature) {
           signature = sig;
+          pendingRetry = false;
           try {
-            data = loadUtcefDir(dir, fileCache);
+            const loaded = loadUtcefDir(dir, fileCache);
+            data = loaded;
             error = null;
+            // The per-file cache keeps a reload cheap. A file replaced between the scan and its read (or restored to the scanned
+            // size/mtime afterwards) leaves the snapshot stale under a matching signature: when the directory no longer looks
+            // as scanned, reload at the next check as well.
+            pendingRetry = !!loaded?.retry || currentSignature() !== sig;
           } catch (e) {
             data = null;
             error = e instanceof Error ? e.message : String(e);

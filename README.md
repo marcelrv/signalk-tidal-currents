@@ -410,9 +410,37 @@ interface TidalCurrentsS100ApiV1 {
     bbox: { west: number; south: number; east: number; north: number },
     opts?: { quantity?: 'current' | 'waterLevel' },
   ): Promise<CoverageDto>;
-  // s111(bbox, { start, end, step?, source?, layout?, depth?, res? }) with the same units as the
-  // HTTP query (ISO date-time strings, ISO step like 'PT30M', depth in metres, integer res), s104(...) and
-  // onChange(listener) are reserved for later versions and not on the handle yet.
+  s111(
+    bbox: { west: number; south: number; east: number; north: number },
+    opts?: {
+      start?: string; // ISO date-time with Z or an offset; default: the current UTC hour
+      end?: string; // default: start + 96 h
+      step?: string; // layout 'stations' only: ISO duration, e.g. 'PT30M'
+      source?: string; // 'merged' (default) or a dataset id from coverage()
+      layout?: 'grid' | 'stations';
+      depth?: number; // metres, layout 'grid' only
+      res?: number; // node stride, layout 'grid' only
+      ifNoneMatch?: string;
+      signal?: AbortSignal;
+    },
+  ): Promise<
+    | { notModified: true; etag: string; fileName: string }
+    | {
+        notModified: false;
+        etag: string; // weak: W/"s111-..."
+        fileName: string; // distinct per layout, depth, source, box, res/step and explicit window; a defaulted window keeps the same name, so polling replaces the dataset
+        size: number;
+        source: string;
+        layout: 'grid' | 'stations';
+        dataCodingFormat: 2 | 1;
+        depth: { kind: 'heightOrDepth'; depth: number; verticalDatum: number } | null;
+        pipeTo(w: Writable): Promise<void>;
+        chunks(): AsyncIterable<Uint8Array>;
+        bytes(): Promise<Uint8Array>;
+        destroy(): void;
+      }
+  >;
+  // s104(...) and onChange(listener) are reserved for later versions and not on the handle yet.
 }
 ```
 
@@ -429,10 +457,37 @@ interface TidalCurrentsS100ApiV1 {
   503 takes precedence over parameter validation: an invalid box or quantity
   gets 503 while no current data is loaded, and 400 once data is loaded.
   The route exists on the plugin path only, not on `/signalk/v2/api/currents`.
-  The OpenAPI draft is in [docs/s100-openapi.json](https://github.com/marcelrv/signalk-tidal-currents/blob/main/docs/s100-openapi.json).
+  The OpenAPI document (`/coverage` and `/s111` implemented, `/s104` still a draft) is in [docs/s100-openapi.json](https://github.com/marcelrv/signalk-tidal-currents/blob/main/docs/s100-openapi.json).
+- `s111` returns the S-111 (surface currents) HDF5 file for a box and a window,
+  the same answer as `GET /plugins/signalk-tidal-currents/s111?bbox=...` (one
+  code path behind both). `layout: 'grid'` (default) holds the gridded sources
+  on their own nodes, `layout: 'stations'` the station sources; `coverage()`
+  says which a box needs. Needs the optional dependency `@dirkwa/s-100` (and
+  Node 22.18 or newer), else it rejects with 501. The body can be consumed
+  once, with `bytes()`, `pipeTo(writable)` or `chunks()`; call `destroy()` if
+  you do not read it. The ETag is weak (`W/"s111-..."`: HDF5 stamps one-second
+  times, so equal data is not byte-identical); pass it back as `ifNoneMatch`
+  to get `{ notModified: true }` without generating a file. Errors reject like
+  `coverage()`: 400, 404 (no values in the box and window), 413 (over the
+  budget: the body has a `suggestion`, and `bound` where a retry would fit but
+  hold no values), 500, 501, 503 (stopped, no data, or the queue is full:
+  `retryAfterSec`). One file is generated at a time (4 more wait; requests
+  with the same ETag share one run), and an `AbortSignal` abandons a request.
+
+  ```js
+  const ac = new AbortController();
+  const file = await handle.s111(
+    { west: 4.0, south: 51.5, east: 4.5, north: 52.0 },
+    { start: '2026-12-17T00:00:00Z', end: '2026-12-18T00:00:00Z', layout: 'stations', step: 'PT30M', signal: ac.signal },
+  );
+  if (!file.notModified) {
+    fs.writeFileSync(path.join(chartsDir, file.fileName), await file.bytes());
+  }
+  ```
+
 - No cost for users who do not use S-100: the handle is a tiny object created
   with the plugin instance and emitted at start; the S-100 code loads on the
-  first `coverage()` (or `/coverage`) call.
+  first `coverage()` / `s111()` (or `/coverage`, `/s111`) call.
 
 ## Plugin configuration
 

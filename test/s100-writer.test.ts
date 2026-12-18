@@ -6,12 +6,14 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readlinkSync, rmSync, truncateSync, utimesSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import fsp from 'node:fs/promises';
+import { syncBuiltinESMExports } from 'node:module';
 import { Writable } from 'node:stream';
 import { after, test as nodeTest, type TestContext } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as sleep } from 'node:timers/promises';
 
-import { CHUNK_BYTES, DIR_PREFIX, OUT_FILE } from '../dist/s100WriterProtocol.js';
+import { CHUNK_BYTES, DIR_PREFIX, IN_FILE, OUT_FILE } from '../dist/s100WriterProtocol.js';
 import { S100Dynamicity, S100_MAX_STEPS, type S104Data, type S111Data } from '../dist/s100Types.js';
 import {
   pipeS100Stream,
@@ -19,7 +21,9 @@ import {
   VERDICT_RETRY_MS,
   S100UnavailableError,
   s100WriterTestHooks as hooks,
+  writeS104Shared,
   writeS104Stream,
+  writeS111Shared,
   writeS111Stream,
   writeS104File,
   writeS111File,
@@ -37,7 +41,7 @@ const readerOf = async (name: string): Promise<any> => import(`@dirkwa/s-100/${n
  */
 const TEST_TIMEOUT_MS = 30_000;
 type TestBody = (t: TestContext) => void | Promise<void>;
-function test(name: string, a: { skip?: string | boolean } | TestBody, b?: TestBody): void {
+function test(name: string, a: { skip?: string | boolean; todo?: string | boolean } | TestBody, b?: TestBody): void {
   const [opts, fn] = typeof a === 'function' ? [{}, a] : [a, b as TestBody];
   void nodeTest(name, { timeout: TEST_TIMEOUT_MS, ...opts }, fn);
 }
@@ -919,4 +923,392 @@ test('S-111: a subsurface S111Data.depth reaches the file as surfaceCurrentDepth
   } finally {
     h5.close?.();
   }
+});
+
+// ---- shared file: independent readers of one finished file; byte identity ----
+
+/** A grid whose file is several chunks long (pseudo-random values compress poorly). */
+function bigGrid(): S111Data {
+  const cols = 150;
+  const rows = 150;
+  const n = cols * rows;
+  let seed = 12345;
+  const rnd = (): number => (seed = (seed * 1103515245 + 12345) & 0x7fffffff) / 0x7fffffff;
+  const times = [Date.UTC(2026, 0, 1, 0), Date.UTC(2026, 0, 1, 1)];
+  const mk = (scale: number): Float32Array[] => times.map(() => Float32Array.from({ length: n }, () => rnd() * scale));
+  return {
+    issued: Date.UTC(2026, 0, 1, 0, 0, 0),
+    layout: 'grid',
+    instances: [
+      {
+        datasetId: 'big',
+        dataDynamicity: S100Dynamicity.AstronomicalPrediction,
+        times,
+        grid: { origin: [0, 0], spacing: [0.01, 0.01], columns: cols, rows },
+      },
+    ],
+    values: [{ speeds: mk(5), directions: mk(360) }],
+  };
+}
+
+async function drain(r: AsyncIterable<Uint8Array>): Promise<Buffer> {
+  const parts: Buffer[] = [];
+  for await (const c of r) parts.push(Buffer.from(c)); // the chunk buffer is reused: copy
+  return Buffer.concat(parts);
+}
+
+test('shared file: two readers get identical bytes, equal to writeS111File', { skip }, async () => {
+  await hooks.reset();
+  hooks.configure({ tmpBase: tmp });
+  const data = bigGrid();
+  const f = await writeS111Shared(data);
+  assert.ok(f.size > CHUNK_BYTES * 2, `file is ${f.size} bytes`);
+  const a = f.open();
+  const b = f.open();
+  const c = f.open();
+  f.close();
+  const whole = await (c as unknown as { readAll(): Promise<Uint8Array> }).readAll(); // the writeS111File path
+  assert.equal(whole.length, f.size);
+  const [x, y] = await Promise.all([drain(a), drain(b)]);
+  assert.equal(x.length, f.size);
+  assert.ok(x.equals(y));
+  assert.ok(x.equals(Buffer.from(whole)));
+  await tmpEmpty('two readers');
+  await hooks.reset();
+});
+
+test('shared file: the directory lives until close() and the last reader ended', { skip }, async () => {
+  await hooks.reset();
+  hooks.configure({ tmpBase: tmp });
+  const f = await writeS111Shared(bigGrid());
+  const a = f.open();
+  const b = f.open();
+  const x = await drain(a);
+  // a premature discard would make a freshly opened reader fail
+  assert.ok((await drain(f.open())).equals(x), 'a new reader after a finished one reads the whole file');
+  f.close();
+  f.close(); // idempotent
+  assert.ok(f.closed);
+  // b has not been read yet: it must still deliver the whole file
+  const y = await drain(b);
+  assert.equal(y.length, f.size);
+  await tmpEmpty('the last reader');
+  await hooks.reset();
+});
+
+test('shared file: the directory is deleted after close() once the only reader finished', { skip }, async () => {
+  await hooks.reset();
+  hooks.configure({ tmpBase: tmp });
+  const f = await writeS111Shared(bigGrid());
+  const a = f.open();
+  const x = await drain(a);
+  assert.ok((await drain(f.open())).equals(x), 'the shared handle still holds the file after its reader finished');
+  f.close();
+  await tmpEmpty('close after the readers');
+  await hooks.reset();
+});
+
+test('shared file: destroying one reader mid-stream leaves the other reading to the end', { skip }, async () => {
+  await hooks.reset();
+  hooks.configure({ tmpBase: tmp });
+  const f = await writeS111Shared(bigGrid());
+  const a = f.open();
+  const b = f.open();
+  const c = f.open();
+  f.close();
+  const it = a[Symbol.asyncIterator]();
+  const first = await it.next();
+  assert.equal(first.done, false);
+  a.destroy();
+  const y = await drain(b);
+  assert.equal(y.length, f.size);
+  assert.ok(y.equals(await drain(c)), 'both survivors read the same bytes');
+  await tmpEmpty('a destroyed reader and finished ones');
+  await hooks.reset();
+});
+
+test('shared file: open() after close() throws', async () => {
+  await useStub();
+  const f = await writeS111Shared(tiny(2));
+  assert.equal(f.closed, false);
+  f.close();
+  assert.equal(f.closed, true);
+  assert.throws(() => f.open(), /closed/);
+  f.close();
+  await tmpEmpty('close without readers');
+  await hooks.reset();
+});
+
+test('shared file: S-104 shared handle works too', { skip }, async () => {
+  await hooks.reset();
+  hooks.configure({ tmpBase: tmp });
+  const d: S104Data = {
+    issued: 0,
+    verticalDatum: 1,
+    layout: 'grid',
+    instances: [
+      {
+        datasetId: 'h',
+        dataDynamicity: S100Dynamicity.AstronomicalPrediction,
+        times: [Date.UTC(2026, 0, 1)],
+        grid: { origin: [0, 0], spacing: [1, 1], columns: 2, rows: 1 },
+      },
+    ],
+    values: [{ heights: [Float32Array.of(1, 2)] }],
+  } as unknown as S104Data;
+  const f = await writeS104Shared(d);
+  const a = f.open();
+  const b = f.open();
+  f.close();
+  assert.ok((await drain(a)).equals(await drain(b)));
+  await tmpEmpty('S-104 shared');
+  await hooks.reset();
+});
+
+test('shared file: a handle never closed nor read is closed by the stall guard', async () => {
+  await useStub({ stallMs: 100 });
+  const keepAlive = setInterval(() => undefined, 1_000); // the writer's timers are unref'd: keep the loop alive
+  try {
+    const f = await writeS111Shared(tiny(2));
+    await tmpEmpty('an idle shared handle');
+    assert.equal(f.closed, true);
+    assert.throws(() => f.open(), /closed/);
+  } finally {
+    clearInterval(keepAlive);
+  }
+  await hooks.reset();
+});
+
+test('shared file: the stall guard leaves a handle alone while a reader keeps being read', { skip }, async () => {
+  const stall = 1500;
+  await hooks.reset();
+  hooks.configure({ tmpBase: tmp, stallMs: stall });
+  const keepAlive = setInterval(() => undefined, 1_000);
+  try {
+    const f = await writeS111Shared(bigGrid());
+    const r = f.open();
+    const it = r[Symbol.asyncIterator]();
+    // Pull a chunk every 300 ms (stall/5) for about 3 x stall (or until the file ends): each pull re-arms the reader's own
+    // stall timer, and the guard must stay off the whole time because a reader is active.
+    const until = Date.now() + 3 * stall;
+    let done = false;
+    while (!done && Date.now() < until) {
+      done = Boolean((await it.next()).done);
+      assert.equal(f.closed, false, 'guard closed the handle under an active reader');
+      await sleep(300);
+    }
+    if (!done) {
+      assert.doesNotThrow(() => f.open().destroy(), 'a new reader can still be opened');
+      r.destroy();
+    }
+    f.close();
+    await tmpEmpty('the guard test');
+  } finally {
+    clearInterval(keepAlive);
+  }
+  await hooks.reset();
+});
+
+test('shared file: a stalled reader is cut off and then the idle handle closes itself', async () => {
+  await useStub({ stallMs: 200 });
+  const keepAlive = setInterval(() => undefined, 1_000);
+  try {
+    const f = await writeS111Shared(tiny(2));
+    const r = f.open(); // never read
+    await tmpEmpty('a stalled reader and its idle handle');
+    assert.equal(f.closed, true);
+    await assert.rejects(drain(r), /stalled/);
+  } finally {
+    clearInterval(keepAlive);
+  }
+  await hooks.reset();
+});
+
+test('shared file: abort before ready rejects', async () => {
+  await useStub();
+  const ac = new AbortController();
+  const p = writeS111Shared(tiny(2), { signal: ac.signal });
+  ac.abort();
+  await assert.rejects(p, { name: 'AbortError' });
+  await tmpEmpty('an abort before ready');
+  await hooks.reset();
+});
+
+test('shared file: abort after ready ends every reader and deletes the directory', async () => {
+  await useStub();
+  const ac = new AbortController();
+  const f = await writeS111Shared(tiny(2), { signal: ac.signal });
+  const a = f.open();
+  const b = f.open();
+  ac.abort();
+  await assert.rejects(drain(a), { name: 'AbortError' });
+  await assert.rejects(drain(b), { name: 'AbortError' });
+  assert.equal(f.closed, true);
+  assert.throws(() => f.open(), { name: 'AbortError' });
+  await tmpEmpty('an abort after ready');
+  await hooks.reset();
+});
+
+test('shared file: a reader destroyed while its open is in flight, then close(), deletes the directory', async () => {
+  await useStub();
+  const f = await writeS111Shared(tiny(9));
+  const r = f.open();
+  const next = r[Symbol.asyncIterator]().next(); // starts the open of the file handle
+  r.destroy(); // before the open landed
+  f.close();
+  await next.catch(() => undefined);
+  await tmpEmpty('a reader destroyed during its open');
+  await hooks.reset();
+});
+
+test('shared file: a reader destroyed during a pending read, then close(), deletes the directory', { skip }, async () => {
+  await hooks.reset();
+  hooks.configure({ tmpBase: tmp });
+  const f = await writeS111Shared(bigGrid());
+  const r = f.open();
+  const it = r[Symbol.asyncIterator]();
+  await it.next(); // handle is open
+  const pending = it.next(); // read in flight
+  r.destroy();
+  f.close();
+  await pending.catch(() => undefined);
+  await tmpEmpty('a reader destroyed during a read');
+  await hooks.reset();
+});
+
+test('shared file: readAll() on a truncated file fails and drops its reference', async () => {
+  await useStub();
+  const f = await writeS111Shared(tiny(9));
+  const r = f.open() as unknown as { readAll(): Promise<Uint8Array> };
+  truncateSync(join(tmp, readdirSync(tmp)[0], OUT_FILE), 0);
+  f.close();
+  await assert.rejects(r.readAll(), /shorter than announced/);
+  await tmpEmpty('a failed readAll');
+  await hooks.reset();
+});
+
+// KNOWN: not byte-identical across wall-clock seconds. HDF5 writes the current time (1 s resolution, uint32 seconds)
+// into every object header (modification/access/change/birth time, 16 words in the tiny grid file) and the v2 object
+// header checksums change with them; two writes in the SAME second are identical, so this test flakes under load.
+// Decides the ETag design: do not derive a strong ETag from the output bytes (hash the inputs instead, or freeze the
+// clock in the child).
+test(
+  'identical S111Data gives byte-identical files (grid and stations)',
+  { skip, todo: 'HDF5 object-header timestamps (1 s)' },
+  async () => {
+    await hooks.reset();
+    const grid = gridData();
+    const g1 = await writeS111File(grid);
+    const g2 = await writeS111File(clone(grid));
+    assert.ok(Buffer.from(g1).equals(Buffer.from(g2)), 'grid layout bytes differ');
+    const st: S111Data = {
+      issued: Date.UTC(2026, 4, 1, 12),
+      layout: 'stations',
+      instances: [
+        {
+          datasetId: 's',
+          dataDynamicity: S100Dynamicity.AstronomicalPrediction,
+          times: [Date.UTC(2026, 4, 1, 12), Date.UTC(2026, 4, 1, 13)],
+          stations: { longitude: Float64Array.of(3, 4, 5), latitude: Float64Array.of(51, 52, 53), ids: ['a', 'b', 'c'] },
+        },
+      ],
+      values: [
+        {
+          speeds: [Float32Array.of(1, 2, 3), Float32Array.of(0.5, 1.5, 2.5)],
+          directions: [Float32Array.of(10, 20, 30), Float32Array.of(40, 50, 60)],
+        },
+      ],
+    };
+    const s1 = await writeS111File(st);
+    const s2 = await writeS111File(clone(st));
+    assert.ok(Buffer.from(s1).equals(Buffer.from(s2)), 'stations layout bytes differ');
+    await hooks.reset();
+  },
+);
+
+test('abort() on a reader that already finished keeps a normal end', { skip }, async () => {
+  await hooks.reset();
+  hooks.configure({ tmpBase: tmp });
+  const f = await writeS111Shared(tiny(2));
+  const r = f.open();
+  f.close();
+  let n = 0;
+  for await (const c of r) n += c.length;
+  assert.equal(n, r.size);
+  r.abort?.(new Error('late abort'));
+  assert.deepEqual(await r[Symbol.asyncIterator]().next(), { done: true, value: undefined });
+  await tmpEmpty('a finished reader');
+});
+
+test('an abort while the input file is being written: the rejection waits for the fs write that reads the caller arrays', async () => {
+  await useStub();
+  const realOpen = fsp.open;
+  let entered = false;
+  let release!: () => void;
+  const gate = new Promise<void>((r) => (release = r));
+  (fsp as any).open = async (path: any, ...rest: any[]) => {
+    const fh = await (realOpen as any)(path, ...rest);
+    if (!String(path).endsWith(IN_FILE)) return fh;
+    return {
+      write: async (...a: any[]) => {
+        entered = true;
+        await gate; // the write is "in flight" until released
+        return fh.write(...a);
+      },
+      close: () => fh.close(),
+    };
+  };
+  syncBuiltinESMExports();
+  try {
+    const ac = new AbortController();
+    const p = writeS111Stream(tiny(2), { signal: ac.signal });
+    let settled = false;
+    p.then(
+      () => (settled = true),
+      () => (settled = true),
+    );
+    await waitFor(() => entered, 'the input write to start');
+    ac.abort();
+    await sleep(30); // let any (wrong) immediate rejection surface
+    assert.equal(settled, false, 'not rejected while the write may still read the arrays');
+    release();
+    await assert.rejects(p, { name: 'AbortError' });
+  } finally {
+    release();
+    (fsp as any).open = realOpen;
+    syncBuiltinESMExports();
+  }
+  await tmpEmpty('an abort during the input write');
+  await hooks.reset();
+});
+
+test('pipeS100Stream with a signal: an abort while the LAST chunk is being written rejects and never ends the destination', async () => {
+  await useStub();
+  const stream = await writeS111Stream(tiny(9));
+  const ac = new AbortController();
+  let total = 0;
+  let held: (() => void) | undefined;
+  let finalCalled = false;
+  const dest = new Writable({
+    write(chunk, _enc, cb) {
+      total += chunk.length;
+      if (total >= stream.size)
+        held = cb; // the last write's callback is held
+      else cb();
+    },
+    final(cb) {
+      finalCalled = true;
+      cb();
+    },
+  });
+  const piped = pipeS100Stream(stream, dest, ac.signal);
+  piped.catch(() => undefined);
+  await waitFor(() => held !== undefined, 'the last chunk to be written');
+  ac.abort();
+  await assert.rejects(piped, { name: 'AbortError' });
+  held!();
+  await sleep(10);
+  assert.equal(finalCalled, false, 'the destination was not ended');
+  await tmpEmpty('an abort on the last chunk');
+  await hooks.reset();
 });

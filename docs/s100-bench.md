@@ -139,6 +139,49 @@ sea 0.23 (0.22 / 0.21); `/timeline` harbour 63.17 (62.52 / 62.89) and sea 1.86
 RSS 48.2 / 56.95 / 62.34 / 62.34 MB (before, after load, after start, after
 boot tick), heap 4.19 / 6.56 / 8.46 / 8.46 MB, `start()` 25.6 ms: unchanged.
 
+## After subproject 6 (`/s111` endpoint), dev server
+
+`npm run bench`, branch (`feat/s100-s111`) against its baseline (`origin/main` c334898 in a
+second worktree), alternating, 6 runs each (two sets of 3). Median over the 6 runs of the per-run
+mean and median, in ms. Same machine, Node v24.24.0.
+
+| request                                     | baseline mean / median ms | branch mean / median ms |
+| ------------------------------------------- | ------------------------- | ----------------------- |
+| /vector harbour (UTCEF cluster)             | 0.225 / 0.18              | 0.235 / 0.185           |
+| /vector open sea (GRIB)                     | 0.20 / 0.19               | 0.20 / 0.19             |
+| /timeline harbour, 24 h step 10 min         | 0.465 / 0.455             | 0.43 / 0.355            |
+| /timeline open sea (GRIB), 24 h step 10 min | 0.405 / 0.335             | 0.40 / 0.34             |
+| /grid Europe (zoomed out), maxPoints 500    | 7.84 / 5.41               | 7.05 / 4.99             |
+| /grid harbour (zoomed in), maxPoints 2000   | 0.515 / 0.40              | 0.50 / 0.40             |
+| /grid world, maxPoints 500                  | 4.08 / 3.65               | 3.91 / 3.49             |
+| /stations?bbox Europe, maxPoints 500        | 47.5 / 44.4               | 47.2 / 44.2             |
+| /stations?bbox harbour, maxPoints 2000      | 2.08 / 1.88               | 2.12 / 1.91             |
+
+**Verdict: within noise.** No row is slower beyond noise: the slower-looking ones (`/vector harbour`
++0.01 ms on 0.225) are one print step of the 0.01 ms columns. Several rows are faster on the branch, some by
+more than a few percent (`/grid` Europe 7.84 to 7.05 ms, about -10 %; `/timeline` harbour 0.455 to 0.355 ms,
+about -22 % on the second figure). The branch does not touch those paths, so these are run-to-run
+variance, not a gain. The loaders and `resolve.ts` changed only by per-file load
+signatures and a helper, `bbox.ts` by a refactor. The RSS deltas of the sweeps match too (e.g.
+`/stations?bbox` Europe peak 531.9 against 532.2 MB).
+
+**Plugin RSS after `start()`** (empty data dir), both run from a clean worktree: baseline 63.5 MB
+(63.2-63.6), branch 64.0 MB (63.9-64.1), so +0.5 MB for the extra modules and the larger OpenAPI object
+(JS heap after import 6.98 against 7.06 MB; `start()` 26 against 25 ms). Nothing S-100 loads at start (the
+zero-cost loader-hook test pins it). A caution on method: a first set of runs with the branch in its own
+long-lived worktree showed 70.2 MB against 63.6 MB. That +6.6 MB was not the code: the identical baseline
+`dist/` run from the branch worktree reads 62.5 MB at import against 58.0 MB from its own, and the branch
+`dist/` copied elsewhere reads 58.8 MB. The difference is about 5 MB more resident pages of the `node`
+binary itself (Private_Clean of `/usr/bin/node` in `/proc/self/smaps`), depending on where the process is
+started. Compare RSS only between identical locations.
+
+**One real `/s111` answer near the budget** (dev server, synthetic data, in process):
+`node --expose-gc scripts/s111-size-sim/measure-s111-e2e.mjs` (needs `dist-test/`, built by `npm test` or
+`npm run bench`): one GRIB with 300 x 300 nodes at 0.01 degree and 40 hourly slots = 3.6 M values (budget
+4 M), real writer child, `tidalCurrentsS100.s111()` then `bytes()`: 1.57 s for the first run (child cold),
+then 1.29 and 1.23 s, file 4.9 MB (smooth synthetic data compresses far better than real fields, so it is
+not a size figure). The Pi number stays open.
+
 ## Writer (subproject 5), dev server
 
 Real `@dirkwa/s-100` 1.4.0 through `src/s100Writer.ts` (a forked child
@@ -238,49 +281,69 @@ typed-array views (`FileHandle.write`, no copy, no serializer), the child
 writes `out.bin`, and `writeS111Stream` reads it with `FileHandle.read` into
 one 64 KB buffer. The plugin never changes V8 flags or forces a GC.
 
-**Measured** (`node scripts/s111-size-sim/measure-writer-memory.mjs`; Linux).
+**Measured** (re-measured for subproject 6 on the dev server, Node v24.24.0, Linux x64 glibc;
+`npm run build`, then `node --expose-gc scripts/s111-size-sim/measure-writer-memory.mjs`, and the same
+with `MALLOC_MMAP_THRESHOLD_=131072` in the environment; a single row:
+`node --expose-gc scripts/s111-size-sim/measure-writer-memory.mjs pool 5`).
 A fresh process per row. Each job builds a FRESH sampler-style answer (65 × 65
 grid, 337 steps, speeds and directions as views on one new shared buffer each,
 11 MB), writes it (3.8 MB file at the default precision) and drops it; one
-cycle = 3 jobs, then the child is killed; after the last cycle a forced GC (in the
+cycle = 3 jobs (a burst), then the child is killed (and, in `pool`, the pool's idle
+drop is fired, as 60 s without a request would); after the last cycle a forced GC (in the
 measuring script only), a 3 s wait, then RSS. "stream" reads the chunks and
 discards them; "concat" is `writeS111File`; "control" builds and drops the same
-answers without a writer. RSS in MB, before = 51-52 in every row.
+answers without a writer; "pool" is "stream" with the answer arrays leased from
+`createAnswerPool()` and released after every job, as the endpoint does. RSS in MB,
+before = 55 in every row. "peak" is the highest RSS seen by a 20 ms interval sampler
+(a sampled peak, not a true high-water mark). The control loop never yields to the timer,
+so its rows have no measured peak ("—"); their "after" values are valid.
 
 | mode    | cycles | default malloc: peak / after | `MALLOC_MMAP_THRESHOLD_=131072`: peak / after |
 | ------- | ------ | ---------------------------- | --------------------------------------------- |
-| control | 1      | 51 / 59                      | 51 / 59                                       |
-| control | 5      | 51 / 81                      | 51 / 59                                       |
-| control | 20     | 51 / 130                     | 51 / 59                                       |
-| stream  | 1      | 96 / 63                      | 93 / 61                                       |
-| stream  | 5      | 147 / 93                     | 135 / 70                                      |
-| stream  | 20     | 163 / 163                    | 144 / 79                                      |
-| concat  | 1      | 107 / 63                     | 102 / 62                                      |
-| concat  | 5      | 154 / 154                    | 136 / 65                                      |
-| concat  | 20     | 170 / 159                    | 140 / 71                                      |
+| control | 1      | — / 63                       | — / 63                                        |
+| control | 5      | — / 64                       | — / 63                                        |
+| control | 20     | — / 140                      | — / 64                                        |
+| concat  | 1      | 117 / 88                     | 111 / 86                                      |
+| concat  | 5      | 193 / 135                    | 185 / 115                                     |
+| concat  | 20     | 247 / 207                    | 223 / 149                                     |
+| stream  | 1      | 120 / 88                     | 108 / 86                                      |
+| stream  | 5      | 169 / 136                    | 177 / 112                                     |
+| stream  | 20     | 235 / 170                    | 218 / 151                                     |
+| pool    | 1      | 96 / 86                      | 97 / 86                                       |
+| pool    | 5      | 139 / 120                    | 136 / 117                                     |
+| pool    | 20     | 184 / 161                    | 173 / 150                                     |
 
-**How to read it.** With default malloc the control row alone grows from 59 to
-130 MB: allocating and freeing the 11 MB answers (which is what the sampler
-does on every request) ratchets glibc's mmap threshold up, after which those
-buffers come from the brk heap and are not returned. That effect exists
-without any writer, so the default-malloc rows cannot isolate the writer: stream and
-concat land within the control's own noise (63-163, 63-159). The right-hand
-column pins the mmap threshold, which removes the ratchet (control flat at 59),
-and so shows what the writer itself leaves: stream +2 / +11 / +20 MB and concat
-+3 / +6 / +12 MB after 1 / 5 / 20 cycles.
+One run per cell, so single-digit MB differences are noise.
 
-**What remains, honestly.** The writer leaves up to about +10 MB after a
-handful of requests, creeping to about +20 MB after 20 cycles (60 jobs) with
-the stream form in this setup. The reviewer's explanation for the gap to
-his +2-4 MB: it is mostly GC cadence, not the writer. With a GC between
-cycles (20 cycles, default malloc) the control stays at 63 MB, stream 74 and
-concat 107; with `MALLOC_MMAP_THRESHOLD_=131072` the control is 59 and
-stream 67. It is a small fraction of what the sampler's own buffers
-cause under default malloc (+70 MB in the control). On memory-tight installs
-(Pi, Cerbo) setting `MALLOC_MMAP_THRESHOLD_=131072` in the server environment
-keeps a burst flat (optional, not required). The planned in-plugin fix is a
-reused answer-buffer pool in the endpoint (subproject 6): bursts measured at
-67 MB against 94-131 MB without it. A user who never uses S-100
+**How to read it.**
+
+- The control row alone grows from 64 to 140 MB over 20 cycles with default malloc and stays at 64 with the
+  threshold pinned: allocating and freeing the 11 MB answers (what the sampler does on every
+  request) ratchets glibc's mmap threshold up, after which those buffers come from the brk heap and are
+  not returned. That is the effect the pool removes at the source.
+- `pool` against `stream` (the same work, only the answer arrays differ): under default malloc the PEAK is
+  24-51 MB lower (96 / 139 / 184 against 120 / 169 / 235 after 1 / 5 / 20 cycles; one reused slab replaces a
+  fresh 11 MB allocation per job) and the RSS afterwards 2-16 MB lower (86 / 120 / 161 against 88 / 136 / 170).
+  With the threshold pinned the pool is within noise of stream on the RSS afterwards (86 / 117 / 150 against
+  86 / 112 / 151) and its peak is lower (97 / 136 / 173 against 108 / 177 / 218).
+- What the pool does NOT fix: after 20 cycles (60 files) every writer row ends 85-100 MB above the pinned
+  control, with or without the pool. The baseline (`origin/main`) code, which has no pool and no endpoint,
+  gives the same with the stream form (pinned: 108 after 5 and 148 after 20 cycles), so it is not a
+  regression of subproject 6. It is also much more than an earlier measurement recorded for the stream form
+  (`MALLOC_MMAP_THRESHOLD_=131072`: 61 / 70 / 79 after 1 / 5 / 20 cycles), which this machine and Node
+  version do not reproduce. Where the difference comes from (Node 24.24.0, the child's temp-file traffic, the
+  GC cadence of the measuring loop) is open, together with the Pi number; the writer's residue, not the
+  answer buffers, is the item to chase.
+- The pool's and the threshold's effect is 64-bit glibc specific: 32-bit glibc (armv7) caps the dynamic
+  threshold at 512 KB, and musl and macOS have no such ratchet, so there the control row is flat without
+  any measure and the pool mainly lowers the peak.
+- The slab is just above 32 MiB because glibc raises the threshold when it frees an mmapped chunk of up to
+  32 MiB; a larger one does not move it, so the slab stays mmapped and goes back to the OS when the pool
+  drops it. Only the pages `fill(NaN)` touches become resident (11 MB for the answer above, not the 34 MB
+  mapping).
+
+On memory-tight installs (Pi, Cerbo) setting `MALLOC_MMAP_THRESHOLD_=131072` in the server environment
+reduces the residue further (optional, not required). A user who never uses S-100
 sees nothing (nothing is loaded; the no-cost tests above). Not measured:
 the same on a Pi (armv7 is still open), and disk traffic: each job writes about
 input + output bytes (here 11 MB + 3.8 MB; about 16 MB for a 4 M-value job) to

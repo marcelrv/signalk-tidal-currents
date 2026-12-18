@@ -71,6 +71,11 @@ export function parseBboxWrap(raw: unknown): BboxWrap | { error: string } {
   };
 }
 
+/** The box as the resolver's extent filter reads it: a crossing box has `east + 360`. */
+export function resolverBbox(box: BboxWrap): Box {
+  return { west: box.west, south: box.south, east: box.crosses ? box.east + 360 : box.east, north: box.north };
+}
+
 /**
  * The resolve context for a (possibly crossing) box: ONE `createResolveCtx`
  * call. The resolver's 10-degree extent buckets wrap modulo 360, so a
@@ -84,6 +89,5 @@ export function createResolveCtxForBox(
   box: BboxWrap,
   opts: Pick<CtxOptions, 'legacy'> = {},
 ): ResolveCtx {
-  const { west, south, east, north } = box;
-  return createResolveCtx(state, maxStationKm, { ...opts, bbox: { west, south, east: box.crosses ? east + 360 : east, north } });
+  return createResolveCtx(state, maxStationKm, { ...opts, bbox: resolverBbox(box) });
 }

@@ -137,10 +137,12 @@ harmonic currents — see `specs/utcef-specification.md` in `router-data`).
   selection as the plans) and `ranksIn` (stations). Water level is schema
   only: `waterLevelEligibility` is the pure rule (datum vocabulary of
   router-data#45; codes provisional, router-data#29), `buildCoverage` takes
-  optional `waterLevelSources`; nothing supplies them yet. The OpenAPI draft
-  (`/coverage`, `/s111`, `/s104`, with Dirk's settled decisions from #19) is the
+  optional `waterLevelSources`; nothing supplies them yet. The S-100 OpenAPI
+  document (`/coverage` and `/s111` implemented, `/s104` still `x-status: draft`, with Dirk's settled decisions from #19) is the
   exported `s100OpenApi` in `index.ts`; `npm run openapi:dump` writes it to
-  `docs/s100-openapi.json`.
+  `docs/s100-openapi.json` (a test pins them equal). The plugin's served spec (`getOpenApi`) carries `/coverage` and `/s111`
+  as independent copies, with the schemas they reference (`coverageComponents`); the `/s111` 413 body is `BudgetError`
+  (`suggestion`, optional `bound`), its 503 queue body `QueueFullError`.
 - `src/s100Sample.ts` — `sampleS111Grid(state, {box, start, end, source?,
 stride?, depth?}, {budget?, yieldMs?, signal?, now?, counters?})` → `S111Data`, GRIB
   only (UTCEF/stations = 4b). Not imported by `index.ts`/`api.ts`, no module
@@ -160,8 +162,21 @@ stride?, depth?}, {budget?, yieldMs?, signal?, now?, counters?})` → `S111Data`
   step. Land (`gribSeriesDefinedAt` false / NaN in the slot) is never filled
   from a station. `source=<id>` ignores higher-priority sources. Budget
   (nodes × steps) fails with `S100BudgetError` before sampling, with a stride /
-  window suggestion; yields via `setImmediate` between steps, aborts with
+  window `suggestion`, each value verified by a probe run of the same sampler
+  (first written value => true; without `depth` also a single depth). A value is
+  only offered when its probe finds a value; when the smallest fitting
+  stride/end holds none it goes to `bound` and no further candidate is searched; yields via `setImmediate` between steps, aborts with
   `AbortError`.
+- `src/s100Pool.ts` — `createAnswerPool({idleMs?, slabFloats?, schedule?})`: ONE reused `Float32Array` slab
+  handing the samplers' answer arrays (`alloc` option of both samplers: `alloc(n)` = NaN-filled array of length n,
+  valid until the lease is released, release in a `finally`; the returned `S111Data` step arrays are views into them;
+  default a fresh array, never called by probes) to ONE lease at a time (a second concurrent `lease()` degrades to
+  plain, counted allocation, never throws). The slab is allocated lazily on the first `alloc`, at ONE fixed size
+  (`S100_ANSWER_SLAB_FLOATS` = max(2 x budget, 8.4 M floats), just above 32 MiB: 64-bit glibc raises its mmap
+  threshold when it frees a smaller mmapped chunk, so the RSS ratchets; harmless on 32-bit glibc/musl/macOS), never
+  grown or shrunk; a lease needing more, or a failed slab allocation, goes standalone. Dropped `idleMs` (60 s,
+  unref'd timer, none while idle/unused) after the last release. `release()` allocates nothing. Imported only by the
+  `/s111` module, never at plugin start.
 - `src/s100SampleStations.ts` — `sampleS111Stations(state, {box, start, end,
 stepMs?, source?}, opts)` → `S111Data` with `layout: 'stations'` (4b): one
   instance per UTCEF dataset plus one for the legacy stations that have a
@@ -174,8 +189,49 @@ stepMs?, source?}, opts)` → `S111Data` with `layout: 'stations'` (4b): one
   (time-outer, `utcefSampleAt` / `currentSampleAt`, never `resolveAt`); legacy
   speed is the magnitude and the flood/ebb direction, as `/grid?stations=1`.
   Budget = stations × steps (`S100BudgetError` suggests a power-of-two `stepMs`
-  multiple and/or an earlier `end`). UTCEF `metadata.grid` datasets (router-data#29)
+  multiple and/or an earlier `end`, offered only when its probe finds a value,
+  else it goes to `bound` and no further candidate is searched). UTCEF `metadata.grid` datasets (router-data#29)
   are not handled yet.
+- `src/s100Source.ts` — `selectExplicitSource(ctx, source, 'grid'|'stations')`: the ONE place that resolves an explicit
+  `source=<id>` (stack id, `grib:<file>`, `utcef:<file>`, `orphan:...`, the legacy label) to layers / files, with
+  `{error, reason: 'unknown'|'layout'|'nodata'}`. Both samplers and the `/s111` ETag use it, so they accept and resolve
+  the same ids and files (the samplers turn an error into `S100RequestError`, wording unchanged). `s100Coverage.ts` only
+  exports `sourceTypeOrder` for the ETag; `/coverage` output and ETags are unchanged.
+- Load signatures: `GribCurrentsData.fileSigs` / `UtcefData.fileSigs` (`size:mtime` per file as the LOAD saw it, set once
+  per load) and `HarmonicsData.loadedSig`. The `/s111` ETag hashes these, never the live disk, because the loaded data lags
+  the disk by up to the 60 s re-check. `utcefLayerFilesReaching` (resolve.ts) lists the files of a UTCEF layer whose
+  station reach meets a box (the per-file extents of the layer pre-filter); `resolverBbox` (bbox.ts) is the box as the
+  resolver reads it.
+- `src/s100S111.ts` — the pure pieces of `GET /s111` (no route, queue or writer call; lazy like the rest of the S-100
+  code, nothing in index.ts / api.ts / currentsS100Api.ts imports it statically). `parseS111Query(query, nowMs)` →
+  `S111Request` | `{status: 400, error}` (a repeated parameter, bad bbox / times (calendar-checked, zone required) /
+  ISO duration of whole seconds / `res` / plain-decimal `depth`; `step` only with `layout=stations`, `res` / `depth` only
+  with grid; omitted `start` = the UTC hour, `end` = start + 96 h, both flagged `...Defaulted`; a non-finite `nowMs`
+  throws, it is a server fault). `s111Contributing(state, req)` → the contributors (`kind`, `id`, files with load
+  signature, manifest version, `updatedMs`), the candidate `depths` and the orders, or `{status: 400 | 404, error}`
+  (unknown id / other layout: 400; known id or merged with nothing in the box: 404) so the endpoint answers before any
+  ETag. Contributors = exactly what the samplers consult: merged = every layer of `createResolveCtxForBox` of any type
+  (a stack layer is its dataset; a fallback layer is only the files that reach the box), explicit = what
+  `selectExplicitSource` resolves. `s111Etag(state, req, pre?)` → WEAK `W/"s111-<20 hex>"` (HDF5 object headers carry
+  one-second timestamps, so equal data is not byte-identical): hash of `S111_SCHEMA` (bump when the layout logic
+  changes), plugin and `@dirkwa/s-100` versions (`s111Versions`, read once per module load), `S111_PRECISION`, budget,
+  step cap, the contributors, dataset / type order, reach and the normalised request; sync, no sampling, no disk access.
+  `s111FileName(req, depths)` = `S111_tidal-currents_<grid|stations>_<depth>_<source>_<hash8>.h5` from pre-sampling inputs
+  only (a window the caller did not give stays out of the hash: stable hour to hour); `ifNoneMatch(header, etag)` =
+  RFC 9110 weak comparison (lists, `*`, quoted commas, malformed ignored); `s111Issued(contributors, startMs)` = newest
+  loaded mtime / manifest `downloadedAt`.
+- `src/s100Queue.ts` — `createGenerationQueue<T,U>({maxQueued=4, maxWaiters=32, fanOut, dispose, now?})`
+  → `run(key, job({signal, alias}), {signal?})`, `stats()`. One job at a time, FIFO
+  of `maxQueued` WAITING distinct entries, then `QueueFullError` (`retryAfterSec`:
+  last job duration × (waiting+1), 1..60 s, 5 s before any job). Same key joins the entry (never counts, `job` not called); `alias(k)` RE-KEYS the running entry (the old key is dropped even when another entry owns the new one, which then leaves this entry keyless; its waiters stay: after an A -> B -> A data flip a request for A starts its own run). Per-waiter abort
+  rejects only that waiter; the last one leaving drops a queued entry or aborts the
+  running job's signal (its keys are released at once; the slot stays busy until the
+  job settles; a late result is only `dispose`d; the job MUST reject promptly on
+  abort: after `abortGraceMs` (30 s) the slot is freed anyway and `onError` is
+  told). `fanOut` runs per waiter on resolve, then `dispose` once (a throwing
+  `dispose` goes to `onError`). Retry-After uses only resolved, non-abandoned jobs.
+  Generic, no module state; no timers while idle: the (unref'd, injectable
+  `schedule`) grace timer exists only between the abort of a running job and its settle.
 - `src/s100Writer.ts` + `src/s100WriterChild.ts` (+ `s100WriterProtocol.ts`:
   message types, file names, segment order; importable without running the
   child) — S-111/S-104 file writer. **Serve with the stream form**:
@@ -190,6 +246,13 @@ stepMs?, source?}, opts)` → `S111Data` with `layout: 'stations'` (4b): one
   arrays are read until then (don't mutate them). `writeS111File` /
   `writeS104File` read the file straight into one exact-size, standalone
   `Uint8Array` (tests, small files; holds the whole file here).
+  `writeS111Shared` / `writeS104Shared` → `S100SharedFile` (`size`, `open()` =
+  independent reader with its own handle/buffer/stall timer, `close()`): one
+  generation, many readers; the temp dir is refcounted (handle + readers) and
+  an unclosed idle handle closes itself after the stall time. The stream forms
+  are `open()` + `close()` on it. Bytes are identical only for writes within the same second (HDF5 stamps
+  object-header times): an ETag must not assume byte identity. `signal` aborts
+  all readers; a per-request disconnect destroys its own reader instead.
   `precision: null` = no rounding; an undefined field keeps its default.
   `s100WriterAvailable()` → `{ok}|{ok:false,reason}`. `@dirkwa/s-100` is an
   **optionalDependency** (Node >= 22.18; the plugin keeps `>=18`; about 22 MB per
@@ -359,17 +422,57 @@ lon, limit?), getTimeline(id, startIso, endIso, stepMinutes?) }`; both
   a consumer; adding a method or a JSON field is not one.
 - `src/currentsS100Api.ts` — the SEPARATE in-process handle for S-100, property
   **`tidalCurrentsS100`** (`S100_API_PROPERTY`, `apiVersion` 1): `{ apiVersion,
-providerId, coverage(bbox, {quantity?}) }` (types only, not on the object:
-  `s111`, `s104`, `onChange` for subprojects 6/7; `/s111` answers must carry a
-  DISTINCT `fileName`, the charts provider keys datasets by file name). It
-  calls `handleCoverage` (the api.ts stub: lazy import of `s100Coverage.js`,
-  `running` re-check after it) through `invoke`, so the JSON is the HTTP JSON.
+providerId, coverage(bbox, {quantity?}), s111(bbox, opts?) }` (types only, not on the object:
+  `s104`, `onChange` for subprojects 7/8c). `coverage` calls `handleCoverage` (the api.ts stub: lazy import of `s100Coverage.js`,
+  `running` re-check after it) through `invoke`, so the JSON is the HTTP JSON. `s111` calls the `s111InProcess` stub
+  (lazy import of `s100S111Route.js`) and is additive (apiVersion stays 1); see `src/s100S111Route.ts`.
   Same lifecycle as `currentsApi`: ONE frozen object per plugin instance,
   gated on `running`, emitted once in `start()` after `currentsApi` (each emit
   in its own try/catch; a failed emit is retried on the next start). It must
   import NO S-100 runtime code and is deliberately not named `s100*` (the
   zero-cost test's S-100 module pattern; the test asserts it loads at start).
-  The `Coverage*Dto` types live here. `currentsApi` has no S-100 methods.
+  The `Coverage*Dto` and `S111InProcess*` types live here. `currentsApi` has no S-100 methods.
+- `src/s100S111Route.ts` — `GET /s111` and the in-process `s111()`: ONE core `runS111(state, query, {ifNoneMatch?,
+signal?, isRunning?})` → `{kind:'error', status, body, retryAfterSec?}` | `{kind:'notModified', etag, fileName}` |
+  `{kind:'file', etag, fileName, size, reader, source, layout, dataCodingFormat, depth}` (throws `AbortError` when the
+  request is gone); the two adapters are thin, so answers are identical by construction. Loaded only by the `api.ts` stubs
+  `handleS111` / `s111InProcess` (dynamic import, on the first call; the module name matches the zero-cost test's
+  `s100[A-Za-z0-9]*`). **Order of checks**: stopped (503 `{error: '<provider> is not running'}`) -> `parseS111Query` (400; a
+  RangeError from the clock is a 500) -> `s100WriterAvailable()` (501 with the reason) -> `noCurrentData` (503, same rule and
+  message as /coverage, shared from s100Coverage.ts) -> `s111Contributing` (400 / 404) -> `s111Etag` + `s111FileName` ->
+  `ifNoneMatch` (304: ETag + Cache-Control, no body, nothing generated) -> the queue. **Queue / pool wiring**: ONE
+  module-level `createGenerationQueue` (maxQueued 4, `maxWaiters` 32 per entry: a further joiner gets `QueueFullError` -> 503 + Retry-After, `onError` = `console.warn` with the `[signalk-tidal-currents]`
+  prefix) keyed by the ETag, `fanOut` = `shared.open()` wrapped with the metadata, `dispose` = `shared.close()`;
+  ONE module-level `createAnswerPool()`; both are created on the first request, with no timer beyond the unref'd 60 s idle drops of the pool and the writer child. A 413
+  also goes through the queue (its probes cost CPU). **The job** (one at a time): recompute the resolve ctx,
+  `s111Contributing(state, req, ctx)` and the ETag in ONE synchronous block (`alias(newEtag)` when it changed; the answer
+  carries the recomputed ETag), sample from THAT ctx (`ctx` option of both samplers, so ETag and bytes come from one
+  snapshot), `data.issued = s111Issued(...)`, `writeS111Shared(data, {signal})`, lease released in a `finally`. Its signal
+  aborts sampling and kills the writer child, so an abandoned generation stops promptly. Every waiter derives its OWN
+  `fileName` from the job's `depths` (waiters of one run may have defaulted the window differently). **Error mapping** (`mapS111Failure`):
+  `S100BudgetError` -> 413 `{error, values, budget, steps?, suggestion: {res?, end?, step?}, bound?}` (stride -> `res`,
+  end ms -> ISO date-time, stepMs -> ISO duration via `isoDuration`; `suggestion` always present, `bound` only when
+  non-empty); `S100NoDataError` (a `S100RequestError` subclass both samplers throw for no data / no nodes / no values,
+  same messages) -> 404; other `S100RequestError` -> 400; `S100UnavailableError` -> 501; `QueueFullError` -> 503
+  `{error, retryAfterSec}` + `Retry-After`; `AbortError` -> rethrown (HTTP: nothing is sent; in-process: rejects);
+  anything else -> 500 `{error: 's111 unavailable'}`, the cause logged (never in the body). **HTTP**: `registerS100Routes`
+  (plugin router only, behind `router.access('readonly')`, never the `/signalk/v2/api/currents` mount) gives 503 while
+  stopped before the stub; 200 headers `Content-Type: application/x-hdf5`, `Content-Length`, weak `ETag`,
+  `Content-Disposition: attachment; filename=...`, `Cache-Control: no-cache, no-transform` (also on 304 and HEAD: `compression` skips no-transform responses, and it does not forward write callbacks when it compresses, which `pipeS100Stream` needs), body by `pipeS100Stream` (only `write(chunk, cb)` / `end(cb)`; callers must bypass wrappers that drop callbacks); HEAD answers the 200 headers (no Content-Length) after the ETag / 304 step without generating, but both the 304 and the HEAD shortcut first run a plan-only pre-check (`precheckS111Grid` / `precheckS111Stations`: empty plan is 404, over budget falls through to the queue and its 413; ownership-dependent emptiness is not known cheaply); `*` in `If-None-Match` is a wildcard only as the whole trimmed value; probe mode stores no per-step views; a waiter whose `If-None-Match` matches the ETag the job finally produced gets a 304 (its reader destroyed); `pipeS100Stream(stream, dest, signal?)` rejects with an AbortError on abort even during the last write and never ends the destination; the writer delays a job's rejection until its input-file write settled (the caller's pooled arrays may be refilled after a rejection); `handleS111` skips the handler if the client closed during the lazy import; UTCEF, GRIB and legacy sources also reload at the next check when the directory/files no longer look as they did when the load started; UTCEF and GRIB files that change while they are read are re-statted after the read (re-read once, then skipped with a `retry` flag kept apart from the directory signature, so the source reloads at the next check; the legacy harmonics loader, which has no periodic re-check, still returns the last bytes read with `loadedSig` = `unstable:<sig>`: never a real signature, ignored for `issued`);
+  `res.setTimeout(5 min)` is an IDLE timeout (no byte for 5 min, a generation wait included; not a deadline) and destroys the response; `res.on('close')` BEFORE the answer aborts that waiter (the queue
+  detaches it, the last one aborts the generation), DURING streaming destroys only that reader (`req.on('close')` is not
+  used: since Node 16 it fires when the request is read, not when the connection drops). `Req` / `Res` gained optional
+  `headers`, `setHeader`, `setTimeout`, `on('close')`, `end`, `destroy`, `writableFinished`. **In-process**
+  `s111(bbox, {start?, end?, step?, source?, layout?, depth?, res?, ifNoneMatch?, signal?})` maps to the same query strings
+  (bbox `w,s,e,n`; `depth` / `res` numbers are formatted without exponent notation, non-finite gives 400) and resolves `{notModified: true,
+etag, fileName}` or `{notModified: false, etag, fileName, size, source, layout, dataCodingFormat, depth, pipeTo(w),
+chunks(), bytes(), destroy()}`; the body is consumed ONCE (a second consume rejects / throws), `chunks()` are views on
+  one reused buffer, `bytes()` is one exact-size copy; an unread body is dropped by the writer's stall guard after 60 s,
+  so call `destroy()` (consuming after the drop rejects with a plain `Error`). A caller abort ends an unfinished body with an `AbortError` (`S100FileStream.abort`; `pipeS100Stream` never ends the destination on a short file). Errors reject `CurrentsApiError(status, body)`; an aborted `signal` rejects `AbortError` and
+  destroys the reader. **Plugin stop**: new calls answer 503 (both adapters; the core re-checks after the writer
+  availability await and again in the job); an in-flight generation is not cancelled by stop (no static import in
+  index.ts to do it): it finishes, or is aborted when its clients leave. `s111Stats()` exposes queue / pool / counters
+  to tests.
 - `src/api.ts` — REST routes, express-free (`RouterLike` shim). Mounted at
   `/plugins/signalk-tidal-currents` (via `registerWithRouter`) **and**
   `/signalk/v2/api/currents` (via an app.get prefix shim in `start()`).

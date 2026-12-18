@@ -320,6 +320,16 @@ function fileExtentsFor(cache: SnapshotCache, u: UtcefData, radiusKm: number): M
   return perFile;
 }
 
+/**
+ * The files of a UTCEF layer (every file for a type-rank layer) whose stations can reach `bbox` at the layer's radius
+ * (the per-file extents the layer pre-filter is built from). Not on the probe path.
+ */
+export function utcefLayerFilesReaching(u: UtcefData, snapshot: readonly Layer[], l: Layer, bbox: Bbox): string[] {
+  const perFile = fileExtentsFor(cacheFor(u, snapshot), u, l.utcefMaxKm);
+  const names = l.files ? [...l.files] : [...perFile.keys()];
+  return names.filter((f) => perFile.get(f)?.intersects(bbox)).sort();
+}
+
 /** A UTCEF layer's extent: the union of its files' extents (every file's, for a type-rank layer). */
 function utcefExtent(u: UtcefData, snapshot: readonly Layer[], l: Layer): Extent {
   const cache = cacheFor(u, snapshot);

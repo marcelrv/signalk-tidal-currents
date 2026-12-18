@@ -38,6 +38,10 @@
  * turns out to be unavailable). While idle neither the child nor its channel
  * holds this process's event loop open.
  *
+ * `writeS111Shared` / `writeS104Shared` return one finished file with independent readers (own handle, buffer and
+ * stall timer each); the temp directory is reference counted (shared handle + open readers) and deleted when the last
+ * reference goes. The stream forms are the one-reader case.
+ *
  * The caller's arrays are READ (copied to the file) until the promise from
  * `writeS111Stream` / `writeS111File` settles: do not modify them before.
  */
@@ -150,11 +154,36 @@ export interface S100FileStream extends AsyncIterable<Uint8Array> {
    */
   destroy(): void;
   /**
+   * Like {@link destroy}, but a consumer reading the stream afterwards gets `err` (a rejection) instead of a normal end:
+   * use it when the stream ends because the REQUEST was cancelled, so a half-read file is never mistaken for a whole one.
+   * Idempotent; no effect on a stream that finished.
+   */
+  abort?(err: Error): void;
+  /**
    * Settles (never rejects) with the stream's error when it is terminated before its last chunk was handed out:
    * a stall, an abort, a failed read or `destroy()`. Never settles after a normal finish. {@link pipeS100Stream}
    * uses it to give up on a write whose destination neither calls back nor closes.
    */
   readonly terminated?: Promise<Error>;
+}
+
+/**
+ * One finished file with any number of independent readers (several HTTP responses sharing one generation).
+ * Each {@link S100SharedFile.open} gives a reader with its own file handle, 64 KB buffer and stall timer.
+ */
+export interface S100SharedFile {
+  /** Total file size in bytes. */
+  readonly size: number;
+  /** True after {@link close}, after the idle guard closed it, or after an abort. */
+  readonly closed: boolean;
+  /** A new independent reader, same semantics as a single {@link S100FileStream}. Throws after {@link close} (an AbortError after an abort). */
+  open(): S100FileStream;
+  /**
+   * No more readers will be opened. The temp directory is deleted once this is closed AND every reader that was
+   * opened has finished or been destroyed. Idempotent. A handle that is never closed and has no active reader for the
+   * stall time ({@link DEFAULT_STALL_MS}) is closed automatically, so the directory cannot leak.
+   */
+  close(): void;
 }
 
 export interface S100StreamOptions {
@@ -168,13 +197,17 @@ interface Job {
   data?: S111Data | S104Data;
   signal?: AbortSignal;
   onAbort?: () => void;
-  open: (s: S100FileStream) => void;
+  open: (s: S100SharedFile) => void;
   fail: (err: Error) => void;
-  stream?: StreamImpl;
+  shared?: SharedImpl;
+  /** References to the temp directory once the file is ready: the shared handle (until close) and each open reader. */
+  refs: number;
   /** The job's private temp directory (input and output files), until it is deleted. */
   dir?: string;
   /** The child is done with the job (its file is complete). */
   ended: boolean;
+  /** Settles (never rejects) when the input file write is over; set while it runs. */
+  writing?: Promise<void>;
 }
 
 /** Delete a job's temp directory, after the child that may still write into it has exited. */
@@ -186,6 +219,60 @@ function discard(job: Job, c?: ChildProcess): void {
   const go = (): void => void rm(dir, { recursive: true, force: true }).catch(() => undefined);
   if (c && c.exitCode === null && c.signalCode === null) c.once('exit', go);
   else go();
+}
+
+/** Drop one reference; the last one deletes the directory (every holder has closed its file handle by then). */
+function dropRef(job: Job): void {
+  if (--job.refs <= 0) discard(job);
+}
+
+/** The shared handle of a finished job: hands out readers, owns one reference, guards against being leaked. */
+class SharedImpl implements S100SharedFile {
+  private readonly readers = new Set<StreamImpl>();
+  private isClosed = false;
+  private abortErr: Error | undefined;
+  private guard: NodeJS.Timeout | undefined;
+  constructor(
+    readonly size: number,
+    private readonly job: Job,
+    private readonly path: string,
+  ) {
+    job.refs = 1;
+    this.arm();
+  }
+  /** Close automatically when idle (no reader, not closed) for the stall time. */
+  private arm(): void {
+    clearTimeout(this.guard);
+    if (this.isClosed || this.readers.size > 0) return;
+    this.guard = setTimeout(() => this.close(), stallMs);
+    this.guard.unref();
+  }
+  get closed(): boolean {
+    return this.isClosed;
+  }
+  open(): S100FileStream {
+    if (this.isClosed) throw this.abortErr ?? new Error('S-100 shared file is closed');
+    this.job.refs++;
+    const r = new StreamImpl(this.size, this.job, this.path, (self) => {
+      this.readers.delete(self);
+      this.arm();
+    });
+    this.readers.add(r);
+    clearTimeout(this.guard);
+    return r;
+  }
+  close(): void {
+    if (this.isClosed) return;
+    this.isClosed = true;
+    clearTimeout(this.guard);
+    dropRef(this.job);
+  }
+  /** The job was aborted after the file was ready: end every reader and close. */
+  abort(err: Error): void {
+    this.abortErr ??= err;
+    for (const r of [...this.readers]) r.abort(err);
+    this.close();
+  }
 }
 
 /** Reads a finished file from its temp file with one reused buffer; pulling is the backpressure. */
@@ -202,6 +289,7 @@ class StreamImpl implements S100FileStream {
     readonly size: number,
     private readonly job: Job,
     private readonly path: string,
+    private readonly onEnd: (self: StreamImpl) => void,
   ) {
     this.armStall();
   }
@@ -214,6 +302,7 @@ class StreamImpl implements S100FileStream {
   }
   /** End with an error (what the next read throws) and delete the files. */
   abort(err: Error): void {
+    if (this.finished) return; // a finished or already destroyed stream keeps its outcome (a normal end stays a normal end)
     this.err ??= err;
     this.destroy();
   }
@@ -227,17 +316,18 @@ class StreamImpl implements S100FileStream {
   }
   /** Close the file first (Windows cannot delete an open file), then delete the directory. */
   private release(): void {
+    this.onEnd(this);
     const fh = this.fh;
     this.fh = undefined;
-    if (fh)
-      void fh
-        .close()
-        .catch(() => undefined)
-        .then(() => discard(this.job));
-    // An open still in flight closes its own handle once it lands (see handle()); delete the directory only after that,
-    // or Windows cannot remove the file it has just opened.
-    else if (this.opening) void this.opening.catch(() => undefined).then(() => discard(this.job));
-    else discard(this.job);
+    const settle = (p: Promise<unknown> | undefined): Promise<unknown> => (p ?? Promise.resolve()).catch(() => undefined);
+    // An open or a read still in flight must land first: a handle with a pending read cannot be closed, and Windows
+    // cannot delete a file that is still open. (An open that lands after destroy closes its own handle, see handle().)
+    void (async () => {
+      await settle(this.opening);
+      await settle(this.reading);
+      if (fh) await fh.close().catch(() => undefined);
+      dropRef(this.job);
+    })();
   }
   private finishOk(): void {
     this.finished = true;
@@ -245,6 +335,16 @@ class StreamImpl implements S100FileStream {
     this.release();
   }
   private opening: Promise<unknown> | undefined;
+  private reading: Promise<unknown> | undefined;
+  /** Track a read so release() can wait for it before closing the handle. */
+  private track<T>(p: Promise<T>): Promise<T> {
+    this.reading = p;
+    const clear = (): void => {
+      if (this.reading === p) this.reading = undefined;
+    };
+    p.then(clear, clear);
+    return p;
+  }
   private async handle(): Promise<Awaited<ReturnType<typeof open>>> {
     if (this.fh) return this.fh;
     const p = (async () => {
@@ -276,11 +376,13 @@ class StreamImpl implements S100FileStream {
       const fh = await this.handle();
       if (this.finished) throw this.err ?? new Error('S-100 stream destroyed');
       while (this.pos < this.size) {
-        const { bytesRead } = await fh.read(out, this.pos, Math.min(8 << 20, this.size - this.pos), this.pos);
+        if (this.finished) throw this.err ?? new Error('S-100 stream destroyed'); // aborted or destroyed between reads
+        const { bytesRead } = await this.track(fh.read(out, this.pos, Math.min(8 << 20, this.size - this.pos), this.pos));
         if (bytesRead === 0) throw this.truncated();
         this.pos += bytesRead;
         bytesRead_(bytesRead);
       }
+      if (this.finished) throw this.err ?? new Error('S-100 stream destroyed');
       this.finishOk();
       return out;
     } catch (err) {
@@ -303,7 +405,7 @@ class StreamImpl implements S100FileStream {
           const fh = await this.handle();
           this.buf ??= Buffer.allocUnsafe(CHUNK_BYTES);
           if (this.finished) return end(); // destroyed while the file was opening
-          const { bytesRead } = await fh.read(this.buf, 0, Math.min(CHUNK_BYTES, this.size - this.pos), this.pos);
+          const { bytesRead } = await this.track(fh.read(this.buf, 0, Math.min(CHUNK_BYTES, this.size - this.pos), this.pos));
           if (this.finished) return end();
           if (bytesRead === 0 && this.pos < this.size) throw this.truncated();
           this.pos += bytesRead;
@@ -341,9 +443,8 @@ export async function s100WriterAvailable(): Promise<S100WriterAvailability> {
   return verdict.v.ok ? { ok: true } : { ok: false, reason: verdict.v.reason };
 }
 
-/** Writes an S-111 file as a stream of chunks; resolves when the file is complete in the child (so errors, including 501, arrive before any byte). Do not modify the arrays until it settles. The chunks reuse one buffer: see {@link S100FileStream.destroy}. */
-export function writeS111Stream(data: S111Data, opts: S111WriteOptions & S100StreamOptions = {}): Promise<S100FileStream> {
-  const header: JobHeader = {
+function s111Header(data: S111Data, opts: S111WriteOptions): JobHeader {
+  return {
     kind: 's111',
     issued: data.issued,
     depth: data.depth,
@@ -351,19 +452,49 @@ export function writeS111Stream(data: S111Data, opts: S111WriteOptions & S100Str
     instances: headerInstances(data.instances),
     opts: { precision: opts.precision },
   };
-  return submit(header, data, opts.signal);
 }
 
-/** Writes an S-104 file as a stream of chunks; see {@link writeS111Stream}. */
-export function writeS104Stream(data: S104Data, opts: S104WriteOptions & S100StreamOptions = {}): Promise<S100FileStream> {
-  const header: JobHeader = {
+function s104Header(data: S104Data, opts: S104WriteOptions): JobHeader {
+  return {
     kind: 's104',
     issued: data.issued,
     verticalDatum: data.verticalDatum,
     instances: headerInstances(data.instances),
     opts: { precision: opts.precision },
   };
-  return submit(header, data, opts.signal);
+}
+
+/**
+ * Writes an S-111 file once and returns a shared handle with any number of independent readers (see
+ * {@link S100SharedFile}); resolves when the file is complete in the child. The same `S111Data` (same `issued`)
+ * is NOT guaranteed to give identical bytes: HDF5 stamps object-header times (1 s resolution), so files are identical
+ * only when written within the same second; an ETag must not assume byte identity. `signal` cancels the generation for
+ * ALL readers (before ready: the job; after: every reader and the handle): a per-request disconnect must destroy its own
+ * reader, not abort the shared signal. Do not modify the arrays until it settles. Call `close()` when no more readers will be opened.
+ */
+export function writeS111Shared(data: S111Data, opts: S111WriteOptions & S100StreamOptions = {}): Promise<S100SharedFile> {
+  return submit(s111Header(data, opts), data, opts.signal);
+}
+
+/** Shared-file form of {@link writeS104Stream}; see {@link writeS111Shared}. */
+export function writeS104Shared(data: S104Data, opts: S104WriteOptions & S100StreamOptions = {}): Promise<S100SharedFile> {
+  return submit(s104Header(data, opts), data, opts.signal);
+}
+
+/** Single-reader form of {@link writeS111Shared}. Writes an S-111 file as a stream of chunks; resolves when the file is complete in the child (so errors, including 501, arrive before any byte). Do not modify the arrays until it settles. The chunks reuse one buffer: see {@link S100FileStream.destroy}. */
+export async function writeS111Stream(data: S111Data, opts: S111WriteOptions & S100StreamOptions = {}): Promise<S100FileStream> {
+  return single(await writeS111Shared(data, opts));
+}
+
+/** Writes an S-104 file as a stream of chunks; see {@link writeS111Stream}. */
+export async function writeS104Stream(data: S104Data, opts: S104WriteOptions & S100StreamOptions = {}): Promise<S100FileStream> {
+  return single(await writeS104Shared(data, opts));
+}
+
+function single(f: S100SharedFile): S100FileStream {
+  const s = f.open();
+  f.close();
+  return s;
 }
 
 /** Convenience: the whole file in one standalone `Uint8Array`. Reads the file straight into one array, but holds the entire file here; prefer {@link writeS111Stream} to serve one. */
@@ -407,14 +538,21 @@ function validate(data: S111Data | S104Data, quantities: Quantity[]): void {
   });
 }
 
-async function submit(header: JobHeader, data: S111Data | S104Data, signal?: AbortSignal): Promise<S100FileStream> {
+async function submit(header: JobHeader, data: S111Data | S104Data, signal?: AbortSignal): Promise<S100SharedFile> {
   validate(data, header.kind === 's111' ? ['speeds', 'directions'] : ['heights']);
   if (signal?.aborted) throw abortError();
   const v = await s100WriterAvailable();
   if (!v.ok) throw new S100UnavailableError(v.reason);
   if (signal?.aborted) throw abortError(); // it may have been aborted while we awaited
-  return new Promise<S100FileStream>((open, fail) => {
-    const job: Job = { header, data, signal, open, fail, ended: false };
+  return new Promise<S100SharedFile>((open, reject) => {
+    // A rejection is the caller's cue to reuse the arrays (its pooled slab): never deliver one while an fs write is still
+    // reading them. The write stops at its next step once the job is no longer current, so the wait is one write long.
+    const fail = (err: Error): void => {
+      const w = job.writing;
+      if (w) void w.then(() => reject(err));
+      else reject(err);
+    };
+    const job: Job = { header, data, signal, open, fail, ended: false, refs: 0 };
     if (signal) {
       job.onAbort = () => {
         const q = queue.indexOf(job);
@@ -424,7 +562,7 @@ async function submit(header: JobHeader, data: S111Data | S104Data, signal?: Abo
         } else if (current?.job === job) {
           fail(abortError());
           cancelCurrent();
-        } else job.stream?.abort(abortError());
+        } else job.shared?.abort(abortError());
       };
       signal.addEventListener('abort', job.onAbort, { once: true });
     }
@@ -538,9 +676,14 @@ async function runJob(c: ChildProcess, id: number, job: Job): Promise<void> {
   if (!live()) return discard(job, c); // cancelled while the directory was being made
   let expected = 0;
   for (const seg of inputSegments(job.header)) expected += seg.length * seg.bytesPerElement;
-  const written = await writeInput(join(dir, IN_FILE), job, live).finally(() => {
+  const writing = writeInput(join(dir, IN_FILE), job, live).finally(() => {
     job.data = undefined; // the stream must not keep the caller's arrays alive
   });
+  job.writing = writing.then(
+    () => undefined,
+    () => undefined,
+  );
+  const written = await writing;
   if (!live()) return;
   if (written !== expected) throw new Error(`S-100 writer: wrote ${written} input bytes, expected ${expected}`);
   await sendMsg(c, { type: 'job', id, header: job.header, dir, inputBytes: expected });
@@ -601,8 +744,8 @@ function onMessage(c: ChildProcess, msg: FromChild): void {
     job.ended = true; // the abort listener stays until the stream is finished or destroyed
     void unlink(join(job.dir as string, IN_FILE)).catch(() => undefined); // the input is no longer needed
     idleRefs(c, false);
-    job.stream = new StreamImpl(msg.size, job, join(job.dir as string, OUT_FILE));
-    job.open(job.stream);
+    job.shared = new SharedImpl(msg.size, job, join(job.dir as string, OUT_FILE));
+    job.open(job.shared);
     if (queue.length > 0) pump();
     else armIdle();
     return;
@@ -732,9 +875,16 @@ export const s100WriterTestHooks = {
  * callback is awaited before the next chunk is pulled. If the destination errors or closes early the stream
  * is destroyed and the promise rejects; on a stream error the destination is left to the caller.
  * A stall, abort or destroy of the source also ends a write that never calls back (the destination stays connected but
- * stops reading); the write of the LAST chunk is not covered, because the stream has finished by then.
+ * stops reading); the write of the LAST chunk is not covered by that, because the stream has finished by then.
+ * An optional `signal` covers it, in two cases: aborted before `end()` was called, the copy rejects with an AbortError
+ * and never calls `end()`; aborted while the `end()` callback is pending, it rejects too, but `end()` was already called,
+ * so the destination may still finish.
  */
-export async function pipeS100Stream(stream: S100FileStream, dest: Writable): Promise<void> {
+// Contract: only `write(chunk, cb)` and `end(cb)` are used and the next chunk is pulled after the write callback. The
+// destination must call that callback for every write: a wrapper that does not (`compression` drops it when it actually
+// compresses) would hang the copy, so callers must bypass such wrappers (the /s111 route sends `Cache-Control: no-transform`,
+// which `compression` honours).
+export async function pipeS100Stream(stream: S100FileStream, dest: Writable, signal?: AbortSignal): Promise<void> {
   let gone: Error | undefined;
   let wake!: () => void;
   // Settles when the destination fails or closes: a write whose callback never comes (a destroyed Writable) must not hang us.
@@ -750,16 +900,21 @@ export async function pipeS100Stream(stream: S100FileStream, dest: Writable): Pr
   };
   // Source termination (stall, abort, destroy) also settles a pending write wait: a destination that stays connected
   // but never calls back or closes must not hold us once the file is gone.
+  let sent = 0;
   const ended = stream.terminated?.then((e) => {
     throw e;
   });
   ended?.catch(() => undefined);
+  const onSignal = (): void => onGone(abortError());
   dest.once('error', onError);
   dest.once('close', onClose);
+  signal?.addEventListener('abort', onSignal, { once: true });
+  if (signal?.aborted) onSignal();
   try {
     try {
       for await (const chunk of stream) {
         if (gone) break;
+        sent += chunk.length;
         const written = new Promise<void>((resolve, reject) => {
           dest.write(chunk, (err) => (err ? reject(err) : resolve()));
         });
@@ -773,6 +928,8 @@ export async function pipeS100Stream(stream: S100FileStream, dest: Writable): Pr
       stream.destroy();
     }
     if (gone) throw gone;
+    // A destroyed or aborted stream ends its iteration quietly: never end the destination on a short file.
+    if (sent < stream.size) throw new Error(`S-100 stream ended early (${sent} of ${stream.size} bytes): the destination was not ended`);
     await Promise.race([
       new Promise<void>((resolve, reject) => {
         dest.end((err?: Error | null) => (err ? reject(err) : resolve()));
@@ -785,5 +942,6 @@ export async function pipeS100Stream(stream: S100FileStream, dest: Writable): Pr
     // Leave no listener behind: a later error on the destination must not be swallowed by this finished copy.
     dest.off('error', onError);
     dest.off('close', onClose);
+    signal?.removeEventListener('abort', onSignal);
   }
 }

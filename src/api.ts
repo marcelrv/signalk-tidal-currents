@@ -25,6 +25,7 @@
 
 import { GribSource, GridSeries, gribLatticeWindow, gribSeriesDefinedAt, gribSummary } from './gribcurrents.js';
 import { CURRENTS_API_PROVIDER_ID } from './currentsApi.js';
+import type { S111InProcessOptions, S111InProcessResult } from './currentsS100Api.js';
 import { HarmonicsData, IdxStation } from './harmonics.js';
 import { DatasetRankEntry, SourceType } from './priority.js';
 import { CurrentSample, isVectorCapable, nearestCurrentStations, stationsInBbox, timeline } from './predict.js';
@@ -47,10 +48,27 @@ import { UtcefCurrentStation, UtcefSource, nearestUtcefStations, utcefSampleAt, 
 export interface Req {
   params: Record<string, string>;
   query: Record<string, unknown>;
+  /** Lower-case header names, as Node gives them. Absent on the in-process capture. */
+  headers?: Record<string, string | string[] | undefined>;
+  /** HTTP method, upper case (Express routes HEAD to the GET handlers). */
+  method?: string;
 }
 export interface Res {
   json(body: unknown): void;
   status(code: number): Res;
+  /**
+   * The streaming routes (`/s111`) also need these; a real http response has them all, the in-process capture none.
+   * The response is a Node `Writable` for the body.
+   */
+  setHeader?(name: string, value: string | number | readonly string[]): unknown;
+  setTimeout?(ms: number, cb?: () => void): unknown;
+  on?(event: 'close', cb: () => void): unknown;
+  off?(event: 'close', cb: () => void): unknown;
+  end?(): unknown;
+  destroy?(): unknown;
+  removeHeader?(name: string): unknown;
+  readonly writableFinished?: boolean;
+  readonly headersSent?: boolean;
 }
 export interface RouterLike {
   get(path: string, handler: (req: Req, res: Res) => void): void;
@@ -473,6 +491,47 @@ export async function handleCoverage(state: ApiState, req: Req, res: Res, stillR
 }
 
 /**
+ * `GET /s111` (S-100): a stub like {@link handleCoverage}: `s100S111Route.js` (the writer, queue, pool and samplers
+ * behind it) is imported on the first request. The route answers every 4xx/5xx itself; a rejection here is a bug (500
+ * with a fixed message, the cause logged).
+ */
+export async function handleS111(state: ApiState, req: Req, res: Res, stillRunning?: () => boolean): Promise<void> {
+  // A client may hang up while the module is still being imported: the handler registers its own 'close' listener only
+  // afterwards and would never see that event, so watch for it here and do not start a generation nobody waits for.
+  let closed = false;
+  const onClose = (): void => {
+    closed = true;
+  };
+  try {
+    res.on?.('close', onClose);
+    let handle: typeof import('./s100S111Route.js').handleS111Request;
+    try {
+      ({ handleS111Request: handle } = await import('./s100S111Route.js'));
+    } finally {
+      res.off?.('close', onClose);
+    }
+    if (closed) return;
+    await handle(state, req, res, stillRunning);
+  } catch (e) {
+    console.warn(
+      `[signalk-tidal-currents] /s111 failed (could not import s100S111Route.js or it threw; a failed import stays cached until the server is restarted): ${e instanceof Error ? (e.stack ?? e.message) : String(e)}`,
+    );
+    res.status(500).json({ error: 's111 unavailable' });
+  }
+}
+
+/** The in-process `tidalCurrentsS100.s111`: the same core as {@link handleS111}, through the same lazy import. */
+export async function s111InProcess(
+  state: ApiState,
+  bbox: { west: number; south: number; east: number; north: number },
+  opts: S111InProcessOptions,
+  stillRunning?: () => boolean,
+): Promise<S111InProcessResult> {
+  const { runS111InProcess } = await import('./s100S111Route.js');
+  return runS111InProcess(state, bbox, opts, stillRunning);
+}
+
+/**
  * The S-100 routes. Registered only on the `/plugins/signalk-tidal-currents`
  * router (behind `router.access('readonly')`), never on the
  * `/signalk/v2/api/currents` mount, which has no access gate.
@@ -488,6 +547,15 @@ export function registerS100Routes(router: RouterLike, state: ApiState, isRunnin
     // gone: `res.status().json()` throws), log it: never an unhandled rejection.
     handleCoverage(state, req, res, isRunning).catch((e) => {
       console.warn(`[signalk-tidal-currents] /coverage: could not answer: ${e instanceof Error ? (e.stack ?? e.message) : String(e)}`);
+    });
+  });
+  router.get('/s111', (req, res) => {
+    if (isRunning && !isRunning()) {
+      res.status(503).json({ error: `${CURRENTS_API_PROVIDER_ID} is not running` });
+      return;
+    }
+    handleS111(state, req, res, isRunning).catch((e) => {
+      console.warn(`[signalk-tidal-currents] /s111: could not answer: ${e instanceof Error ? (e.stack ?? e.message) : String(e)}`);
     });
   });
 }

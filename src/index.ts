@@ -554,7 +554,8 @@ function pluginConstructor(app: any) {
         const stamp = harmonicStamp();
         try {
           const data: HarmonicsData = loadHarmonicsDir(dataDir);
-          loadedStamp = stamp;
+          // A file replaced between the stamp and the read (and maybe restored since) would leave stale data under a matching stamp.
+          loadedStamp = harmonicStamp() === stamp ? stamp : '';
           state.data = data;
           state.error = null;
           updateStatus();
@@ -734,7 +735,7 @@ function pluginConstructor(app: any) {
 
 /** What was agreed with the charts provider (tidal-currents#19); carried on every S-100 operation as `x-decisions`. */
 const S100_DECISIONS = [
-  'Transport: the charts provider reads the in-process PropertyValue `tidalCurrentsS100` (`{ apiVersion, coverage() }` today; `s111()` and `s104()` are added with those endpoints, which are drafts), which returns the same answers as these routes. HTTP stays for other clients and tests.',
+  'Transport: the charts provider reads the in-process PropertyValue `tidalCurrentsS100` (`{ apiVersion, coverage(), s111() }` today; `s104()` is added with its endpoint, which is still a draft), which returns the same answers as these routes. HTTP stays for other clients and tests.',
   'Files: grid and station data are separate files (one dataCodingFormat per file), as /coverage `files[]` splits them. The provider keys datasets by FILE NAME: every file answer must carry a distinct file name (see `Content-Disposition` on /s111 and /s104; `fileName` in the in-process answer).',
   "Time axes: instances with different time steps (GRIB 1 h, UTCEF 30 min) in one file, and an instance that is FILL at a step where another has data, are fine for the provider's reader.",
   'Bounds: a file whose box crosses +-180 states ISO 19115 bounds, west > east within -180..180 (as /coverage reports them). @dirkwa/s-100 1.4.1 writes that, root bounds included.',
@@ -798,7 +799,7 @@ const S100_FILE_RESPONSES = (product: string, badRequest: string) => ({
     headers: {
       ETag: {
         description:
-          'Strong ETag of the answer: the contributing datasets (ids, versions, file sizes and mtimes), the source priority, ' +
+          'Weak ETag of the answer (as /s111): the contributing datasets (ids, versions, file sizes and mtimes), the source priority, ' +
           'the station reach and the normalised query. Changes right after a download, delete or priority change.',
         schema: { type: 'string' },
       },
@@ -829,7 +830,7 @@ const S100_FILE_RESPONSES = (product: string, badRequest: string) => ({
 /**
  * The S-100 part of the API as a standalone OpenAPI document (`npm run openapi:dump` writes it to
  * docs/s100-openapi.json for tidal-currents#19) and, merged, of the plugin's `getOpenApi`.
- * Importing this runs nothing: it is a plain object. `/s111` and `/s104` are DRAFTS, not mounted yet.
+ * Importing this runs nothing: it is a plain object. `/coverage` and `/s111` are implemented; `/s104` is a DRAFT, not mounted yet.
  */
 const s100OpenApi = {
   openapi: '3.0.0',
@@ -837,8 +838,8 @@ const s100OpenApi = {
     title: 'Tidal Currents S-100 API (draft)',
     version: '0.1.0',
     description:
-      'S-111 surface currents and S-104 water level from the Tidal Currents plugin. `/coverage` is implemented; ' +
-      '`/s111` and `/s104` are drafts (x-status: draft) and are NOT mounted yet. Vertical datum mapping is provisional (router-data#29).',
+      'S-111 surface currents and S-104 water level from the Tidal Currents plugin. `/coverage` and `/s111` are implemented ' +
+      '(plugin router only, and in process on `tidalCurrentsS100`); `/s104` is a draft (x-status: draft) and is NOT mounted yet. Vertical datum mapping is provisional (router-data#29).',
   },
   'x-decisions': S100_DECISIONS,
   // The standalone document is served on its own, so its paths are relative to the plugin router.
@@ -897,11 +898,11 @@ const s100OpenApi = {
     },
     '/s111': {
       get: {
-        summary: 'S-111 surface currents file (DRAFT, not mounted)',
-        'x-status': 'draft',
+        summary: 'S-111 surface currents file',
+        'x-status': 'implemented',
         'x-decisions': S100_DECISIONS,
         description:
-          'DRAFT: not mounted yet (subproject 6). One HDF5 file for a box and a window: layout=grid (default) holds the gridded sources ' +
+          'One HDF5 file for a box and a window: layout=grid (default) holds the gridded sources ' +
           '(GRIB), on their own nodes, cut to the box, no resampling: one instance per source, grid geometry and contiguous column run (a grid ' +
           'split at +-180 gives two), each carrying the source id; layout=stations holds the station sources ' +
           '(UTCEF, legacy stations with a flood/ebb axis), one instance per dataset. `/coverage` says which of the two a caller needs. ' +
@@ -909,10 +910,46 @@ const s100OpenApi = {
           "One depth per file: the request is refused when more than one depth contributes values to the response (a depth whose values are all shadowed, or all land/NaN in the response, does not count: only depths that contribute values count; with an explicit `source=` there is no ownership step, all of that dataset's values in the window count; " +
           'the count spans all datasets in the response), unless `depth` selects one. Pass `depth` when two depths would contribute. ' +
           'Known limitation: a GRIB file with several depth levels loads only the shallowest complete level per valid time, so a deeper level at a time where a ' +
-          'shallower one exists is not served (`/coverage` lists the deeper entry without that time). ' +
-          'The answer must carry a file name distinct from every other file of the same box (`Content-Disposition`), because the charts provider keys datasets by file name.',
+          'shallower one exists is not served (`/coverage` lists the deeper entry without that time).\n\n' +
+          'The ETag is WEAK and the answer carries a file name distinct per request (`Content-Disposition`), because the charts provider keys datasets by file name. ' +
+          'GET generates the file (one generation at a time, up to 4 more requests wait, requests with the same ETag share one run; a full queue is a 503 with `Retry-After`). ' +
+          'HEAD runs the same checks and answers the headers of the 200 without generating (no `Content-Length`). A client that disconnects while waiting leaves the queue, and the last one to leave aborts the generation. ' +
+          'Registered on `/plugins/signalk-tidal-currents` only, not on `/signalk/v2/api/currents`. ' +
+          'Also available in process: `s111(bbox, opts)` on the separate `tidalCurrentsS100` PropertyValue (`apiVersion` 1), with the same answers from the same code: ' +
+          'the options are the query parameters above plus `ifNoneMatch` (an If-None-Match value) and `signal` (an AbortSignal); it resolves with ' +
+          '`{ notModified: true, etag, fileName }` on a match, otherwise `{ notModified: false, etag, fileName, size, source, layout, dataCodingFormat, depth, pipeTo(writable), chunks(), bytes(), destroy() }`. ' +
+          'The body is consumed once, by `pipeTo`, `chunks` (views on one reused 64 KB buffer, valid until the next chunk is requested) or `bytes`; `destroy()` releases an unread file (an unread one is dropped after 60 s). ' +
+          'An aborted `signal` rejects with an `AbortError` and ends an unfinished body with one (a half file never looks whole). Every request failure rejects with a `CurrentsApiError` carrying the HTTP status and body of the table below; consuming the body after it resolved can reject with a plain `Error` (for example the unread file was dropped after the 60 s stall time).',
         parameters: [
-          ...S100_FILE_PARAMS,
+          S100_BBOX_PARAM,
+          {
+            name: 'start',
+            in: 'query',
+            schema: { type: 'string', format: 'date-time' },
+            description:
+              'First time, an ISO 8601 date-time with Z or an offset (calendar-checked: 2026-02-30 is a 400). In a URL a `+hh:mm` offset must be encoded as `%2B` (a bare `+` reads as a space and is a 400); or use Z. Default: the current UTC hour. With layout=stations it must be a whole second. Give it once: a repeated parameter is a 400.',
+          },
+          {
+            name: 'end',
+            in: 'query',
+            schema: { type: 'string', format: 'date-time' },
+            description: 'Last time, inclusive, same format as `start`. Default: start + 96 h. Not before start.',
+          },
+          {
+            name: 'step',
+            in: 'query',
+            schema: { type: 'string', example: 'PT30M', default: 'PT30M' },
+            description:
+              'layout=stations only (a 400 with layout=grid, which uses the source own valid times): step between times as an ISO 8601 duration of whole seconds (e.g. PT30M, PT1H; default PT30M). ' +
+              'Copy one from /coverage `time.defaultStep` or `time.steps`.',
+          },
+          {
+            name: 'res',
+            in: 'query',
+            schema: { type: 'integer', minimum: 1, default: 1 },
+            description:
+              'layout=grid only (a 400 with layout=stations): opt-in thinning by a whole node stride (every res-th node of the source grid from its index 0). Never resamples.',
+          },
           S100_SOURCE_PARAM(
             '"merged" (default, reserved: no dataset has this id): priority ownership as /vector decides it, nodes owned by another source are FILL. ' +
               'Or a current source `id` from /coverage (quantity current), as the layout accepts it: layout=grid the id of a GRIB dataset (install id, ' +
@@ -926,7 +963,7 @@ const s100OpenApi = {
             required: false,
             schema: { type: 'number', minimum: 0 },
             description:
-              'Depth in metres below the surface (0 = surface), optional: select the depth of a /coverage entry (layout=grid). Only the slots of ' +
+              'layout=grid only (a 400 with layout=stations). Depth in metres below the surface (0 = surface; a plain decimal such as 2.5: no sign and no exponent notation, 1e-7 is a 400), optional: select the depth of a /coverage entry. Only the slots of ' +
               'that depth are used, for the window and its bracketing times. Required (otherwise the request is refused) when more than one depth would ' +
               "contribute values to the response; a depth whose values are all shadowed, or all land/NaN in the response, does not count (only depths that contribute values count), with an explicit `source=` there is no ownership step (all of that dataset's values in the window count), and the count spans all datasets in the response. " +
               'Only the levels the loader kept are served: per valid time and grid the shallowest complete level, so a deeper level at a time where a ' +
@@ -939,10 +976,69 @@ const s100OpenApi = {
             description: 'grid: dataCodingFormat 2; stations: dataCodingFormat 1.',
           },
         ],
-        responses: S100_FILE_RESPONSES(
-          'S-111',
-          'Bad bbox, time, step, source, layout, res or depth; or the box and window mix current depths and no `depth` selects one (more than one depth contributes values after ownership).',
-        ),
+        responses: {
+          '200': {
+            description:
+              'An S-111 HDF5 file (IHO S-100 Part 10c). HEAD answers the same status and headers without a body and without `Content-Length`.',
+            headers: {
+              ETag: {
+                description:
+                  'WEAK ETag `W/"s111-<hex>"`. HDF5 stamps its object headers with 1-second times, so two generations of identical data are not byte-identical: ' +
+                  'a strong ETag would be wrong, a weak one says "the same data". It covers the loaded data of every dataset that can claim in the box (merged) or of the selected dataset ' +
+                  '(ids, manifest versions, the size and mtime of the files as the loader read them), the source priority, the station reach, the plugin and writer (`@dirkwa/s-100`) versions ' +
+                  'and the normalised query. Changes right after a download, delete or priority change. `If-None-Match` is compared weakly (a list, `*` and a missing `W/` all work).',
+                schema: { type: 'string' },
+              },
+              'Content-Disposition': {
+                description:
+                  '`attachment; filename="S111_tidal-currents_<grid|stations>_<depth>_<source>_<hash>.h5"`. The name is DISTINCT per layout, depth, source, box, res / step and an EXPLICIT window, ' +
+                  'so the files of one /coverage `files[]` split never share a name (the charts provider keys datasets by file name). ' +
+                  'A defaulted `start` or `end` is left out of the name, so it stays the same from hour to hour and the provider replaces the dataset. ' +
+                  'The in-process answer carries the same name as `fileName`.',
+                schema: { type: 'string' },
+              },
+              'Content-Type': { description: '`application/x-hdf5`.', schema: { type: 'string' } },
+              'Content-Length': { description: 'Bytes of the file (GET only).', schema: { type: 'integer' } },
+              'Cache-Control': {
+                description:
+                  '`no-cache, no-transform`: revalidate with the ETag; `no-transform` keeps compression middleware off the HDF5 body (also on 304 and HEAD).',
+                schema: { type: 'string' },
+              },
+            },
+            content: { 'application/x-hdf5': { schema: { type: 'string', format: 'binary' } } },
+          },
+          '304': {
+            description:
+              'If-None-Match matched the ETag (weak comparison); no body, nothing generated. Carries ETag and Cache-Control. `If-None-Match: *` (only as the whole field value; `*` inside a list never matches) answers 304 whenever an answer could exist: a plan-only pre-check (no sampling, nothing written) runs first, so an empty plan is a 404 and an over-budget request skips the shortcut and ends in the normal 413. Emptiness that depends on cell ownership is only found by sampling, so such a request can still get the 304 (or HEAD 200).',
+          },
+          '400': S100_ERROR_RESPONSE(
+            'Bad or repeated bbox, start, end, step, res, depth, source or layout; `step` with layout=grid, `res` or `depth` with layout=stations; or the box and window mix current depths and no `depth` selects one (more than one depth contributes values after ownership).',
+          ),
+          '404': S100_ERROR_RESPONSE(
+            'A valid request that holds no values: the box and window have no data of the requested layout (e.g. land only), or the selected source has no data there. Nothing is generated; widen the box or window, or pick another source.',
+          ),
+          '413': {
+            description:
+              'More values (nodes x steps) than the budget, or more than the step cap in one instance. Nothing was sampled. `suggestion` says what would fit and is only offered when a probe found a value in it; `bound` is the same keys where the request fits the budget but the retry was not verified as usable (it would hold no values, or mix depths).',
+            content: { 'application/json': { schema: { $ref: '#/components/schemas/BudgetError' } } },
+          },
+          '500': S100_ERROR_RESPONSE(
+            'The file could not be produced. Fixed message `s111 unavailable`: no internal detail (the cause is logged).',
+          ),
+          '501': S100_ERROR_RESPONSE(
+            'The S-100 writer (optional dependency @dirkwa/s-100) is missing or unusable, or Node is older than 22.18.',
+          ),
+          '503': {
+            description:
+              'The plugin is stopped, no current data is loaded, or the generation queue is full (one generation runs, 4 wait, and at most 32 requests share one entry): then `Retry-After` and `retryAfterSec` say when to retry.',
+            headers: { 'Retry-After': { description: 'Seconds (queue full only).', schema: { type: 'integer' } } },
+            content: {
+              'application/json': {
+                schema: { anyOf: [{ $ref: '#/components/schemas/Error' }, { $ref: '#/components/schemas/QueueFullError' }] },
+              },
+            },
+          },
+        },
       },
     },
     '/s104': {
@@ -980,7 +1076,7 @@ const s100OpenApi = {
       },
       BudgetError: {
         type: 'object',
-        description: 'DRAFT body of a 413 (S100BudgetError): what would fit.',
+        description: 'Body of a 413 (S100BudgetError): what would fit.',
         required: ['error', 'values', 'budget', 'suggestion'],
         properties: {
           error: { type: 'string' },
@@ -1006,6 +1102,26 @@ const s100OpenApi = {
               },
             },
           },
+          bound: {
+            type: 'object',
+            description:
+              'Optional, the same keys as `suggestion` (`res`, `end`, `step`): the request does not fit the budget, a retry with these values would fit it, but a probe did not verify it as a usable retry: ' +
+              'it would answer 404 (no values, e.g. only land), 400 (mixed depths without a `depth`) or 413 (still refused). `suggestion` is only offered when a probe found a value. Absent keys: nothing smaller of that kind fits.',
+            properties: {
+              res: { type: 'integer' },
+              end: { type: 'string', format: 'date-time' },
+              step: { type: 'string', description: 'ISO 8601 duration.' },
+            },
+          },
+        },
+      },
+      QueueFullError: {
+        type: 'object',
+        description: 'Body of the 503 when the generation queue is full (also `Retry-After` header).',
+        required: ['error', 'retryAfterSec'],
+        properties: {
+          error: { type: 'string' },
+          retryAfterSec: { type: 'integer', description: 'Seconds to wait before retrying.' },
         },
       },
       CoverageBbox: {
@@ -1192,7 +1308,7 @@ const s100OpenApi = {
   },
 };
 
-/** The component schemas `/coverage` references (transitively), as an independent copy. */
+/** The component schemas `/coverage` and `/s111` reference (transitively), as an independent copy. */
 function coverageComponents(): { schemas: Record<string, unknown> } {
   const all = s100OpenApi.components.schemas as Record<string, unknown>;
   const out: Record<string, unknown> = {};
@@ -1211,6 +1327,7 @@ function coverageComponents(): { schemas: Record<string, unknown> } {
     }
   };
   visit(s100OpenApi.paths['/coverage']);
+  visit(s100OpenApi.paths['/s111']);
   return { schemas: out };
 }
 
@@ -1223,10 +1340,10 @@ const openApiSpec = {
       'Tidal current predictions from OpenCPN/XTide harmonic files (station-based), GRIB2 ' +
       'current fields (gridded, positional), and UTCEF datasets (station-based 2D harmonic ' +
       'currents). Legacy station samples: signed speed along the flood/ebb axis (+ = flood). ' +
-      'UTCEF and GRIB samples: speed is a magnitude. /coverage is the S-100 part (plugin router only); ' +
-      '/s111 and /s104 are not mounted yet and are drafted in docs/s100-openapi.json.',
+      'UTCEF and GRIB samples: speed is a magnitude. /coverage and /s111 are the S-100 part (plugin router only); ' +
+      '/s104 is not mounted yet and is drafted in docs/s100-openapi.json.',
   },
-  // Only what is mounted: /coverage and the schemas it references (copies, not shared with the standalone S-100 document).
+  // Only what is mounted: /coverage, /s111 and the schemas they reference (copies, not shared with the standalone S-100 document).
   components: coverageComponents(),
   paths: {
     '/': { get: { summary: 'Dataset summary (harmonics + GRIB + UTCEF sources)', responses: { '200': { description: 'OK' } } } },
@@ -1451,6 +1568,7 @@ const openApiSpec = {
       },
     },
     '/coverage': structuredClone(s100OpenApi.paths['/coverage']),
+    '/s111': structuredClone(s100OpenApi.paths['/s111']),
   },
 };
 
