@@ -327,11 +327,50 @@ Order: OpenAPI and the in-process contract first, then `/coverage`, then
      u/v only, so water level gets its own small loader, and
      `loadGribDir` skips files that hold only category 3 fields instead
      of warning "no ocean-current fields" for each.
-   - **Datum from the data, not the catalog.** The vertical datum comes
-     from the downloaded files (GRIB metadata or a sidecar shipped in the
-     download), never from `catalog-cache.json` alone, which an orphan or
-     an offline install lacks. No datum → the source is listed in
-     `/coverage` as `datum: unknown` and refused by `/s104`.
+   - **Datum from the data, not the catalog (8b).** Each water-level FILE
+     has its own datum: the manifest install that lists it
+     (`verticalDatum` / `datumMethod`, recorded when the install is
+     written), else the `_wl_<tag>` of its file name (router-data rule R1;
+     downloads put the tag in the name, so a file works offline and
+     without the manifest). Neither, an unknown tag, or the two
+     disagreeing = unknown: the source is listed in `/coverage` with its
+     reason and refused by `/s104`, never defaulted. Installs made before
+     8b carry neither (no tag in the name, no datum in the manifest) and
+     are not backfilled from the catalog: they resolve as unknown until the
+     auto-update re-downloads them.
+   - **Separation grids.** A file the datum rule does not accept
+     directly (`model_native`) is served through a grid of
+     `waterlevel/datum/` when one exists with `from_datum` = the file's
+     datum, the same region (when both are known) and the IDENTICAL grid
+     (first point, increments, Ni, Nj): `level_to = level_from + separation`,
+     NaN on either side stays NaN. A grid of another geometry is refused,
+     never applied, and the reason is reported. A grid's metadata comes from
+     its manifest install (`regionId`, `fromDatum`, `toDatum`,
+     `datumMethod`), else its name (`<region>_sep_<from>_<to>_<hash>.grb2`,
+     which has no method, so a hand-dropped grid is not applied). Published
+     `model_native` grids already include the model mean dynamic topography
+     step, so model_native + grid gives `lat`. Several usable grids for one
+     target datum: the one in the install's `datumDeps`, else the
+     lexically last name; chart datum is preferred over MSL. Each grid is
+     parsed once per load and shared by every file that uses it. Nothing
+     under `waterlevel/datum/` is ever read as water level (the grids decode
+     as water-level fields).
+   - **One rule.** `resolveServedDatum` (`waterLevelDatum.ts`) decides
+     eligibility and the served datum for the download planner, the
+     loader and `/coverage`. Series are keyed by grid geometry AND served
+     datum, never mixing datums; `waterLevelGroups` hands 8c the eligible
+     series, one group per S-100 vertical datum.
+   - **Lazy store.** `waterLevelStore.ts` (loaded by `waterLevelHolder.ts`
+     on the first S-100 request that asks for water level, only when
+     `<dataDir>/waterlevel` exists; not gated on `includeWaterLevel`),
+     invalidated by `onDataChanged`. Levels are held as `Float32Array`
+     (S-104 precision is 0.01 m), converted once at load.
+   - **`/coverage`.** Keeps `datum` / `datumMethod` (the file's own) and adds
+     `servedDatum`, `via` (toDatum and grid file), and `datumValidated`,
+     always `false` until the tide-gauge validation of router-data#56.
+     `s100VerticalDatum`, `s104Eligible` and the S-104 `files[]` groups
+     follow the SERVED datum. `nodesInBox` counts the box's nodes with a value
+     in the first field of the series.
    - One file per datum: `source=merged` groups the instances by datum
      and answers with the highest-priority group; `/coverage` lists the
      others.
@@ -409,7 +448,7 @@ not make their own maps, so the switch is off by default.
   level section shows a Repair button (admin only) on a water level whose grid
   is missing or broken: it refreshes the water-level file, and the finished
   job starts the grid.
-- **Storage.** `waterlevel/<region>/` and `waterlevel/datum/<source>/` (the source id, sanitized, plus a short hash of the full id; a grid recorded under an older layout keeps its path until it is refreshed). The GRIB
+- **Storage.** `waterlevel/<region>/<source>_<region>_<type>_wl_<tag>_<cycle>_f<hhh>.grb2` (the R1 datum tag, 8b) and `waterlevel/datum/<source>/` (the source id, sanitized, plus a short hash of the full id; a grid recorded under an older layout keeps its path until it is refreshed). The GRIB
   loader, its reload signature, the orphan lists and the dataset rank skip
   `waterlevel/`; water-level installs never enter the currents priority
   stack. Separation sources are static and hold one grid per region, so
@@ -452,7 +491,7 @@ numbers refer to "Plugin implementation plan" above.
 | 6   | `/s111` endpoint                 | Joins 4 and 5: `s111` (every file with a distinct `fileName` / `Content-Disposition` filename, #19), weak ETag and `304`, `404`, `413` `bound`, HEAD, one generation at a time, queue of 4, shared results for the same ETag, `503` when full, answer buffer pool (step 4). Implemented.                                                                         | End to end: ETag changes after download, delete or priority change; shared runs; `503`; HTTP and in-process give the same bytes.                                         | 3, 4a, 5                               |
 | 7   | Change events                    | `onChange` and SSE from `onDataChanged`; no work without a listener (step 6).                                                                                                                                                                                                                                                                                    | Events after download, delete, priority change; nothing computed without a listener.                                                                                     | 1, 3                                   |
 | 8a  | Water-level GRIB loader          | Own loader for discipline 10 / category 3; `loadGribDir` skips those files without a warning (step 7).                                                                                                                                                                                                                                                           | Synthetic GRIB tests; current tests unchanged.                                                                                                                           | none                                   |
-| 8b  | Datum from the data              | Vertical datum read from the downloaded files or a sidecar; unknown datum refused (step 7).                                                                                                                                                                                                                                                                      | Fixtures with and without a datum.                                                                                                                                       | 8a, router-data#27/#28                 |
+| 8b  | Datum from the data              | Datum per file from the manifest or the R1 name tag; separation grids applied at load (identical grid only); lazy store; `/coverage` served datum (step 7). Hand-off to 8c: `waterLevelGroups`.                                                                                                                                                                  | Fixtures: conversion, grid mismatch, missing grid, unknown/contradicting datum, shared grid parsed once, `waterlevel/datum/` never a level.                              | 8a, router-data#27/#28                 |
 | 8c  | `/s104` endpoint                 | Reuses 4 to 6; grid only, one datum per file (step 7).                                                                                                                                                                                                                                                                                                           | Mixed datums refused; values equal the water-level source.                                                                                                               | 6, 8b                                  |
 | 8d  | Water-level downloads and UI     | Opt-in `includeWaterLevel` (off); 1.1.0 `grib2-waterlevel`/`grib2-datum-separation` sources; water level queued with its currents region and removed with it; grids reference-counted; stored under `waterlevel/`, never scanned by the currents loader; refreshed by `runAutoUpdateSweep`; webapp toggle, pill, datum badge (see "Water-level downloads (8d)"). | Synthetic 1.1.0 catalog: toggle off adds no job or scan; eligibility matrix; add, delete, ownership, grid reference counts; sweep pick-up; loader ignores `waterlevel/`. | 8a; eligible data after router-data#28 |
 
