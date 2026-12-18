@@ -22,8 +22,8 @@ import { createGribSource } from '../dist/gribcurrents.js';
 import { LevelSeries, WaterLevelData, levelSeriesInRange, waterLevelSeriesSample } from '../dist/gribwaterlevel.js';
 import { WATER_LEVEL_DATUM_VALIDATED, waterLevelSourceEtag, waterLevelSourcesOf } from '../dist/s100Coverage.js';
 import { generationStats } from '../dist/s100Generation.js';
-import { S100BudgetError, S100NoDataError } from '../dist/s100Sample.js';
-import { levelCellMask, levelClaimedByHigher, sampleS104Grid, type S104SampleRequest } from '../dist/s100SampleLevel.js';
+import { S100BudgetError, S100NoDataError, columnRuns, rowIndexes } from '../dist/s100Sample.js';
+import { levelCellMask, levelClaimedByHigher, levelWindowSlots, sampleS104Grid, type S104SampleRequest } from '../dist/s100SampleLevel.js';
 import { parseS104Query, s104Contributing, s104Etag, s104FileName } from '../dist/s100S104.js';
 import { NO_WATER_LEVEL_DATA, runS104 } from '../dist/s100S104Route.js';
 import { s111Stats } from '../dist/s100S111Route.js';
@@ -541,7 +541,19 @@ test('ownership parity: the cell-mask sampler gives the same owners as the naive
     const g = series.grid;
     const slots = series.slots;
     if (!inst) {
-      // Dropped: nothing may be owned and valued in the box.
+      // Dropped: for every planned node and window slot the series' own value is NaN or a higher series claims it.
+      const slotIdx = levelWindowSlots(series, T0, T0 + 7 * HOUR);
+      const bx = box(BOX);
+      for (const j of rowIndexes(g, bx, 1))
+        for (const run of columnRuns(g, bx, 1))
+          for (const cell of run)
+            for (const si of slotIdx) {
+              const own = slots[si].values[j * g.ni + cell.k];
+              assert.ok(
+                Number.isNaN(own) || levelClaimedByHigher(higher, g.lat0 + j * g.dj, cell.lon, slots[si].time),
+                `${data.seriesIds.get(series)} was dropped but owns node ${j},${cell.k} at slot ${si}`,
+              );
+            }
       continue;
     }
     inst.times.forEach((t, ti) => {
@@ -760,6 +772,75 @@ test('the job recomputes after a reload: the answer carries the new ETag', async
   second.reader.destroy();
   assert.notEqual(second.etag, first.etag);
   assert.equal(second.fileName, first.fileName, 'the name does not follow the data');
+});
+
+test('a queued job recomputes after a reload: the in-queue answer carries the NEW ETag and equals a fresh computation', async () => {
+  await useWriter('stub');
+  // 7 hourly times: the stub writer hangs on the first job (6 h window = 7 times) until it is aborted.
+  const dir = dataDirOf({ 'A_wl_lat.grb2': levels([0, 1, 2, 3, 4, 5, 6], 1) });
+  const state = stateOf(dir);
+  const wl = path.join(dir, 'waterlevel', 'A_wl_lat.grb2');
+  const reached = generationStats().reachedQueue;
+  const ac = new AbortController();
+  const stalled = run(state, q(6), { signal: ac.signal }).catch((e) => e);
+  await until(() => generationStats().reachedQueue === reached + 1 && generationStats().queue.running, 'the first job runs');
+  const second = run(state, q(2));
+  await until(() => generationStats().queue.waiting === 1, 'the second request waits in the queue');
+  // The ETag the second request queued under = the one of the data as loaded now.
+  const req = parseS104Query(toQuery(q(2)), T0) as any;
+  const before = load(dir);
+  const queued = s104Etag(before, req, s104Contributing(before, req) as any);
+  fs.writeFileSync(wl, encodeGrib2File(levels([0, 1, 2, 3, 4, 5, 6], 2)));
+  fs.utimesSync(wl, new Date(Date.now() + 9000), new Date(Date.now() + 9000));
+  state.waterLevel!.invalidate();
+  ac.abort();
+  assert.ok((await stalled) instanceof Error, 'the stalled request was aborted');
+  const out = await second;
+  assert.equal(out.kind, 'file');
+  if (out.kind !== 'file') return;
+  out.reader.destroy();
+  const after = load(dir);
+  const fresh = s104Etag(after, req, s104Contributing(after, req) as any);
+  assert.notEqual(out.etag, queued, 'not the ETag computed at queue time');
+  assert.equal(out.etag, fresh, 'the fresh computation');
+  await until(idle, 'the queue is idle');
+});
+
+test('contributors: a series ranked after the last valued one does not change the ETag; a higher series with only a slack-covered slot does', async () => {
+  const files = (aValue: number, cValue: number): Record<string, EncodeField[]> => ({
+    // Rank = finest grid first: A, B, C. A has ONE slot, at 3 h: outside the 0..2 h window, but its single-slot slack covers it.
+    'A_wl_lat.grb2': levels([3], aValue, { n: 9, d: 0.05, la1: 52.9, lo1: 4.9 }),
+    'B_wl_lat.grb2': levels([0, 1, 2], 2, { n: 5, d: 0.1 }),
+    'C_wl_lat.grb2': levels([0, 1, 2], cValue, { n: 4, d: 0.2, la1: 52.8, lo1: 4.8 }),
+  });
+  const mk = (a: number, c: number): { data: WaterLevelData; etag: string; ids: string[] } => {
+    const data = load(dataDirOf(files(a, c)));
+    const req = parseS104Query(toQuery(q(2)), T0) as any;
+    const cs = s104Contributing(data, req) as any;
+    return { data, etag: s104Etag(data, req, cs), ids: cs.series.map((s: LevelSeries) => data.seriesIds.get(s)) };
+  };
+  const base = mk(1, NaN); // C is all land: never valued
+  assert.deepEqual(base.ids, ['wl:A_wl_lat.grb2', 'wl:B_wl_lat.grb2']);
+  // Same files except C's content (mtime/size differ through the encoded values): C ranks after the last valued series.
+  const dirC = dataDirOf(files(1, NaN));
+  const d1 = load(dirC);
+  const req = parseS104Query(toQuery(q(2)), T0) as any;
+  const e1 = s104Etag(d1, req, s104Contributing(d1, req) as any);
+  const wlC = path.join(dirC, 'waterlevel', 'C_wl_lat.grb2');
+  fs.writeFileSync(wlC, encodeGrib2File(levels([0, 1, 2, 3], NaN, { n: 4, d: 0.2, la1: 52.8, lo1: 4.8 })));
+  fs.utimesSync(wlC, new Date(Date.now() + 9000), new Date(Date.now() + 9000));
+  const d2 = load(dirC);
+  assert.notEqual(d2.fileSigs.get('C_wl_lat.grb2'), d1.fileSigs.get('C_wl_lat.grb2'), 'the premise: C changed on disk');
+  assert.equal(s104Etag(d2, req, s104Contributing(d2, req) as any), e1, 'C is no contributor: its file does not matter');
+  // A shadows B inside its slack, so a change of A changes the file.
+  const dirA = dataDirOf(files(1, NaN));
+  const a1 = load(dirA);
+  const ea1 = s104Etag(a1, req, s104Contributing(a1, req) as any);
+  const wlA = path.join(dirA, 'waterlevel', 'A_wl_lat.grb2');
+  fs.writeFileSync(wlA, encodeGrib2File(levels([3], 5, { n: 9, d: 0.05, la1: 52.9, lo1: 4.9 })));
+  fs.utimesSync(wlA, new Date(Date.now() + 9000), new Date(Date.now() + 9000));
+  const a2 = load(dirA);
+  assert.notEqual(s104Etag(a2, req, s104Contributing(a2, req) as any), ea1, 'A contributes: its file changes the ETag');
 });
 
 // ── Writer ──
