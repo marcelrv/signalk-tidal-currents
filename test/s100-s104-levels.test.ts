@@ -34,14 +34,23 @@ interface LevelOpts {
   d?: number;
   la1?: number;
   lo1?: number;
+  /** GRIB reference time (default T0) and its significance (default 1, start of forecast). */
+  refTime?: number;
+  refSignificance?: number;
 }
 /** One water-level field (discipline 10, category 3, parameter 1) per forecast hour on an n x n grid, `value` uniform or per node (NaN = land). */
 function levels(hours: number[], value: number | number[] | ((h: number) => number | number[]), o: LevelOpts = {}): EncodeField[] {
   const n = o.n ?? 5;
   return hours.map((h) => {
     const v = typeof value === 'function' ? value(h) : value;
-    const f = fld(1, 0, o.la1 ?? 52.9, o.lo1 ?? 4.9, o.d ?? 0.1, n, h);
-    return { ...f, category: 3, decScale: 3, values: Array.isArray(v) ? v : new Array(n * n).fill(v) };
+    const f = fld(1, 0, o.la1 ?? 52.9, o.lo1 ?? 4.9, o.d ?? 0.1, n, h, o.refTime ?? T0);
+    return {
+      ...f,
+      category: 3,
+      decScale: 3,
+      values: Array.isArray(v) ? v : new Array(n * n).fill(v),
+      ...(o.refSignificance !== undefined ? { refSignificance: o.refSignificance } : {}),
+    };
   });
 }
 
@@ -94,7 +103,7 @@ function mixedDir(): string {
 test('capabilities: present, deep-frozen, and the handle stays apiVersion 1', () => {
   const api = apiOf(stateOf(null));
   assert.equal(api.apiVersion, 1);
-  assert.deepEqual(api.capabilities, { s104Levels: { opts: ['verticalDatum', 'signal'], fields: ['node', 'via', 'etag'] } });
+  assert.deepEqual(api.capabilities, { s104Levels: { opts: ['verticalDatum', 'signal'], fields: ['node', 'via', 'etag', 'issued'] } });
   assert.ok(Object.isFrozen(api.capabilities));
   assert.ok(Object.isFrozen(api.capabilities.s104Levels));
   assert.ok(Object.isFrozen(api.capabilities.s104Levels.opts));
@@ -194,9 +203,10 @@ test('order, count, `at` echo, node, ISO times, rounding and the source descript
     servedDatum: 'lat',
     datumValidated: false,
     etag: src.etag,
+    issued: T(0), // the GRIB reference time (the model run), not the file time
   });
   const mtime = Math.floor(waterLevelSeriesMtime(data, data.series[0])!);
-  // isoOf: whole milliseconds, never a trailing '.000Z'.
+  // isoUtc: whole milliseconds, never a trailing '.000Z'.
   assert.equal(r.issued, mtime % 1000 === 0 ? new Date(mtime).toISOString().replace('.000Z', 'Z') : new Date(mtime).toISOString());
   assert.doesNotMatch(r.issued!, /\.000Z$/);
 });
@@ -725,4 +735,90 @@ test('an over-long point list is refused by its length at the call, even when th
   const e = await rejects(p);
   assert.equal(e.status, 400);
   assert.match((e.body as any).error, /got 401/);
+});
+
+// ── Issue time per source (#42) ──
+
+test('sources[].issued is the GRIB reference time (the model run), not the file time; a copied file keeps it', async () => {
+  const run = T0 - 6 * HOUR;
+  const dir = dataDirOf({ 'A_wl_lat.grb2': levels([6, 7, 8], 1, { refTime: run }) }); // valid T0..T0+2h
+  const file = path.join(dir, 'waterlevel', 'A_wl_lat.grb2');
+  const old = new Date(Date.UTC(2001, 0, 1));
+  fs.utimesSync(file, old, old); // a file time far from the run
+  const r = await apiOf(stateOf(dir)).s104Levels([IN_BOX], T(0), T(2));
+  assert.equal(r.sources[0].issued, iso(run));
+  assert.equal(r.issued, iso(old.getTime()), 'the top-level issued stays the newest file time');
+
+  // The same file copied elsewhere (file time now): the model run does not move.
+  const copy = dataDirOf({});
+  fs.mkdirSync(path.join(copy, 'waterlevel'), { recursive: true });
+  fs.copyFileSync(file, path.join(copy, 'waterlevel', 'A_wl_lat.grb2'));
+  const c = await apiOf(stateOf(copy)).s104Levels([IN_BOX], T(0), T(2));
+  assert.equal(c.sources[0].issued, iso(run));
+  assert.ok(Date.parse(c.issued!) > Date.parse(r.issued!) + 365 * 24 * HOUR, 'the file time moved, the run did not');
+  assert.equal(c.points[0].heights.length, 3);
+  // /coverage gives the same run per source.
+  const [cov] = waterLevelSourcesOf(load(copy), parseBboxWrap('4,52,6,54') as never);
+  assert.equal(cov.issued, iso(run));
+});
+
+test('significance 255 (run unknown): no issued on that source; another source keeps its own', async () => {
+  const far: [number, number] = [5.12, 55.13];
+  const dir = dataDirOf({
+    'A_wl_lat.grb2': levels([0, 1], 1, { refSignificance: 255 }),
+    'D_wl_lat.grb2': levels([0, 1], 2, { la1: 54.9, refTime: T0 - HOUR, refSignificance: 0 }), // 0 = analysis: a run too
+  });
+  const r = await apiOf(stateOf(dir)).s104Levels([IN_BOX, far], T(0), T(1));
+  assert.deepEqual(
+    r.points.map((p) => p.source),
+    ['wl:A_wl_lat.grb2', 'wl:D_wl_lat.grb2'],
+  );
+  const by = new Map(r.sources.map((s) => [s.id, s]));
+  assert.equal('issued' in by.get('wl:A_wl_lat.grb2')!, false, 'unknown: left out, not null and not the file time');
+  assert.equal(by.get('wl:D_wl_lat.grb2')!.issued, iso(T0 - HOUR));
+  assert.equal(by.get('wl:A_wl_lat.grb2')!.dataDynamicity, 5, 'still a forecast, with an unknown run time');
+  assert.notEqual(r.issued, null, 'the top-level file time is still there');
+  const cov = new Map(waterLevelSourcesOf(load(dir), parseBboxWrap('4,52,6,56') as never).map((s) => [s.id, s]));
+  assert.equal('issued' in cov.get('wl:A_wl_lat.grb2')!, false);
+  assert.equal(cov.get('wl:D_wl_lat.grb2')!.issued, iso(T0 - HOUR));
+});
+
+test('two runs on one grid: issued is the oldest run among the steps the answer uses', async () => {
+  const dir = dataDirOf({
+    'old_wl_lat.grb2': levels([6, 7, 8, 9], 1, { refTime: T0 - 6 * HOUR }), // valid T0..T0+3h
+    'new_wl_lat.grb2': levels([2, 3], 2, { refTime: T0 }), // newer run wins T0+2h, T0+3h
+  });
+  const api = apiOf(stateOf(dir));
+  const late = await api.s104Levels([IN_BOX], T(2), T(3));
+  assert.deepEqual(late.points[0].times, [T(2), T(3)]);
+  assert.equal(late.sources[0].issued, T(0), 'only the newer run answers');
+  const all = await api.s104Levels([IN_BOX], T(0), T(3));
+  assert.deepEqual(all.points[0].heights, [1, 1, 2, 2]);
+  assert.equal(all.sources[0].issued, iso(T0 - 6 * HOUR), 'a mix is as old as its oldest part');
+  // /coverage takes every step of the series, so it can be older than a late window's answer (by design).
+  assert.equal(waterLevelSourcesOf(load(dir), parseBboxWrap('4,52,6,54') as never)[0].issued, iso(T0 - 6 * HOUR));
+  assert.notEqual(all.etag, late.etag);
+});
+
+test('steps without a height (NaN) do not count toward issued', async () => {
+  const dir = dataDirOf({
+    'old_wl_lat.grb2': levels([6, 7], NaN, { refTime: T0 - 6 * HOUR }), // T0, T0+1h: no value anywhere
+    'new_wl_lat.grb2': levels([2, 3], 2, { refTime: T0 }),
+  });
+  const r = await apiOf(stateOf(dir)).s104Levels([IN_BOX], T(0), T(3));
+  assert.deepEqual(r.points[0].heights, [null, null, 2, 2]);
+  assert.equal(r.sources[0].issued, T(0), 'the old run gives no height, so it is not the source of the answer');
+});
+
+test('a known run mixed with an unknown one: issued is left out, never the known (newer) run alone', async () => {
+  const dir = dataDirOf({
+    'old_wl_lat.grb2': levels([6, 7], 1, { refTime: T0 - 6 * HOUR, refSignificance: 255 }), // T0, T0+1h: run unknown
+    'new_wl_lat.grb2': levels([2, 3], 2, { refTime: T0 }),
+  });
+  const api = apiOf(stateOf(dir));
+  const all = await api.s104Levels([IN_BOX], T(0), T(3));
+  assert.deepEqual(all.points[0].heights, [1, 1, 2, 2]);
+  assert.equal('issued' in all.sources[0], false);
+  const late = await api.s104Levels([IN_BOX], T(2), T(3));
+  assert.equal(late.sources[0].issued, T(0), 'only known runs answer');
 });

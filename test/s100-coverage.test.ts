@@ -2374,3 +2374,23 @@ test("plugin: a manifest edit that changes an install's file list drops its vers
     plugin.stop();
   }
 });
+
+test('coverage: a water-level issued passes through; absent stays absent; the OpenAPI documents it', () => {
+  const state = stateOf({ grib: { 'a.grb2': A() }, stack: stackOf('a') });
+  const c = buildCoverage(state, box(W), {
+    quantity: 'waterLevel',
+    waterLevelSources: [
+      { ...wl('wl-run', 'lat', 'official_grid'), issued: '2026-12-19T06:00:00Z' },
+      wl('wl-unknown', 'lat', 'official_grid'),
+    ],
+  });
+  const by = new Map(c.sources.map((s) => [s.id, s]));
+  assert.equal(by.get('wl-run')!.issued, '2026-12-19T06:00:00Z');
+  assert.equal('issued' in by.get('wl-unknown')!, false);
+  const prop = (s100OpenApi.components.schemas as any).CoverageSource.properties;
+  assert.equal(prop.issued.format, 'date-time');
+  assert.ok(!(s100OpenApi.components.schemas as any).CoverageSource.required.includes('issued'), 'optional');
+  assert.match(prop.issued.description, /dataDynamicity/);
+  assert.match(prop.issued.description, /5 without `issued` = a forecast whose run time is unknown/);
+  assert.match(prop.lastUpdated.description, /not the model run/);
+});

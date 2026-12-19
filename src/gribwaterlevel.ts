@@ -56,6 +56,11 @@ export interface LevelSlot {
   datum: LevelDatum;
   /** Model cycle (analysis/reference time) the field belongs to, ms epoch. */
   refTime: number;
+  /**
+   * The model run of the values, ms epoch: `refTime` when the file says it is one (significance of reference time 0
+   * analysis or 1 start of forecast), else null (unknown, e.g. 255). Never the file time.
+   */
+  run: number | null;
   /** Id of the manifest install that lists `file`, when there is one. */
   installId?: string;
   /** Load-time only, on a slot whose values were dropped: 1 where the field had a value. Folded into `valuedMask` (of the slots that survive the per-time dedup) by `buildLevelSeries`. */
@@ -118,6 +123,12 @@ interface RawLevel {
   grid: Grib2Grid;
   values: Float64Array;
   refTime: number;
+  run: number | null;
+}
+
+/** The reference time when it is the model run (significance 0 analysis or 1 start of forecast), else null. */
+export function runOfField(f: Pick<Grib2Field, 'refTime' | 'refTimeSignificance'>): number | null {
+  return f.refTimeSignificance === 0 || f.refTimeSignificance === 1 ? f.refTime : null;
 }
 
 /** Water-level fields of one decoded file (fields of other kinds are ignored; the surface only, see isUsableWaterLevelField). */
@@ -127,7 +138,7 @@ function rawLevels(fields: Grib2Field[]): RawLevel[] {
     if (!isUsableWaterLevelField(f)) continue;
     // Within one file, the same (time, grid, cycle) twice: the later message wins.
     const i = byKey.findIndex((s) => s.time === f.validTime && s.refTime === f.refTime && sameGrid(s.grid, f.grid));
-    const slot: RawLevel = { time: f.validTime, grid: f.grid, values: f.values, refTime: f.refTime };
+    const slot: RawLevel = { time: f.validTime, grid: f.grid, values: f.values, refTime: f.refTime, run: runOfField(f) };
     if (i >= 0) byKey[i] = slot;
     else byKey.push(slot);
   }
@@ -512,7 +523,17 @@ export function loadWaterLevelDir(dir: string, opts: LoadWaterLevelOptions = {})
           values = new Float32Array(r.values.length);
           for (let k = 0; k < values.length; k++) values[k] = r.values[k] + g.sep[k]; // NaN on either side stays NaN
         } else values = new Float32Array(r.values);
-        slots.push({ time: r.time, grid: r.grid, values, file: name, datum: g.datum, refTime: r.refTime, installId: install?.id, valued });
+        slots.push({
+          time: r.time,
+          grid: r.grid,
+          values,
+          file: name,
+          datum: g.datum,
+          refTime: r.refTime,
+          run: r.run,
+          installId: install?.id,
+          valued,
+        });
       }
       files.push(name);
     } catch (e) {

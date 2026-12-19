@@ -1025,7 +1025,13 @@
           "lastUpdated": {
             "type": "string",
             "format": "date-time",
-            "nullable": true
+            "nullable": true,
+            "description": "Newest file modification time of the entry. A file time, not the model run: see `issued`."
+          },
+          "issued": {
+            "type": "string",
+            "format": "date-time",
+            "description": "Water level: the model run of the data, from the GRIB2 section 1 reference time when its significance is 0 (analysis) or 1 (start of forecast); the oldest run when the steps come from several. Read from the data, so a copied file keeps it. Absent when unknown. Read it with `dataDynamicity`: 2 = astronomical prediction; 5 without `issued` = a forecast whose run time is unknown."
           },
           "etag": {
             "type": "string",

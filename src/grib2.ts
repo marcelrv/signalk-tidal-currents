@@ -43,6 +43,8 @@ export interface Grib2Field {
   discipline: number;
   centre: number;
   refTime: number; // ms epoch
+  /** Section 1 octet 12, significance of reference time (code table 1.2): 0 analysis, 1 start of forecast, 255 missing. */
+  refTimeSignificance: number;
   productTemplate: number;
   paramCategory: number;
   paramNumber: number;
@@ -510,6 +512,7 @@ function parseMessage(msg: Uint8Array, discipline: number, fields: Grib2Field[],
   let off = 16;
   let centre = 0;
   let refTime = 0;
+  let refTimeSignificance = 255;
   let grid: { grid: Grib2Grid; scan: number } | null = null;
   let gridError: string | null = null;
   let product: ProductInfo | null = null;
@@ -531,6 +534,7 @@ function parseMessage(msg: Uint8Array, discipline: number, fields: Grib2Field[],
     switch (num) {
       case 1:
         centre = u16(sec, 5);
+        refTimeSignificance = sec[11];
         refTime = Date.UTC(u16(sec, 12), sec[14] - 1, sec[15], sec[16], sec[17], sec[18]);
         break;
       case 2:
@@ -585,6 +589,7 @@ function parseMessage(msg: Uint8Array, discipline: number, fields: Grib2Field[],
           discipline,
           centre,
           refTime,
+          refTimeSignificance,
           productTemplate: product.template,
           paramCategory: product.paramCategory,
           paramNumber: product.paramNumber,

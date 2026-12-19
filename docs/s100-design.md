@@ -182,7 +182,8 @@ Order: OpenAPI and the in-process contract first, then `/coverage`, then
    `dataCodingFormat` it would be served in (2 grid, 1 stations), extent,
    native resolution (GRIB cell size; UTCEF `metadata.grid` from
    router-data#29 when present), time range and steps, vertical datum
-   (water level), `lastUpdated`, `etag`. Built from `orderedLayers` /
+   (water level), `lastUpdated`, `issued` (water level: the model run, #42),
+   `etag`. Built from `orderedLayers` /
    `createResolveCtx(…, {bbox})`, so it reflects the priority settings and
    reads only metadata (no sampling).
 4. **`/s111`** (implemented: `src/s100S111Route.ts`, `s100S111.ts`, `s100Queue.ts`,
@@ -512,6 +513,15 @@ queue, no pool, and the work is time-sliced so the event loop keeps running.
 - **ETag.** `s104l-<hex>` over the schema, plugin version, precision, the group
   order, the `/coverage` ETag of every examined series, and the request. No
   `If-None-Match`.
+- **Issue time (#42).** `sources[].issued` is the model run of the heights the
+  answer takes from that source: the GRIB2 section 1 reference time when its
+  significance is 0 (analysis) or 1 (start of forecast), the oldest run when
+  the steps come from several. It is read from the data, never the file time,
+  so a copied file keeps it. Absent when unknown. `dataDynamicity` 2 means an
+  astronomical prediction; 5 without `issued` means a forecast whose run time
+  is unknown (e.g. CMEMS files, significance 255). `/coverage` gives the same
+  field per water-level source (over all its steps). The top-level `issued`
+  stays the newest file time. Announced as `'issued'` in `capabilities`.
 - **Capabilities.** The handle's `capabilities` object (deep-frozen) announces
   additive options and fields; `apiVersion` bumps only on a breaking change.
 

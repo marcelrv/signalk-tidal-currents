@@ -21,8 +21,8 @@ import { normalizeLon } from './bbox.js';
 import { CURRENTS_API_PROVIDER_ID, CurrentsApiError } from './currentsApi.js';
 import type { S104LevelsOptions, S104LevelsPoint, S104LevelsResult, S104LevelsSource } from './currentsS100Api.js';
 import { type Grib2Grid, locateGridCell } from './grib2.js';
-import type { LevelSeries, WaterLevelData, WaterLevelGroup } from './gribwaterlevel.js';
-import { WATER_LEVEL_DATUM_VALIDATED, waterLevelSeriesMtime, waterLevelSourceEtag } from './s100Coverage.js';
+import type { LevelSeries, LevelSlot, WaterLevelData, WaterLevelGroup } from './gribwaterlevel.js';
+import { WATER_LEVEL_DATUM_VALIDATED, isoUtc, waterLevelRunOf, waterLevelSeriesMtime, waterLevelSourceEtag } from './s100Coverage.js';
 import { MAX_EPOCH_MS, S100_DEFAULT_YIELD_MS, abortError } from './s100Sample.js';
 import { levelClaimedByHigher, levelWindowSlots } from './s100SampleLevel.js';
 import { parseTime, s111Versions } from './s100S111.js';
@@ -30,7 +30,7 @@ import { S104_PRECISION } from './s100Types.js';
 import { WATER_LEVEL_DATUMS } from './waterLevelDatum.js';
 
 /** Bump only when the answer logic changes (what is returned for the same data). Part of every ETag. */
-export const S104_LEVELS_SCHEMA = 1;
+export const S104_LEVELS_SCHEMA = 2;
 /** Most points of one call. */
 export const S104_LEVELS_MAX_POINTS = 400;
 /** Most distinct times of one answer (the union over the points). */
@@ -46,9 +46,6 @@ const DECIMALS = Math.max(0, Math.ceil(-Math.log10(S104_PRECISION) - 1e-9));
 
 /** A height as the S-104 file holds it (`steps * precision`, steps rounded as the writer does), as the clean decimal. */
 const roundHeight = (v: number): number => Number((Math.round(v / S104_PRECISION) * S104_PRECISION).toFixed(DECIMALS));
-
-/** ISO 8601 UTC, without milliseconds when they are zero. */
-const isoOf = (ms: number): string => new Date(Math.floor(ms)).toISOString().replace(/\.000Z$/, 'Z');
 
 const bad = (error: string, extra: Record<string, unknown> = {}): CurrentsApiError => new CurrentsApiError(400, { error, ...extra });
 /** The 503 body of every S-100 route. Not imported from s100Generation.ts: that module pulls in the writer, the queue and the pool. */
@@ -162,6 +159,8 @@ interface Served {
   node: Node;
   times: number[];
   heights: (number | null)[];
+  /** The slot of each time (same order). */
+  slots: LevelSlot[];
 }
 
 /** What the answer needs from a run: how a point is served, and a way to take a time slice. */
@@ -199,6 +198,7 @@ async function answerGroup(
       for (const h of group.series.slice(0, s)) if (await env.contributes(h)) higher.push(h);
       const times: number[] = [];
       const heights: (number | null)[] = [];
+      const slots: LevelSlot[] = [];
       let any = false;
       for (const si of slotIdx) {
         await env.turn();
@@ -211,8 +211,9 @@ async function answerGroup(
         }
         times.push(slot.time);
         heights.push(h);
+        slots.push(slot);
       }
-      if (any) hit = { series, node, times, heights };
+      if (any) hit = { series, node, times, heights, slots };
     }
     if (hit) {
       for (const t of hit.times) seen.add(t);
@@ -334,8 +335,17 @@ export async function runS104Levels(
   const used = new Set(sol.served.map((s) => s?.series).filter((s): s is LevelSeries => s !== undefined));
   const ordered = sol.group ? sol.group.series.filter((s) => used.has(s)) : [];
   const ids = data?.seriesIds;
+  // The slots whose height the answer gives, per source: their oldest run is the source's `issued`.
+  const answered = new Map<LevelSeries, LevelSlot[]>();
+  for (const s of sol.served) {
+    if (!s) continue;
+    let list = answered.get(s.series);
+    if (!list) answered.set(s.series, (list = []));
+    for (let i = 0; i < s.slots.length; i++) if (s.heights[i] !== null) list.push(s.slots[i]);
+  }
   const sources: S104LevelsSource[] = ordered.map((s) => {
     const d = s.datum;
+    const run = waterLevelRunOf(answered.get(s) ?? []);
     return {
       id: ids!.get(s)!,
       dataDynamicity: 5,
@@ -344,6 +354,7 @@ export async function runS104Levels(
       ...(d.via ? { via: { toDatum: d.via.toDatum, grid: d.via.grid } } : {}),
       datumValidated: WATER_LEVEL_DATUM_VALIDATED,
       etag: waterLevelSourceEtag(data!, s) ?? '',
+      ...(run !== null ? { issued: isoUtc(run) } : {}),
     };
   });
   let issuedMs: number | null = null;
@@ -355,7 +366,7 @@ export async function runS104Levels(
   const out: S104LevelsPoint[] = sol.served.map((s, i) => {
     const at: [number, number] = [req.points[i][0], req.points[i][1]];
     if (!s) return { at, source: null, times: [], heights: [] };
-    return { at, node: [s.node.lon, s.node.lat], source: ids!.get(s.series)!, times: s.times.map(isoOf), heights: s.heights };
+    return { at, node: [s.node.lon, s.node.lat], source: ids!.get(s.series)!, times: s.times.map(isoUtc), heights: s.heights };
   });
 
   const etag = `s104l-${sha(
@@ -372,7 +383,7 @@ export async function runS104Levels(
       req.verticalDatum ?? null,
     ]),
   ).slice(0, 20)}`;
-  return { etag, issued: issuedMs === null ? null : isoOf(issuedMs), sources, points: out };
+  return { etag, issued: issuedMs === null ? null : isoUtc(issuedMs), sources, points: out };
 }
 
 /**
@@ -405,6 +416,6 @@ async function tooManyTimes(
       lo = mid + 1;
     } else hi = mid - 1;
   }
-  if (best !== null) body.suggestion = { end: isoOf(best) };
+  if (best !== null) body.suggestion = { end: isoUtc(best) };
   return new CurrentsApiError(413, body);
 }
