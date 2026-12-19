@@ -752,7 +752,8 @@ test('sources[].issued is the GRIB reference time (the model run), not the file 
   // The same file copied elsewhere (file time now): the model run does not move.
   const copy = dataDirOf({});
   fs.mkdirSync(path.join(copy, 'waterlevel'), { recursive: true });
-  fs.copyFileSync(file, path.join(copy, 'waterlevel', 'A_wl_lat.grb2'));
+  // The bytes written anew (not copyFileSync: Windows keeps the source's file time on a copy).
+  fs.writeFileSync(path.join(copy, 'waterlevel', 'A_wl_lat.grb2'), fs.readFileSync(file));
   const c = await apiOf(stateOf(copy)).s104Levels([IN_BOX], T(0), T(2));
   assert.equal(c.sources[0].issued, iso(run));
   assert.ok(Date.parse(c.issued!) > Date.parse(r.issued!) + 365 * 24 * HOUR, 'the file time moved, the run did not');
