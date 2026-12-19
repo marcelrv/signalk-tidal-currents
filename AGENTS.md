@@ -134,10 +134,11 @@ harmonic currents — see `specs/utcef-specification.md` in `router-data`).
   time; top level hashes the whole body inputs incl. `COVERAGE_SCHEMA`, budget and step cap; no cache, so they
   follow a download, delete or priority change at once; a file replaced outside the manager shows when the loader re-reads it, about every 60 s, and a source ETag may change before the body in that window). The 500 and 503 bodies are fixed messages (causes are
   logged); `HarmonicsData.loadedFiles` records the HARMONIC/IDX pair, so coverage never searches for the harmonic pair; a coverage request may still refresh the dataset rank, which walks the data directory for GRIB/UTCEF files. `nodesInBox` uses `gridNodesInBox` (s100Sample.ts, same row/column
-  selection as the plans) and `ranksIn` (stations). Water level is schema
-  only: `waterLevelEligibility` is the pure rule (datum vocabulary of
-  router-data#45; codes provisional, router-data#29), `buildCoverage` takes
-  optional `waterLevelSources`; nothing supplies them yet. The S-100 OpenAPI
+  selection as the plans) and `ranksIn` (stations). Water level:
+  `waterLevelEligibility` is the pure rule (datum vocabulary of
+  router-data#45; codes provisional, router-data#29); `buildCoverage` takes
+  `waterLevelSources`, which the route builds from the loaded water-level
+  data (`waterLevelSourcesOf`; served datum by `resolveServedDatum`). The S-100 OpenAPI
   document (`/coverage`, `/s111`, `/s104` and `/s100/events` implemented, with Dirk's settled decisions from #19) is the
   exported `s100OpenApi` in `index.ts`; `npm run openapi:dump` writes it to
   `docs/s100-openapi.json` (a test pins them equal). The plugin's served spec (`getOpenApi`) carries `/coverage`, `/s111`, `/s104` and `/s100/events`
