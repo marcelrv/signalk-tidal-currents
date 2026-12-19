@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- UTCEF predictions now use the correct M3, S1 and L2 terms.
+
 ## 0.7.0 — 2026-12-19
 
 ### Added
