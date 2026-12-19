@@ -48,6 +48,12 @@ full. While it is on, each dataset row has an *Auto-download* checkbox so
 you can leave out the ones you don't want re-fetched (e.g. over a metered
 link).
 
+**Water level** (same sheet, off by default): *Include water-level data
+for selected regions* also downloads water levels for the currents regions
+you have installed, where the catalog publishes them, and removes them with
+their region. Other plugins, such as a chart provider, get them as S-104
+files (see [S-100 handle](#s-100-handle-tidalcurrentss100)).
+
 ## Features
 
 - Parses OpenCPN/XTide **ASCII harmonic files** (`HARMONIC` +

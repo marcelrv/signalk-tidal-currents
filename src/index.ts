@@ -826,7 +826,7 @@ const S100_SOURCE_PARAM = (description: string) => ({
 const s100OpenApi = {
   openapi: '3.0.0',
   info: {
-    title: 'Tidal Currents S-100 API (draft)',
+    title: 'Tidal Currents S-100 API',
     version: '0.1.0',
     description:
       'S-111 surface currents and S-104 water level from the Tidal Currents plugin. `/coverage`, `/s111`, `/s104` and the change feed `/s100/events` are implemented ' +
