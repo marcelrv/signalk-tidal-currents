@@ -575,10 +575,11 @@ interface TidalCurrentsS100ApiV1 {
   the file marks it as the run; the oldest run if several), so a copied file
   keeps it. Read it with `dataDynamicity`: 2 is an astronomical prediction; 5
   without `issued` is a forecast whose run time is unknown. The top-level
-  `issued` is the newest file time. `/coverage` gives the same `issued` per
-  water-level source. No water level loaded gives a 200 with every point
-  `source: null`. More than 1000 distinct times is a 413 with
-  a verified `suggestion.end`. `capabilities` on the handle lists optional
+  `issued` is the newest file time. `/coverage` gives `issued` per water-level
+  source over all its steps, so it can be older than the `s104Levels` value,
+  which covers only the steps that give a height. No water level loaded gives
+  a 200 with every point `source: null`. More than 1000 distinct times is a 413
+  with a verified `suggestion.end`. `capabilities` on the handle lists optional
   options and fields (`apiVersion` stays 1 for additions).
 - No cost for users who do not use S-100: the handle is a tiny object created
   with the plugin instance and emitted at start; the S-100 code loads on the

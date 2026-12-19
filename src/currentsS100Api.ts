@@ -112,7 +112,10 @@ export interface CoverageSourceDto {
   /** Grids: nodes inside the box at stride 1 (as the sampler plans them). Stations: stations inside the box. */
   nodesInBox: number;
   version?: { cycle?: string; downloadedAt?: string; sha256?: string };
-  /** Newest file modification time of the entry; a file time, not the model run (see `issued`). */
+  /**
+   * When the data was updated: current sources take the manifest download time, else the newest file modification time;
+   * water-level sources the newest file modification time. Not the model run (see `issued`).
+   */
   lastUpdated: string | null;
   /**
    * Water level only: the model run of the data (ISO 8601 UTC), from the GRIB2 section 1 reference time when its

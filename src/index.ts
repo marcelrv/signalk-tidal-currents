@@ -1408,7 +1408,9 @@ const s100OpenApi = {
             type: 'string',
             format: 'date-time',
             nullable: true,
-            description: 'Newest file modification time of the entry. A file time, not the model run: see `issued`.',
+            description:
+              'When the data was updated: current sources take the manifest download time, else the newest file modification time; ' +
+              'water-level sources the newest file modification time. It is not the model run: see `issued`.',
           },
           issued: {
             type: 'string',
