@@ -19,6 +19,7 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+import { CONSTITUENTS, astronomicalArgs, equilibriumArg, nodeFactors } from '../dist/astro.js';
 import { loadHarmonicsDir } from '../dist/harmonics.js';
 import { currentSampleAt, currentSpeedAt, nearestCurrentStations, predictReference } from '../dist/predict.js';
 
@@ -106,5 +107,24 @@ test('OpenCPN HARMONICS_NO_US real-data integration', { skip: !available && 'dat
       }
     }
     assert.ok(sawFlood && sawEbb, `no full cycle at ${st.name} (flood=${sawFlood} ebb=${sawEbb})`);
+  });
+
+  await t.test('astro.ts matches the Schureman year tables for every constituent and year', () => {
+    // The tables hold V₀ at 1 Jan 00:00 UTC plus u at mid-year, and f at mid-year
+    // (XTide congen, Schureman 1958). This is UTCEF's reference convention (§5.0).
+    const { names, firstYear, numYears, equilibrium, nodeFactor } = data.constituents;
+    const fileName = (c: string): string => (c === 'LAMBDA2' ? 'LDA2' : c);
+    for (const name of Object.keys(CONSTITUENTS)) {
+      const k = names.indexOf(fileName(name));
+      assert.ok(k >= 0, `${name} missing from the file`);
+      for (let y = 0; y < numYears; y++) {
+        const year = firstYear + y;
+        const v0 = equilibriumArg(astronomicalArgs(Date.UTC(year, 0, 1)), name)!;
+        const nf = nodeFactors(astronomicalArgs(Date.UTC(year, 6, 2)), name)!;
+        const d = ((((v0 + nf.u - equilibrium[k][y]) % 360) + 540) % 360) - 180;
+        assert.ok(Math.abs(d) < 0.3, `${name} ${year}: V0+u off by ${d.toFixed(2)}°`);
+        assert.ok(Math.abs(nf.f - nodeFactor[k][y]) < 0.003, `${name} ${year}: f ${nf.f.toFixed(4)} vs ${nodeFactor[k][y]}`);
+      }
+    }
   });
 });
