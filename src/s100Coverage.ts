@@ -55,11 +55,11 @@ import { CtxLayer, ResolveCtx, stationReachKm } from './resolve.js';
 import { S100_DEFAULT_BUDGET, S100_MAX_STEPS, gridHasValueInBox, gridNodesInBox, gridValuedNodesInBox } from './s100Sample.js';
 import { S100_DEFAULT_STEP_MS, ranksIn } from './s100SampleStations.js';
 import { isUnselectableSourceId, legacyHarmonicLabel } from './s100Types.js';
-import type { LevelSeries, WaterLevelData } from './gribwaterlevel.js';
+import type { LevelSeries, LevelSlot, WaterLevelData } from './gribwaterlevel.js';
 import { ServedDatum, resolveServedDatum } from './waterLevelDatum.js';
 
 /** Version of the `/coverage` body shape; part of the top-level ETag so an upgrade that changes the body changes it. */
-export const COVERAGE_SCHEMA = 1;
+export const COVERAGE_SCHEMA = 2;
 
 export type CoverageQuantity = 'current' | 'waterLevel';
 
@@ -89,6 +89,8 @@ export interface WaterLevelSourceInput {
   nodesInBox: number;
   version?: CoverageSourceDto['version'];
   lastUpdated: string | null;
+  /** The model run of the source's data (`waterLevelRunOf`), ISO 8601 UTC; absent when unknown. */
+  issued?: string;
   datum: string | null;
   datumMethod: string | null;
   served?: ServedDatum<string>;
@@ -858,6 +860,23 @@ export function waterLevelSeriesMtime(data: WaterLevelData, series: LevelSeries)
 }
 
 /**
+ * The model run of a water-level source, ms epoch: the oldest `run` of the given slots (e.g. all of a series),
+ * so a mix of runs never looks newer than its oldest part. Null when there is no slot or any slot's run is unknown
+ * (significance of reference time other than 0 or 1). Read from the data, never from the file time.
+ */
+export function waterLevelRunOf(slots: Iterable<Pick<LevelSlot, 'run'>>): number | null {
+  let min: number | null = null;
+  for (const s of slots) {
+    if (s.run === null || !Number.isFinite(s.run)) return null;
+    if (min === null || s.run < min) min = s.run;
+  }
+  return min;
+}
+
+/** ISO 8601 UTC, without milliseconds when they are zero. */
+export const isoUtc = (ms: number): string => new Date(Math.floor(ms)).toISOString().replace(/\.000Z$/, 'Z');
+
+/**
  * The water-level sources of the loaded data that reach the box: one per series (grid geometry x served datum), eligible
  * ones first in the order of `waterLevelGroups` (datum group by group, ranked inside), the others after in loader order.
  * Ids come from `WaterLevelData.seriesIds` (the manifest install id, `wl:<file>` for a
@@ -878,11 +897,13 @@ export function waterLevelSourcesOf(data: WaterLevelData, box: BboxWrap, skipCou
     if (nodes === 0) continue;
     const d = series.datum;
     const mtime = waterLevelSeriesMtime(data, series);
+    const run = waterLevelRunOf(series.slots);
     out.push({
       id: ids.get(series)!,
       ...info,
       nodesInBox: nodes,
       lastUpdated: mtime === null ? null : new Date(mtime).toISOString(),
+      ...(run !== null ? { issued: isoUtc(run) } : {}),
       datum: d.fileDatum,
       datumMethod: d.method,
       served: d,

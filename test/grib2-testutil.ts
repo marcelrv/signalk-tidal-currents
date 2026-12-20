@@ -87,6 +87,8 @@ export interface EncodeField {
   surfaceType?: number; // default 1 (surface)
   surfaceValue?: number;
   decScale?: number; // default 3 (milli-precision)
+  /** Section 1 octet 12, significance of reference time (default 1, start of forecast). */
+  refSignificance?: number;
 }
 
 export function section(num: number, body: (w: ByteWriter) => void): Uint8Array {
@@ -102,10 +104,10 @@ export function section(num: number, body: (w: ByteWriter) => void): Uint8Array 
 }
 
 /** Section 1 (identification) for a given reference time. */
-export function makeSection1(refTime: number): Uint8Array {
+export function makeSection1(refTime: number, refSignificance = 1): Uint8Array {
   const d = new Date(refTime);
   return section(1, (w) => {
-    w.u16(0).u16(0).u8(2).u8(0).u8(1);
+    w.u16(0).u16(0).u8(2).u8(0).u8(refSignificance);
     w.u16(d.getUTCFullYear())
       .u8(d.getUTCMonth() + 1)
       .u8(d.getUTCDate())
@@ -181,7 +183,7 @@ export function encodeGrib2Message(f: EncodeField): Uint8Array {
   const nbits = maxX > 0 ? Math.ceil(Math.log2(maxX + 1)) : 0;
 
   const sections: Uint8Array[] = [
-    makeSection1(f.refTime),
+    makeSection1(f.refTime, f.refSignificance ?? 1),
     makeSection3(f.ni, f.nj, f.la1, f.lo1, f.dLat, f.dLon, scan),
     makeSection4(category, f.param, f.forecastHours, f.surfaceType ?? 1, f.surfaceValue ?? 0),
     // Section 5 — data representation template 5.0

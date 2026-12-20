@@ -51,12 +51,16 @@ export const S100_API_VERSION = 1;
 
 /** What the handle supports beyond the base contract (deep-frozen, one shared object). */
 export interface S100Capabilities {
-  readonly s104Levels: { readonly opts: readonly ['verticalDatum', 'signal']; readonly fields: readonly ['node', 'via', 'etag'] };
+  /** `fields`: optional fields of the answer; `'issued'` = `sources[].issued` (the top-level `issued` is always there). */
+  readonly s104Levels: {
+    readonly opts: readonly ('verticalDatum' | 'signal')[];
+    readonly fields: readonly ('node' | 'via' | 'etag' | 'issued')[];
+  };
 }
 const CAPABILITIES: S100Capabilities = Object.freeze({
   s104Levels: Object.freeze({
     opts: Object.freeze(['verticalDatum', 'signal'] as const),
-    fields: Object.freeze(['node', 'via', 'etag'] as const),
+    fields: Object.freeze(['node', 'via', 'etag', 'issued'] as const),
   }),
 });
 
@@ -108,7 +112,18 @@ export interface CoverageSourceDto {
   /** Grids: nodes inside the box at stride 1 (as the sampler plans them). Stations: stations inside the box. */
   nodesInBox: number;
   version?: { cycle?: string; downloadedAt?: string; sha256?: string };
+  /**
+   * When the data was updated: current sources take the manifest download time, else the newest file modification time;
+   * water-level sources the newest file modification time. Not the model run (see `issued`).
+   */
   lastUpdated: string | null;
+  /**
+   * Water level only: the model run of the data (ISO 8601 UTC), from the GRIB2 section 1 reference time when its
+   * significance is 0 (analysis) or 1 (start of forecast); the oldest run when the steps come from several. Absent when
+   * unknown. Read it with `dataDynamicity`: 2 = astronomical prediction; 5 without `issued` = a forecast whose run time
+   * is unknown.
+   */
+  issued?: string;
   etag: string;
   /** Water level only. `datum` / `datumMethod` are the file's own; `servedDatum` is what S-104 would carry (the same unless `via`). */
   datum?: string | null;
@@ -284,6 +299,14 @@ export interface S104LevelsSource {
   datumValidated: false;
   /** The `/coverage` ETag of this source (changes when its data changes). */
   etag: string;
+  /**
+   * The model run of the heights this answer takes from the source (ISO 8601 UTC): the GRIB2 section 1 reference time
+   * when its significance is 0 (analysis) or 1 (start of forecast); the oldest run when those steps come from several.
+   * Read from the data, so a copied file keeps it. Absent when unknown. Read it with `dataDynamicity`:
+   * 2 = astronomical prediction; 5 without `issued` = a forecast whose run time is unknown.
+   * Announced as `'issued'` in `capabilities.s104Levels.fields`.
+   */
+  issued?: string;
 }
 
 /** One answered point of `s104Levels`, in the order asked. */
@@ -304,7 +327,7 @@ export interface S104LevelsPoint {
 export interface S104LevelsResult {
   /** Strong ETag `s104l-<hex>` of the answer's inputs: same request and data, same ETag. */
   etag: string;
-  /** ISO time: the newest loaded file mtime among the sources used; null when no source. */
+  /** ISO time: the newest loaded file mtime among the sources used; null when no source. A file time, not the model run: see `sources[].issued`. */
   issued: string | null;
   /** The sources used by at least one point, once each. */
   sources: S104LevelsSource[];

@@ -1404,7 +1404,23 @@ const s100OpenApi = {
               sha256: { type: 'string' },
             },
           },
-          lastUpdated: { type: 'string', format: 'date-time', nullable: true },
+          lastUpdated: {
+            type: 'string',
+            format: 'date-time',
+            nullable: true,
+            description:
+              'When the data was updated: current sources take the manifest download time, else the newest file modification time; ' +
+              'water-level sources the newest file modification time. It is not the model run: see `issued`.',
+          },
+          issued: {
+            type: 'string',
+            format: 'date-time',
+            description:
+              'Water level: the model run of the data, from the GRIB2 section 1 reference time when its significance is 0 (analysis) or ' +
+              '1 (start of forecast); the oldest run when the steps come from several. Read from the data, so a copied file keeps it. ' +
+              'Absent when unknown. Read it with `dataDynamicity`: 2 = astronomical prediction; 5 without `issued` = a forecast whose ' +
+              'run time is unknown.',
+          },
           etag: {
             type: 'string',
             description:

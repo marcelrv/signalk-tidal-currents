@@ -485,11 +485,11 @@ interface TidalCurrentsS100ApiV1 {
     opts?: { verticalDatum?: number; signal?: AbortSignal },
   ): Promise<{
     etag: string; // "s104l-..."
-    issued: string | null;
-    sources: { id: string; dataDynamicity: 5; s100VerticalDatum: number; servedDatum: string; via?: { toDatum: string; grid: string }; datumValidated: false; etag: string }[];
+    issued: string | null; // newest file time of the sources (not the model run)
+    sources: { id: string; dataDynamicity: 5; s100VerticalDatum: number; servedDatum: string; via?: { toDatum: string; grid: string }; datumValidated: false; etag: string; issued?: string }[];
     points: { at: [number, number]; node?: [number, number]; source: string | null; times: string[]; heights: (number | null)[] }[];
   }>;
-  capabilities?: { readonly s104Levels: { readonly opts: readonly ['verticalDatum', 'signal']; readonly fields: readonly ['node', 'via', 'etag'] } };
+  capabilities?: { readonly s104Levels: { readonly opts: readonly ('verticalDatum' | 'signal')[]; readonly fields: readonly ('node' | 'via' | 'etag' | 'issued')[] } };
   // Change events: one diff event per coalesced (500 ms) download / delete / priority change / reload.
   // Feature-detect: `typeof handle.onChange === 'function'` (older providers report apiVersion 1 without it).
   onChange(
@@ -570,9 +570,16 @@ interface TidalCurrentsS100ApiV1 {
   that has a value. Each point returns `{ at, node, source, times, heights }`
   (heights in metres above the datum, rounded to 0.01 m, `null` = no value);
   `sources[]` describes each source used (`servedDatum`, `via`, `datumValidated`,
-  `etag`) and `etag` identifies the answer. No water level loaded gives a 200
-  with every point `source: null`. More than 1000 distinct times is a 413 with
-  a verified `suggestion.end`. `capabilities` on the handle lists optional
+  `etag`, `issued`) and `etag` identifies the answer. `sources[].issued` is the
+  model run of the heights, read from the data (the GRIB2 reference time when
+  the file marks it as the run; the oldest run if several), so a copied file
+  keeps it. Read it with `dataDynamicity`: 2 is an astronomical prediction; 5
+  without `issued` is a forecast whose run time is unknown. The top-level
+  `issued` is the newest file time. `/coverage` gives `issued` per water-level
+  source over all its steps, so it can be older than the `s104Levels` value,
+  which covers only the steps that give a height. No water level loaded gives
+  a 200 with every point `source: null`. More than 1000 distinct times is a 413
+  with a verified `suggestion.end`. `capabilities` on the handle lists optional
   options and fields (`apiVersion` stays 1 for additions).
 - No cost for users who do not use S-100: the handle is a tiny object created
   with the plugin instance and emitted at start; the S-100 code loads on the

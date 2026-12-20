@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Added
+
+- Water levels for other plugins and `/coverage` now give the model run time
+  of each source (`issued`), read from the data (#42).
+
 ### Fixed
 
 - UTCEF predictions now use the correct M3, S1 and L2 terms.

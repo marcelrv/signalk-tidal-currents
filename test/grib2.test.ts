@@ -41,6 +41,7 @@ test('simple packing round trip: metadata, grid and values', () => {
   assert.equal(f.paramCategory, 1);
   assert.equal(f.paramNumber, 2);
   assert.equal(f.refTime, T0);
+  assert.equal(f.refTimeSignificance, 1, 'section 1 octet 12: start of forecast');
   assert.equal(f.validTime, T0 + 6 * 3600_000);
   assert.equal(f.surfaceType, 1);
   assert.equal(f.grid.ni, 3);
@@ -363,5 +364,26 @@ test('locateGridCell: the east-edge node of a fine non-global grid is located', 
       assert.ok(w && w.i0 === 0, `west edge di=${di} lon0=${lon0}`);
       assert.equal(locateGridCell(g, 52, norm180(lon0 + (ni - 1) * di + di / 2)), null);
     }
+  }
+});
+
+test('significance of reference time (section 1 octet 12) is read; the reference time stays the base of valid times', () => {
+  for (const sig of [0, 1, 255]) {
+    const f = parseGrib2(
+      encodeGrib2Message({
+        param: 2,
+        refTime: T0,
+        forecastHours: 3,
+        la1: 53,
+        lo1: 5,
+        dLat: 0.5,
+        dLon: 0.5,
+        ni: 2,
+        nj: 2,
+        values: [1, 2, 3, 4],
+        refSignificance: sig,
+      }),
+    ).fields[0];
+    assert.deepEqual([f.refTimeSignificance, f.refTime, f.validTime], [sig, T0, T0 + 3 * 3600_000]);
   }
 });
