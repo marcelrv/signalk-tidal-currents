@@ -489,7 +489,7 @@ interface TidalCurrentsS100ApiV1 {
     sources: { id: string; dataDynamicity: 5; s100VerticalDatum: number; servedDatum: string; via?: { toDatum: string; grid: string }; datumValidated: false; etag: string; issued?: string }[];
     points: { at: [number, number]; node?: [number, number]; source: string | null; times: string[]; heights: (number | null)[] }[];
   }>;
-  capabilities?: { readonly s104Levels: { readonly opts: readonly ['verticalDatum', 'signal']; readonly fields: readonly ['node', 'via', 'etag', 'issued'] } };
+  capabilities?: { readonly s104Levels: { readonly opts: readonly ('verticalDatum' | 'signal')[]; readonly fields: readonly ('node' | 'via' | 'etag' | 'issued')[] } };
   // Change events: one diff event per coalesced (500 ms) download / delete / priority change / reload.
   // Feature-detect: `typeof handle.onChange === 'function'` (older providers report apiVersion 1 without it).
   onChange(

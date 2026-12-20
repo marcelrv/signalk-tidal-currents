@@ -15,8 +15,8 @@ import { ApiState } from '../dist/api.js';
 import { parseBboxWrap } from '../dist/bbox.js';
 import { CurrentsApiError } from '../dist/currentsApi.js';
 import { createS100Api } from '../dist/currentsS100Api.js';
-import { WaterLevelData } from '../dist/gribwaterlevel.js';
-import { waterLevelSeriesMtime, waterLevelSourcesOf } from '../dist/s100Coverage.js';
+import { WaterLevelData, runOfField } from '../dist/gribwaterlevel.js';
+import { waterLevelRunOf, waterLevelSeriesMtime, waterLevelSourcesOf } from '../dist/s100Coverage.js';
 import { S100_DEFAULT_BUDGET } from '../dist/s100Sample.js';
 import { sampleS104Grid } from '../dist/s100SampleLevel.js';
 import { parseS104Query, s104Contributing } from '../dist/s100S104.js';
@@ -822,4 +822,11 @@ test('a known run mixed with an unknown one: issued is left out, never the known
   assert.equal('issued' in all.sources[0], false);
   const late = await api.s104Levels([IN_BOX], T(2), T(3));
   assert.equal(late.sources[0].issued, T(0), 'only known runs answer');
+});
+
+test('non-finite refTime / run is treated as unknown (never NaN or RangeError)', () => {
+  assert.equal(runOfField({ refTime: Number.NaN, refTimeSignificance: 1 }), null);
+  assert.equal(runOfField({ refTime: Number.POSITIVE_INFINITY, refTimeSignificance: 0 }), null);
+  assert.equal(waterLevelRunOf([{ run: Number.NaN }]), null);
+  assert.equal(waterLevelRunOf([{ run: T0 }, { run: Number.NaN }]), null);
 });

@@ -128,7 +128,7 @@ interface RawLevel {
 
 /** The reference time when it is the model run (significance 0 analysis or 1 start of forecast), else null. */
 export function runOfField(f: Pick<Grib2Field, 'refTime' | 'refTimeSignificance'>): number | null {
-  return f.refTimeSignificance === 0 || f.refTimeSignificance === 1 ? f.refTime : null;
+  return (f.refTimeSignificance === 0 || f.refTimeSignificance === 1) && Number.isFinite(f.refTime) ? f.refTime : null;
 }
 
 /** Water-level fields of one decoded file (fields of other kinds are ignored; the surface only, see isUsableWaterLevelField). */

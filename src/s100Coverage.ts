@@ -867,7 +867,7 @@ export function waterLevelSeriesMtime(data: WaterLevelData, series: LevelSeries)
 export function waterLevelRunOf(slots: Iterable<Pick<LevelSlot, 'run'>>): number | null {
   let min: number | null = null;
   for (const s of slots) {
-    if (s.run === null) return null;
+    if (s.run === null || !Number.isFinite(s.run)) return null;
     if (min === null || s.run < min) min = s.run;
   }
   return min;

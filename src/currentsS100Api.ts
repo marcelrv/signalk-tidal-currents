@@ -53,8 +53,8 @@ export const S100_API_VERSION = 1;
 export interface S100Capabilities {
   /** `fields`: optional fields of the answer; `'issued'` = `sources[].issued` (the top-level `issued` is always there). */
   readonly s104Levels: {
-    readonly opts: readonly ['verticalDatum', 'signal'];
-    readonly fields: readonly ['node', 'via', 'etag', 'issued'];
+    readonly opts: readonly ('verticalDatum' | 'signal')[];
+    readonly fields: readonly ('node' | 'via' | 'etag' | 'issued')[];
   };
 }
 const CAPABILITIES: S100Capabilities = Object.freeze({
