@@ -309,10 +309,13 @@ stepMs?, source?}, opts)` → `S111Data` with `layout: 'stations'` (4b): one
 - `src/astro.ts` — dependency-free astronomical engine for UTCEF. UTCEF
   carries only amplitude + Greenwich phase; this derives ω (catalog
   speeds), V₀ (Greenwich equilibrium arg from the mean-longitude
-  polynomials), and the Schureman/Foreman nodal `f`/`u` cosine series. The
-  legacy HARMONIC path does **not** use this — it reads ω/V₀/f from the
-  file's own year tables. Correctness is anchored in tests by the identity
-  _dV₀/dt == catalog speed_ for every constituent.
+  polynomials), and the Schureman/Foreman nodal `f`/`u` cosine series (L2:
+  Schureman's closed form, which also depends on the perigee). The legacy
+  HARMONIC path does **not** use this — it reads ω/V₀/f from the file's own
+  year tables. Correctness is anchored in tests by the identity
+  _dV₀/dt == catalog speed_ for every constituent, and by comparing V₀ + u
+  and f with XTide's Schureman year tables (pinned values, plus the full
+  OpenCPN table when cached).
 - `src/utcef.ts` — UTCEF source. Parses `*.utcef` / `*.utcef.gz` (gzip via
   built-in `zlib`); implements `harmonic_constituents_currents` (full 2D
   u/v vectors → always direction-capable, unlike legacy reference

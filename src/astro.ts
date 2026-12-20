@@ -27,7 +27,8 @@
  *
  * Node-factor series are the standard Schureman/Foreman cosine expansions in
  * the lunar node N, accurate to ~0.1% — the same ones production tide
- * predictors use.
+ * predictors use. L2 also depends on the lunar perigee and uses Schureman's
+ * closed form.
  */
 
 const DEG2RAD = Math.PI / 180;
@@ -92,6 +93,7 @@ type NodalFamily =
   | 'J1'
   | 'M2'
   | 'K2'
+  | 'L2' // M2 nodal factors times Schureman's 1/Ra and −R (depend on the perigee p too)
   | 'M2^n' // Mⁿ overtide of M2 (M3, M4, MN4, M6, M8): f = f(M2)^(T15/2), u = (T15/2)·u(M2)
   | 'M2·K1' // MK3 compound: f = f(M2)·f(K1), u = u(M2) + u(K1)
   | 'M2²·K1' // 2MK3 compound: f = f(M2)²·f(K1), u = 2·u(M2) − u(K1)
@@ -114,6 +116,12 @@ const C = (speed: number, T15: number, s: number, h: number, p: number, p1: numb
  * values; the V₀ combination is verified against them in the tests (the
  * numeric time-derivative of V₀ must equal `speed`).
  *
+ * The T15 column counts 15°·UT from midnight, while Schureman's T is the hour
+ * angle of the mean sun, which is T15 + 180°. The `const` column therefore
+ * holds Schureman's constant plus 180° × (T coefficient): unchanged for even
+ * species, +180° for odd species (diurnal and terdiurnal). Tests pin every
+ * constituent against XTide's Schureman year tables.
+ *
  *                        speed        T15  s   h   p  p1  const  nodal
  */
 export const CONSTITUENTS: Record<string, ConstituentDef> = {
@@ -125,7 +133,7 @@ export const CONSTITUENTS: Record<string, ConstituentDef> = {
   NU2: C(28.5125831, 2, -3, 4, -1, 0, 0, 'M2'),
   MU2: C(27.9682084, 2, -4, 4, 0, 0, 0, 'M2'),
   '2N2': C(27.8953548, 2, -4, 2, 2, 0, 0, 'M2'),
-  L2: C(29.5284789, 2, -1, 2, -1, 0, 180, 'M2'),
+  L2: C(29.5284789, 2, -1, 2, -1, 0, 180, 'L2'),
   T2: C(29.9589333, 2, 0, -1, 0, 1, 0, 'none'),
   R2: C(30.0410667, 2, 0, 1, 0, -1, 180, 'none'),
   LAMBDA2: C(29.4556253, 2, -1, 0, 1, 0, 180, 'M2'),
@@ -135,7 +143,7 @@ export const CONSTITUENTS: Record<string, ConstituentDef> = {
   O1: C(13.9430356, 1, -2, 1, 0, 0, -90, 'O1'),
   P1: C(14.9589314, 1, 0, -1, 0, 0, -90, 'none'),
   Q1: C(13.3986609, 1, -3, 1, 1, 0, -90, 'O1'),
-  S1: C(15.0, 1, 0, 0, 0, 0, 0, 'none'),
+  S1: C(15.0, 1, 0, 0, 0, 0, 180, 'none'), // Schureman V = T
   J1: C(15.5854433, 1, 1, 1, -1, 0, 90, 'J1'),
   '2Q1': C(12.8542862, 1, -4, 1, 2, 0, -90, 'O1'),
   RHO1: C(13.4715145, 1, -3, 3, -1, 0, -90, 'O1'),
@@ -146,7 +154,7 @@ export const CONSTITUENTS: Record<string, ConstituentDef> = {
   SA: C(0.0410686, 0, 0, 1, 0, 0, 0, 'none'),
   MSF: C(1.0158958, 0, 2, -2, 0, 0, 0, 'M2⁻¹'), // S2−M2 compound
   // Shallow-water / overtides
-  M3: C(43.4761563, 3, -3, 3, 0, 0, 0, 'M2^n'),
+  M3: C(43.4761563, 3, -3, 3, 0, 0, 180, 'M2^n'), // Schureman V = 3T − 3s + 3h
   MK3: C(44.0251729, 3, -2, 3, 0, 0, 90, 'M2·K1'),
   '2MK3': C(42.9271398, 3, -4, 3, 0, 0, -90, 'M2²·K1'),
   M4: C(57.9682084, 4, -4, 4, 0, 0, 0, 'M2^n'),
@@ -170,9 +178,10 @@ export function equilibriumArg(a: AstroArgs, name: string): number | null {
   return norm360(c.T15 * a.T15 + c.s * a.s + c.h * a.h + c.p * a.p + c.p1 * a.p1 + c.const);
 }
 
-// nodeFactors depends only on (constituent, N), and N moves 0.053°/day — so a
-// 0.001°-quantized cache stays accurate to ~half a minute of N-motion while a
-// 24 h animation over thousands of stations touches only a couple of buckets.
+// nodeFactors depends only on (constituent, N), plus the perigee p for L2. N moves
+// 0.053°/day and p 0.111°/day, so 0.001° buckets span under half an hour of
+// motion (negligible for f and u) while a 24 h animation over thousands of
+// stations touches a few hundred buckets at most (N and, for L2, p).
 const nodeFactorCache = new Map<string, { f: number; u: number }>();
 const NODE_CACHE_MAX = 8192;
 
@@ -181,7 +190,7 @@ export function nodeFactors(a: AstroArgs, name: string): { f: number; u: number 
   const canon = canonical(name);
   const def = CONSTITUENTS[canon];
   if (!def) return null;
-  const key = `${canon}:${Math.round(a.N * 1000)}`;
+  const key = def.nodal === 'L2' ? `${canon}:${Math.round(a.N * 1000)}:${Math.round(a.p * 1000)}` : `${canon}:${Math.round(a.N * 1000)}`;
   const hit = nodeFactorCache.get(key);
   if (hit) return hit;
   const result = computeNodeFactors(def, a);
@@ -229,6 +238,19 @@ function computeNodeFactors(def: ConstituentDef, a: AstroArgs): { f: number; u: 
         f: 1.0241 + 0.2863 * cN + 0.0083 * c2N - 0.0015 * c3N,
         u: -17.74 * sN + 0.68 * s2N - 0.04 * s3N,
       };
+    case 'L2': {
+      // Schureman (1958), L2 node factor: f(L2) = f(M2)·(1/Ra), u(L2) = u(M2) − R, where
+      // P = p − ξ and I, ν, ξ are the lunar orbit's inclination and node terms.
+      const cosI = 0.9137 - 0.03569 * cN;
+      const sinI = Math.sqrt(1 - cosI * cosI);
+      const nu = Math.asin((0.08968 * sN) / sinI);
+      const xi = N - 2 * Math.atan(0.64412 * Math.tan(N / 2)) - nu;
+      const P2 = 2 * (a.p * DEG2RAD - xi);
+      const t2 = (1 - cosI) / (1 + cosI); // tan²(I/2)
+      const invRa = Math.sqrt(1 - 12 * t2 * Math.cos(P2) + 36 * t2 * t2);
+      const R = Math.atan2(Math.sin(P2), 1 / (6 * t2) - Math.cos(P2)) / DEG2RAD;
+      return { f: (1.0004 - 0.0373 * cN + 0.0002 * c2N) * invRa, u: -2.14 * sN - R };
+    }
     case 'M2^n': {
       const fM2 = 1.0004 - 0.0373 * cN + 0.0002 * c2N;
       const uM2 = -2.14 * sN;
