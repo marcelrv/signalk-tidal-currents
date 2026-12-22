@@ -180,7 +180,10 @@ test('datumValidated flows from manifest through /coverage and s104Levels and up
     assert.equal(lvlFalse.sources[0].datumValidated, false);
 
     // Reconcile against catalog with datum_validated: true (matching sha256)
-    reconcileDatumDeps({ manifestPath, dataDir: dir }, sepCatalogDoc(true));
+    const notifications: Array<string | undefined> = [];
+    const changedSet = reconcileDatumDeps({ manifestPath, dataDir: dir, onDataChanged: (r) => notifications.push(r) }, sepCatalogDoc(true));
+    assert.equal(changedSet, true);
+    assert.deepEqual(notifications, ['download']);
     const updatedSep = readManifest(manifestPath).installs.find((i) => i.type === 'grib2-datum-separation');
     assert.equal(updatedSep?.datumValidated, true);
 

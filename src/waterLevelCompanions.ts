@@ -420,7 +420,10 @@ export async function startPlannedCompanions(
  * - A separation-grid install whose filename and sha256 match the catalog syncs `datumValidated` without re-downloading.
  * Writes only when something changes.
  */
-export function reconcileDatumDeps(deps: { manifestPath: string; dataDir: string }, doc: CatalogDocument): void {
+export function reconcileDatumDeps(
+  deps: { manifestPath: string; dataDir: string; onDataChanged?(reason?: 'download' | 'delete'): void },
+  doc: CatalogDocument,
+): boolean {
   const raw = readManifest(deps.manifestPath);
   const present = new Set(presentManifest(raw, deps.dataDir).installs.map((i) => i.id));
   let changed = false;
@@ -446,7 +449,11 @@ export function reconcileDatumDeps(deps: { manifestPath: string; dataDir: string
     changed = true;
     return { ...w, datumDeps: [gridId] };
   });
-  if (changed) writeManifestAtomic(deps.manifestPath, { ...raw, installs });
+  if (changed) {
+    writeManifestAtomic(deps.manifestPath, { ...raw, installs });
+    deps.onDataChanged?.('download');
+  }
+  return changed;
 }
 
 async function repairMissingGrids(deps: CompanionDeps, doc: CatalogDocument): Promise<void> {

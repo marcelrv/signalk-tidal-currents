@@ -148,7 +148,15 @@ function rawLevels(fields: Grib2Field[]): RawLevel[] {
 
 /** Identity of a served datum: series never mix two of them. */
 function datumKey(d: LevelDatum): string {
-  return JSON.stringify([d.fileDatum, d.method, d.servedDatum, d.eligible, d.reason ?? null, d.via?.grid ?? null, d.datumValidated === true]);
+  return JSON.stringify([
+    d.fileDatum,
+    d.method,
+    d.servedDatum,
+    d.eligible,
+    d.reason ?? null,
+    d.via?.grid ?? null,
+    d.datumValidated === true,
+  ]);
 }
 
 function makeLevelSeries(grid: Grib2Grid, datum: LevelDatum, raw: LevelSlot[]): LevelSeries {
@@ -448,9 +456,7 @@ export function loadWaterLevelDir(dir: string, opts: LoadWaterLevelOptions = {})
         const buf = readRecorded(sep.rel);
         const field = parseGrib2(buf).fields.find(isUsableWaterLevelField);
         const validated =
-          sep.datumValidated &&
-          sep.sha256 !== null &&
-          crypto.createHash('sha256').update(buf).digest('hex') === sep.sha256.toLowerCase();
+          sep.datumValidated && sep.sha256 !== null && crypto.createHash('sha256').update(buf).digest('hex') === sep.sha256.toLowerCase();
         r = field ? { grid: field.grid, values: field.values, validated } : `separation grid ${sep.rel} has no usable field`;
       } catch (e) {
         r = `separation grid ${sep.rel} could not be read: ${e instanceof Error ? e.message : String(e)}`;

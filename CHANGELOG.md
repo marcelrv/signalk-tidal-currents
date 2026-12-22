@@ -4,9 +4,9 @@
 
 ### Added
 
-- Water-level sources in `/coverage`, `/s104` and `s104Levels()` now report
-  `datumValidated: true` when their separation grid passed tide-gauge
-  validation in the catalog (`datum_validated`, router-data#56).
+- Water-level sources in `/coverage`, `s104()` (in-process) and `s104Levels()`
+  now report `datumValidated: true` when their separation grid passed
+  tide-gauge validation in the catalog (`datum_validated`, router-data#56).
 
 ## 0.7.1 — 2026-12-20
 

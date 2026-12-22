@@ -163,6 +163,8 @@ async function generate(
     const data = await sampleS104Grid(samplerRequest(level, req, c), { alloc: lease.alloc, signal });
     data.issued = issued;
     const shared = await writeS104Shared(data, { signal });
+    const writtenIds = new Set(data.instances.map((inst) => inst.datasetId));
+    const writtenSeries = c.series.filter((s) => writtenIds.has(level.seriesIds.get(s)!));
     return {
       shared,
       holder,
@@ -174,7 +176,7 @@ async function generate(
       dataCodingFormat: 2,
       verticalDatum: c.verticalDatum,
       servedDatum: c.servedDatum,
-      datumValidated: c.series.length > 0 && c.series.every((s) => s.datum.datumValidated === true),
+      datumValidated: writtenSeries.length > 0 && writtenSeries.every((s) => s.datum.datumValidated === true),
     };
   } finally {
     lease.release();

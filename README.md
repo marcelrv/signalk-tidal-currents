@@ -470,7 +470,7 @@ interface TidalCurrentsS100ApiV1 {
         dataCodingFormat: 2;
         verticalDatum: number; // S-100 code of the file's values (23 LAT, 12 MLLW, 3 MSL)
         servedDatum: string; // 'lat' | 'mllw' | 'msl'
-        datumValidated: false; // no datum is checked against tide-gauge data yet
+        datumValidated: boolean; // true when every contributing source passed tide-gauge validation (router-data#56)
         pipeTo(w: Writable): Promise<void>;
         chunks(): AsyncIterable<Uint8Array>;
         bytes(): Promise<Uint8Array>;
