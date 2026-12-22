@@ -132,8 +132,8 @@ export interface CoverageSourceDto {
   servedDatum?: string | null;
   /** Set when the level is served through a separation grid (`level_to = level_from + separation`): the datum it lands on and the grid file (path under `waterlevel/`). */
   via?: { toDatum: string; grid: string };
-  /** Always false for now: no datum is checked against tide-gauge data yet (router-data#56). */
-  datumValidated?: false;
+  /** Water level only: true when the served datum passed tide-gauge validation (router-data#56), else false. */
+  datumValidated?: boolean;
   /** S-100 vertical datum code of the SERVED level. */
   s100VerticalDatum?: number | null;
   s104Eligible?: boolean;
@@ -264,8 +264,8 @@ export type S104InProcessResult =
       verticalDatum: number;
       /** Catalog name of that datum (`lat`, `mllw`, `msl`). */
       servedDatum: string;
-      /** Always false for now: no datum is checked against tide-gauge data yet (router-data#56). */
-      datumValidated: false;
+      /** True when every contributing source's served datum passed tide-gauge validation (router-data#56), else false. */
+      datumValidated: boolean;
       /** Writes the body to `w` (and ends it). Consumes the body. */
       pipeTo(w: Writable): Promise<void>;
       /** The body in <= 64 KB chunks: every chunk is a view on ONE reused buffer, valid only until the next one is requested. Consumes the body. */
@@ -295,8 +295,8 @@ export interface S104LevelsSource {
   servedDatum: string;
   /** Set when the level is served through a separation grid, as in `CoverageSourceDto.via`. */
   via?: { toDatum: string; grid: string };
-  /** Always false for now: no datum is checked against tide-gauge data yet (router-data#56). */
-  datumValidated: false;
+  /** True when the served datum passed tide-gauge validation (router-data#56), else false. */
+  datumValidated: boolean;
   /** The `/coverage` ETag of this source (changes when its data changes). */
   etag: string;
   /**

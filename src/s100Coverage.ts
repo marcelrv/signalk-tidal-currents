@@ -753,7 +753,7 @@ export function buildCoverage(state: ApiState, box: BboxWrap, opts: CoverageOpti
         datumMethod,
         servedDatum: served.fileDatum === null ? null : served.servedDatum,
         ...(served.via ? { via: { toDatum: served.via.toDatum, grid: served.via.grid } } : {}),
-        datumValidated: WATER_LEVEL_DATUM_VALIDATED,
+        datumValidated: served.datumValidated === true,
         s100VerticalDatum: served.s100VerticalDatum,
         s104Eligible: served.eligible,
         ...(served.reason !== undefined ? { notEligibleReason: served.reason } : {}),

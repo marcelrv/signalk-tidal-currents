@@ -147,7 +147,7 @@ function rawLevels(fields: Grib2Field[]): RawLevel[] {
 
 /** Identity of a served datum: series never mix two of them. */
 function datumKey(d: LevelDatum): string {
-  return JSON.stringify([d.fileDatum, d.method, d.servedDatum, d.eligible, d.reason ?? null, d.via?.grid ?? null]);
+  return JSON.stringify([d.fileDatum, d.method, d.servedDatum, d.eligible, d.reason ?? null, d.via?.grid ?? null, d.datumValidated === true]);
 }
 
 function makeLevelSeries(grid: Grib2Grid, datum: LevelDatum, raw: LevelSlot[]): LevelSeries {
@@ -310,6 +310,7 @@ interface SeparationFile {
   regionId: string | null;
   method: string | null;
   installId: string | null;
+  datumValidated: boolean;
 }
 
 /** `<region_id>_sep_<fromTag>_<toTag>_<12 hex>.grb2` (catalog rule for separation grids). */
@@ -328,6 +329,7 @@ function separationFileOf(rel: string, install: ManifestInstall | undefined): Se
     regionId: install?.regionId ?? m?.[1] ?? null,
     method: install?.datumMethod ?? null,
     installId: install?.id ?? null,
+    datumValidated: install?.datumValidated === true,
   };
 }
 
@@ -465,7 +467,7 @@ export function loadWaterLevelDir(dir: string, opts: LoadWaterLevelOptions = {})
       else if (!sameGrid(l.grid, grid)) bad('separation grid does not match the water-level grid');
       else if (sep.method && (sep.method === 'raw' || !WATER_LEVEL_DATUM_METHODS.includes(sep.method)))
         bad(`separation grid ${sep.rel} has datum_method '${sep.method}', which a separation grid cannot have`);
-      else usable.push({ toDatum: sep.toDatum, method: sep.method, grid: sep.rel, sep, values: l.values });
+      else usable.push({ toDatum: sep.toDatum, method: sep.method, grid: sep.rel, datumValidated: sep.datumValidated, sep, values: l.values });
     }
     // Several usable grids for one target datum: the one the install lists in `datumDeps`, else the lexically last name.
     const deps = install?.datumDeps ?? [];

@@ -22,7 +22,7 @@ import { CURRENTS_API_PROVIDER_ID, CurrentsApiError } from './currentsApi.js';
 import type { S104LevelsOptions, S104LevelsPoint, S104LevelsResult, S104LevelsSource } from './currentsS100Api.js';
 import { type Grib2Grid, locateGridCell } from './grib2.js';
 import type { LevelSeries, LevelSlot, WaterLevelData, WaterLevelGroup } from './gribwaterlevel.js';
-import { WATER_LEVEL_DATUM_VALIDATED, isoUtc, waterLevelRunOf, waterLevelSeriesMtime, waterLevelSourceEtag } from './s100Coverage.js';
+import { isoUtc, waterLevelRunOf, waterLevelSeriesMtime, waterLevelSourceEtag } from './s100Coverage.js';
 import { MAX_EPOCH_MS, S100_DEFAULT_YIELD_MS, abortError } from './s100Sample.js';
 import { levelClaimedByHigher, levelWindowSlots } from './s100SampleLevel.js';
 import { parseTime, s111Versions } from './s100S111.js';
@@ -352,7 +352,7 @@ export async function runS104Levels(
       s100VerticalDatum: d.s100VerticalDatum!,
       servedDatum: d.servedDatum,
       ...(d.via ? { via: { toDatum: d.via.toDatum, grid: d.via.grid } } : {}),
-      datumValidated: WATER_LEVEL_DATUM_VALIDATED,
+      datumValidated: d.datumValidated === true,
       etag: waterLevelSourceEtag(data!, s) ?? '',
       ...(run !== null ? { issued: isoUtc(run) } : {}),
     };

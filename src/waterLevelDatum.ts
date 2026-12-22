@@ -90,6 +90,8 @@ export interface ConversionCandidate<G = string> {
   /** The grid's `datum_method`; null/undefined = not recorded (not refused, as for a file). */
   method: string | null | undefined;
   grid: G;
+  /** True when the separation grid passed tide-gauge validation (catalog `datum_validated`). */
+  datumValidated?: boolean;
   unusableReason?: string;
 }
 
@@ -106,6 +108,8 @@ export interface ServedDatum<G = string> {
   method: string | null;
   /** Set when the level is served through a separation grid. */
   via?: { toDatum: string; grid: G };
+  /** True when the served datum passed tide-gauge validation (router-data#56); omitted when false. */
+  datumValidated?: boolean;
   /** Why it is not eligible. */
   reason?: string;
 }
@@ -149,6 +153,7 @@ export function resolveServedDatum<G = string>(
       s100VerticalDatum: converted.s100VerticalDatum,
       servedDatum: c.toDatum,
       via: { toDatum: c.toDatum, grid: c.grid },
+      ...(c.datumValidated === true ? { datumValidated: true } : {}),
     };
   }
   return { ...base, eligible: false, s100VerticalDatum: direct.s100VerticalDatum, reason: unusable ?? direct.notEligibleReason };

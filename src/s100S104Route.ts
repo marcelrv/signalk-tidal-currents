@@ -23,7 +23,6 @@ import { createResolveCtxForBox } from './bbox.js';
 import type { S100Bbox, S104InProcessOptions, S104InProcessResult } from './currentsS100Api.js';
 import type { WaterLevelData } from './gribwaterlevel.js';
 import { stationReachKm } from './resolve.js';
-import { WATER_LEVEL_DATUM_VALIDATED } from './s100Coverage.js';
 import { GenAnswer, GenResult, S100Reject, mapGenerationFailure, notRunningBody, runGeneration, thePool } from './s100Generation.js';
 import { StreamOutcome, inProcessBody, inProcessOutcome, plainOrBad, serveStreamRequest } from './s100Http.js';
 import type { JobContext } from './s100Queue.js';
@@ -50,7 +49,7 @@ interface FileMeta {
   verticalDatum: number;
   /** Catalog name of that datum (`lat`, `mllw`, `msl`). */
   servedDatum: string;
-  datumValidated: typeof WATER_LEVEL_DATUM_VALIDATED;
+  datumValidated: boolean;
 }
 
 /** The queue's job result: the finished file (one shared handle) plus its metadata. */
@@ -175,7 +174,7 @@ async function generate(
       dataCodingFormat: 2,
       verticalDatum: c.verticalDatum,
       servedDatum: c.servedDatum,
-      datumValidated: WATER_LEVEL_DATUM_VALIDATED,
+      datumValidated: c.series.length > 0 && c.series.every((s) => s.datum.datumValidated === true),
     };
   } finally {
     lease.release();
