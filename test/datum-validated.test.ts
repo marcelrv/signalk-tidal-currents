@@ -7,6 +7,7 @@
  */
 
 import { strict as assert } from 'node:assert';
+import * as crypto from 'node:crypto';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
@@ -26,8 +27,13 @@ import { loadWaterLevelStore } from '../dist/waterLevelStore.js';
 import { EncodeField, encodeGrib2File } from './grib2-testutil.js';
 import { HOUR, T0, fld } from './grid-testutil.js';
 
-const SEP_SHA = 'a'.repeat(64);
-const SEP_FILE = `reg_a_sep_native_lat_${'a'.repeat(12)}.grb2`;
+function levelField(hour: number, val: number): EncodeField {
+  return { ...fld(1, val, 52.0, 4.0, 0.5, 4, hour), category: 3, decScale: 3 };
+}
+
+const SEP_BYTES = encodeGrib2File([levelField(0, 2.0)]);
+const SEP_SHA = crypto.createHash('sha256').update(SEP_BYTES).digest('hex');
+const SEP_FILE = `reg_a_sep_native_lat_${SEP_SHA.slice(0, 12)}.grb2`;
 const WL_FILE = 'reg_a_wl_native.grb2';
 
 function makeTmpDir(prefix: string): string {
@@ -86,16 +92,12 @@ function sepCatalogDoc(datumValidated: unknown): CatalogDocument {
   } as unknown as CatalogDocument;
 }
 
-function levelField(hour: number, val: number): EncodeField {
-  return { ...fld(1, val, 52.0, 4.0, 0.5, 4, hour), category: 3, decScale: 3 };
-}
-
 function writeWaterLevelFixture(dataDir: string, datumValidated: boolean | undefined): string {
   const wlDir = path.join(dataDir, 'waterlevel');
   const sepDir = path.join(wlDir, 'datum', 'lat_separation');
   fs.mkdirSync(sepDir, { recursive: true });
   fs.writeFileSync(path.join(wlDir, WL_FILE), encodeGrib2File([levelField(0, 1.0), levelField(1, 1.2)]));
-  fs.writeFileSync(path.join(sepDir, SEP_FILE), encodeGrib2File([levelField(0, 2.0)]));
+  fs.writeFileSync(path.join(sepDir, SEP_FILE), SEP_BYTES);
 
   const manifestPath = path.join(dataDir, 'install-manifest.json');
   const sepInstall: ManifestInstall = {
@@ -196,6 +198,19 @@ test('datumValidated flows from manifest through /coverage and s104Levels and up
     const lvlTrue = await runS104Levels(makeState(), [[4.5, 52.5]], iso(T0), iso(T0 + HOUR));
     assert.equal(lvlTrue.sources[0].datumValidated, true);
     assert.notEqual(lvlTrue.etag, lvlFalse.etag);
+
+    // Externally replacing the separation file with different bytes invalidates datumValidated even if manifest says true
+    fs.writeFileSync(path.join(dir, 'waterlevel', 'datum', 'lat_separation', SEP_FILE), encodeGrib2File([levelField(0, 2.5)]));
+    const dataReplaced = loadWaterLevelDir(path.join(dir, 'waterlevel'), { installs: readManifest(manifestPath).installs });
+    assert.ok(dataReplaced);
+    assert.equal(dataReplaced.series[0].datum.datumValidated, undefined);
+    const covReplaced = buildCoverage({} as ApiState, box, {
+      quantity: 'waterLevel',
+      waterLevelSources: waterLevelSourcesOf(dataReplaced, box),
+    });
+    assert.equal(covReplaced.sources[0].datumValidated, false);
+    // Restore original validated bytes for reconcile checks below
+    fs.writeFileSync(path.join(dir, 'waterlevel', 'datum', 'lat_separation', SEP_FILE), SEP_BYTES);
 
     // Reconciling with a mismatched sha256 leaves datumValidated untouched; matching sha256 with false clears it
     const mismatchDoc = sepCatalogDoc(false);

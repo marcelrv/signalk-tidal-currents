@@ -24,6 +24,7 @@
  * coverage mask yet; add them when the route needs them.
  */
 
+import * as crypto from 'crypto';
 import * as fs from 'fs';
 import * as path from 'path';
 
@@ -310,6 +311,7 @@ interface SeparationFile {
   regionId: string | null;
   method: string | null;
   installId: string | null;
+  sha256: string | null;
   datumValidated: boolean;
 }
 
@@ -329,6 +331,7 @@ function separationFileOf(rel: string, install: ManifestInstall | undefined): Se
     regionId: install?.regionId ?? m?.[1] ?? null,
     method: install?.datumMethod ?? null,
     installId: install?.id ?? null,
+    sha256: install?.sha256 ?? null,
     datumValidated: install?.datumValidated === true,
   };
 }
@@ -336,6 +339,7 @@ function separationFileOf(rel: string, install: ManifestInstall | undefined): Se
 interface LoadedSeparation {
   grid: Grib2Grid;
   values: Float64Array;
+  validated: boolean;
 }
 
 export interface LoadWaterLevelOptions {
@@ -364,6 +368,8 @@ function cleanInstall(i: unknown): ManifestInstall | null {
     regionId: str(x.regionId),
     fromDatum: str(x.fromDatum),
     toDatum: str(x.toDatum),
+    sha256: str(x.sha256),
+    datumValidated: x.datumValidated === true ? true : undefined,
     datumDeps: Array.isArray(x.datumDeps) ? x.datumDeps.filter((d): d is string => typeof d === 'string') : undefined,
   };
 }
@@ -439,8 +445,13 @@ export function loadWaterLevelDir(dir: string, opts: LoadWaterLevelOptions = {})
     let r = loaded.get(sep.rel);
     if (r === undefined) {
       try {
-        const field = parseGrib2(readRecorded(sep.rel)).fields.find(isUsableWaterLevelField);
-        r = field ? { grid: field.grid, values: field.values } : `separation grid ${sep.rel} has no usable field`;
+        const buf = readRecorded(sep.rel);
+        const field = parseGrib2(buf).fields.find(isUsableWaterLevelField);
+        const validated =
+          sep.datumValidated &&
+          sep.sha256 !== null &&
+          crypto.createHash('sha256').update(buf).digest('hex') === sep.sha256.toLowerCase();
+        r = field ? { grid: field.grid, values: field.values, validated } : `separation grid ${sep.rel} has no usable field`;
       } catch (e) {
         r = `separation grid ${sep.rel} could not be read: ${e instanceof Error ? e.message : String(e)}`;
       }
@@ -467,7 +478,7 @@ export function loadWaterLevelDir(dir: string, opts: LoadWaterLevelOptions = {})
       else if (!sameGrid(l.grid, grid)) bad('separation grid does not match the water-level grid');
       else if (sep.method && (sep.method === 'raw' || !WATER_LEVEL_DATUM_METHODS.includes(sep.method)))
         bad(`separation grid ${sep.rel} has datum_method '${sep.method}', which a separation grid cannot have`);
-      else usable.push({ toDatum: sep.toDatum, method: sep.method, grid: sep.rel, datumValidated: sep.datumValidated, sep, values: l.values });
+      else usable.push({ toDatum: sep.toDatum, method: sep.method, grid: sep.rel, datumValidated: l.validated, sep, values: l.values });
     }
     // Several usable grids for one target datum: the one the install lists in `datumDeps`, else the lexically last name.
     const deps = install?.datumDeps ?? [];
