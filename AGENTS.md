@@ -336,6 +336,24 @@ stepMs?, source?}, opts)` → `S111Data` with `layout: 'stations'` (4b): one
   > frames); `Infinity` keeps the linear scan. Parity tests pin the index path
   > to the linear algorithm. `createUtcefSource(dir)` mirrors the GRIB source's
   > 1×/min reload and per-file parse cache.
+  A UTCEF 1.2.0 **height grid** (a second ZIP member declared in
+  `metadata.members`, or a heights-only file) is only noted at load:
+  `UtcefData.heightGrids` (file, member, declared size/sha256, the file's
+  `size:mtime`); a heights-only file adds nothing else. The member is never
+  inflated here, so a combined file starts as fast as a currents-only one.
+- `src/heightGrid.ts` — UTCEF 1.2.0 height grids (spec §5.4), **lazy**:
+  `loadHeightGrids` is called only by `waterLevelStore.ts`. Checks the
+  declared size and sha256, parses the integer columns into typed arrays
+  (`A cos g`, `A sin g` per constituent) and rejects what the spec says an
+  engine must reject (datum, method, units, lengths, unknown constituents
+  above 2 mm together); a rejected grid is logged and never costs the file
+  its currents. `heightsAt(grid, t)` = every node at one instant, with the
+  shared `constituentTerms` of `utcef.ts` computed once per constituent.
+  The result is `WaterLevelData.heightGrids`. **Not connected yet**:
+  `index.ts` does not pass the noted grids to the holder until `/s104` serves them.
+  `createWaterLevelHolder` takes the noted grids as a callback: they count as
+  water-level data without a `waterlevel/` folder and are part of its stamp.
+  Golden values come from router-data's Python (`height-grid-golden.json`).
 - `src/geoindex.ts` — the one shared cell index (`createCellIndex`) used by
   the UTCEF and legacy indexes: antimeridian-wrapped keys, padded box with a
   linear fallback when the box covers more cells than there are items,

@@ -10,59 +10,12 @@ import * as zlib from 'node:zlib';
 
 import { createUtcefSource, loadUtcefDir, nearestUtcefStations, parseUtcef, utcefSampleAt, utcefVectorAt } from '../dist/utcef.js';
 import { astronomicalArgs, nodeFactors } from '../dist/astro.js';
+import { makeZip } from './utcef-testutil.js';
 
 const KNOTS_TO_MS = 0.514444;
 
 function tmpDir(): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), 'utcef-test-'));
-}
-
-/** CRC-32 (used to build a spec-valid ZIP for the container test). */
-function crc32(buf: Buffer): number {
-  let c = ~0;
-  for (let i = 0; i < buf.length; i++) {
-    c ^= buf[i];
-    for (let k = 0; k < 8; k++) c = (c >>> 1) ^ (0xedb88320 & -(c & 1));
-  }
-  return ~c >>> 0;
-}
-
-/** Minimal single-entry ZIP (deflate) — a real `.utcef` container. */
-function makeZip(entryName: string, content: string): Buffer {
-  const data = Buffer.from(content, 'utf8');
-  const comp = zlib.deflateRawSync(data);
-  const crc = crc32(data);
-  const name = Buffer.from(entryName, 'utf8');
-
-  const local = Buffer.alloc(30);
-  local.writeUInt32LE(0x04034b50, 0);
-  local.writeUInt16LE(20, 4);
-  local.writeUInt16LE(8, 8); // deflate
-  local.writeUInt32LE(crc, 14);
-  local.writeUInt32LE(comp.length, 18);
-  local.writeUInt32LE(data.length, 22);
-  local.writeUInt16LE(name.length, 26);
-  const localPart = Buffer.concat([local, name, comp]);
-
-  const central = Buffer.alloc(46);
-  central.writeUInt32LE(0x02014b50, 0);
-  central.writeUInt16LE(20, 4);
-  central.writeUInt16LE(20, 6);
-  central.writeUInt16LE(8, 10); // deflate
-  central.writeUInt32LE(crc, 16);
-  central.writeUInt32LE(comp.length, 20);
-  central.writeUInt32LE(data.length, 24);
-  central.writeUInt16LE(name.length, 28);
-  central.writeUInt32LE(0, 42); // local header offset
-  const centralPart = Buffer.concat([central, name]);
-
-  const eocd = Buffer.alloc(22);
-  eocd.writeUInt32LE(0x06054b50, 0);
-  eocd.writeUInt16LE(1, 8); // entries on this disk
-  eocd.writeUInt16LE(1, 10); // total entries
-  eocd.writeUInt32LE(centralPart.length, 12);
-  eocd.writeUInt32LE(localPart.length, 16); // central dir offset
-  return Buffer.concat([localPart, centralPart, eocd]);
 }
 
 /** The three-method reference document from the UTCEF spec (canonical Feature.id). */
@@ -328,7 +281,7 @@ test('reads gzip-compressed .utcef.gz files (legacy, detected by magic bytes)', 
 test('reads a ZIP-container .utcef file (the spec container form)', () => {
   const dir = tmpDir();
   // A real ZIP archive whose payload member is `<basename>.json`.
-  const zip = makeZip('ref.json', JSON.stringify(referenceDoc()));
+  const zip = makeZip({ 'ref.json': JSON.stringify(referenceDoc()) });
   fs.writeFileSync(path.join(dir, 'ref.utcef'), zip);
   // Sanity: the file really is a ZIP (starts with "PK", opens as .zip).
   assert.equal(zip[0], 0x50);

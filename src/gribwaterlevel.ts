@@ -29,6 +29,7 @@ import * as path from 'path';
 
 import { Grib2Field, Grib2Grid, isUsableWaterLevelField, isWaterLevelField, parseGrib2, sampleGrid } from './grib2.js';
 import { GRIB_EXT_RE, bracketIndex, sameGrid } from './gribcurrents.js';
+import type { HeightGrid } from './heightGrid.js';
 import type { ManifestInstall } from './manifest.js';
 import { listDataFilesRecursive } from './utcef.js';
 import {
@@ -107,6 +108,8 @@ export interface WaterLevelData {
    * ETags and the `/s104` ETag hash these.
    */
   fileSigs: Map<string, string>;
+  /** Astronomical tide heights from UTCEF files (`heightGrid.ts`), in file order. Not a forecast: no slots, no run. */
+  heightGrids?: HeightGrid[];
   /** Reasons for anything skipped during parsing. */
   warnings: string[];
 }
