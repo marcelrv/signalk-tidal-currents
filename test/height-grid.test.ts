@@ -14,7 +14,7 @@ import zlib from 'node:zlib';
 
 import { CONSTITUENTS } from '../dist/astro.js';
 import { heightsAt, parseHeightGrid } from '../dist/heightGrid.js';
-import { createUtcefSource, loadUtcefDir } from '../dist/utcef.js';
+import { createUtcefSource, loadUtcefDir, readUtcefMember } from '../dist/utcef.js';
 import { WATER_LEVEL_CHECK_MS, createWaterLevelHolder } from '../dist/waterLevelHolder.js';
 import { loadWaterLevelStore } from '../dist/waterLevelStore.js';
 import { ROOT } from './grid-testutil.js';
@@ -171,6 +171,15 @@ test('store: a member that does not match its declaration is left out with the r
     const { data, warned } = stored(dirOf({ 'a.utcef': combined(gridDoc(), entry) }));
     assert.equal(data, null);
     assert.match(warned, reason);
+  }
+});
+
+test('container: the size limit holds for compressed and for stored members', () => {
+  const zip = makeZip({ 'a.json': '[1,2,3]' });
+  const stored = makeZip({ 'a.json': '[1,2,3]' }, false);
+  for (const buf of [zip, stored]) {
+    assert.equal(readUtcefMember(buf, 'a.json', 7).toString(), '[1,2,3]');
+    assert.throws(() => readUtcefMember(buf, 'a.json', 6), /larger than/);
   }
 });
 

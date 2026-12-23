@@ -417,7 +417,10 @@ function unzipJsonMember(buf: Buffer, member?: string, maxBytes?: number): Buffe
     const lExtraLen = buf.readUInt16LE(lhOffset + 28);
     const dataStart = lhOffset + 30 + lNameLen + lExtraLen;
     const data = buf.subarray(dataStart, dataStart + compSize);
-    if (method === 0) return data; // stored
+    if (method === 0) {
+      if (maxBytes !== undefined && data.length > maxBytes) throw new Error(`ZIP member is larger than ${maxBytes} bytes`);
+      return data; // stored
+    }
     if (method === 8) return zlib.inflateRawSync(data, maxBytes === undefined ? {} : { maxOutputLength: maxBytes }); // deflate
     throw new Error(`unsupported ZIP compression method ${method}`);
   }

@@ -15,21 +15,21 @@ function crc32(buf: Buffer): number {
   return ~c >>> 0;
 }
 
-/** Minimal ZIP (deflate) with the given entries in order — a real `.utcef` container. */
-export function makeZip(entries: Record<string, string>): Buffer {
+/** Minimal ZIP (deflate, or stored) with the given entries in order — a real `.utcef` container. */
+export function makeZip(entries: Record<string, string>, deflate = true): Buffer {
   const locals: Buffer[] = [];
   const centrals: Buffer[] = [];
   let offset = 0;
   for (const [entryName, content] of Object.entries(entries)) {
     const data = Buffer.from(content, 'utf8');
-    const comp = zlib.deflateRawSync(data);
+    const comp = deflate ? zlib.deflateRawSync(data) : data;
     const crc = crc32(data);
     const name = Buffer.from(entryName, 'utf8');
 
     const local = Buffer.alloc(30);
     local.writeUInt32LE(0x04034b50, 0);
     local.writeUInt16LE(20, 4);
-    local.writeUInt16LE(8, 8); // deflate
+    local.writeUInt16LE(deflate ? 8 : 0, 8);
     local.writeUInt32LE(crc, 14);
     local.writeUInt32LE(comp.length, 18);
     local.writeUInt32LE(data.length, 22);
@@ -40,7 +40,7 @@ export function makeZip(entries: Record<string, string>): Buffer {
     central.writeUInt32LE(0x02014b50, 0);
     central.writeUInt16LE(20, 4);
     central.writeUInt16LE(20, 6);
-    central.writeUInt16LE(8, 10); // deflate
+    central.writeUInt16LE(deflate ? 8 : 0, 10);
     central.writeUInt32LE(crc, 16);
     central.writeUInt32LE(comp.length, 20);
     central.writeUInt32LE(data.length, 24);
