@@ -7,6 +7,8 @@
 - Water-level sources in `/coverage`, `s104()` (in-process) and `s104Levels()`
   now report `datumValidated: true` when their separation grid passed
   tide-gauge validation in the catalog (`datum_validated`, router-data#56).
+- UTCEF predictions now know the constituents EPS2, MKS2, N4, MTM and MSQM,
+  which the FES tide atlases use.
 
 ## 0.7.1 — 2026-12-20
 
