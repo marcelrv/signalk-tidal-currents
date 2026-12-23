@@ -94,7 +94,8 @@ type NodalFamily =
   | 'M2'
   | 'K2'
   | 'L2' // M2 nodal factors times Schureman's 1/Ra and −R (depend on the perigee p too)
-  | 'M2^n' // Mⁿ overtide of M2 (M3, M4, MN4, M6, M8): f = f(M2)^(T15/2), u = (T15/2)·u(M2)
+  | 'M2^n' // Mⁿ overtide of M2 (M3, M4, MN4, N4, M6, M8): f = f(M2)^(T15/2), u = (T15/2)·u(M2)
+  | 'M2·K2' // MKS2 compound: f = f(M2)·f(K2), u = u(M2) + u(K2)
   | 'M2·K1' // MK3 compound: f = f(M2)·f(K1), u = u(M2) + u(K1)
   | 'M2²·K1' // 2MK3 compound: f = f(M2)²·f(K1), u = 2·u(M2) − u(K1)
   | 'M2⁻¹'; // S2−M2 style compounds (2SM2, MSF): f = f(M2), u = −u(M2)
@@ -137,6 +138,8 @@ export const CONSTITUENTS: Record<string, ConstituentDef> = {
   T2: C(29.9589333, 2, 0, -1, 0, 1, 0, 'none'),
   R2: C(30.0410667, 2, 0, 1, 0, -1, 180, 'none'),
   LAMBDA2: C(29.4556253, 2, -1, 0, 1, 0, 180, 'M2'),
+  EPS2: C(27.4238337, 2, -5, 4, 1, 0, 0, 'M2'),
+  MKS2: C(29.0662415, 2, -2, 4, 0, 0, 0, 'M2·K2'), // M2+K2−S2 compound
   '2SM2': C(31.0158958, 2, 2, -2, 0, 0, 0, 'M2⁻¹'),
   // Diurnal
   K1: C(15.0410686, 1, 0, 1, 0, 0, 90, 'K1'),
@@ -153,6 +156,8 @@ export const CONSTITUENTS: Record<string, ConstituentDef> = {
   SSA: C(0.0821373, 0, 0, 2, 0, 0, 0, 'none'),
   SA: C(0.0410686, 0, 0, 1, 0, 0, 0, 'none'),
   MSF: C(1.0158958, 0, 2, -2, 0, 0, 0, 'M2⁻¹'), // S2−M2 compound
+  MTM: C(1.6424078, 0, 3, 0, -1, 0, 0, 'Mf'),
+  MSQM: C(2.1139288, 0, 4, -2, 0, 0, 0, 'Mf'),
   // Shallow-water / overtides
   M3: C(43.4761563, 3, -3, 3, 0, 0, 180, 'M2^n'), // Schureman V = 3T − 3s + 3h
   MK3: C(44.0251729, 3, -2, 3, 0, 0, 90, 'M2·K1'),
@@ -160,6 +165,7 @@ export const CONSTITUENTS: Record<string, ConstituentDef> = {
   M4: C(57.9682084, 4, -4, 4, 0, 0, 0, 'M2^n'),
   MS4: C(58.9841042, 4, -2, 2, 0, 0, 0, 'M2'),
   MN4: C(57.4238337, 4, -5, 4, 1, 0, 0, 'M2^n'),
+  N4: C(56.879459, 4, -6, 4, 2, 0, 0, 'M2^n'),
   S4: C(60.0, 4, 0, 0, 0, 0, 0, 'none'),
   M6: C(86.9523127, 6, -6, 6, 0, 0, 0, 'M2^n'),
   S6: C(90.0, 6, 0, 0, 0, 0, 0, 'none'),
@@ -254,10 +260,17 @@ function computeNodeFactors(def: ConstituentDef, a: AstroArgs): { f: number; u: 
     case 'M2^n': {
       const fM2 = 1.0004 - 0.0373 * cN + 0.0002 * c2N;
       const uM2 = -2.14 * sN;
-      // M3/M4/MN4/M6/M8 = M2^(T15/2) — power follows the harmonic order
+      // M3/M4/MN4/N4/M6/M8 = M2^(T15/2) — power follows the harmonic order
       // (Schureman: f(Mⁿ) = f(M2)^(n/2), u(Mⁿ) = (n/2)·u(M2)).
       const order = def.combo.T15 / 2;
       return { f: Math.pow(fM2, order), u: order * uM2 };
+    }
+    case 'M2·K2': {
+      const fM2 = 1.0004 - 0.0373 * cN + 0.0002 * c2N;
+      const uM2 = -2.14 * sN;
+      const fK2 = 1.0241 + 0.2863 * cN + 0.0083 * c2N - 0.0015 * c3N;
+      const uK2 = -17.74 * sN + 0.68 * s2N - 0.04 * s3N;
+      return { f: fM2 * fK2, u: uM2 + uK2 };
     }
     case 'M2·K1': {
       const fM2 = 1.0004 - 0.0373 * cN + 0.0002 * c2N;

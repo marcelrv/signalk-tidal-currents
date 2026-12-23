@@ -47,6 +47,8 @@ async function ensureData(): Promise<boolean> {
   return true;
 }
 
+const angleDiff = (a: number, b: number): number => ((((a - b) % 360) + 540) % 360) - 180;
+
 const available = await ensureData();
 
 test('OpenCPN HARMONICS_NO_US real-data integration', { skip: !available && 'data unavailable (offline?)' }, async (t) => {
@@ -114,14 +116,34 @@ test('OpenCPN HARMONICS_NO_US real-data integration', { skip: !available && 'dat
     // (XTide congen, Schureman 1958). This is UTCEF's reference convention (§5.0).
     const { names, firstYear, numYears, equilibrium, nodeFactor } = data.constituents;
     const fileName = (c: string): string => (c === 'LAMBDA2' ? 'LDA2' : c);
+    const row = (c: string): number => {
+      const k = names.indexOf(fileName(c));
+      assert.ok(k >= 0, `${c} missing from the file`);
+      return k;
+    };
+    // The file has no MTM (3s − p) and MSQM (4s − 2h). MF is 2s, MM is s − p and
+    // N2 − NU2 is 2p − 2h (their u cancels), so the sums below give both. f is MF's.
+    const DERIVED: Record<string, [string, number][]> = {
+      MTM: [
+        ['MF', 1],
+        ['MM', 1],
+      ],
+      MSQM: [
+        ['MF', 1],
+        ['MM', 2],
+        ['N2', 1],
+        ['NU2', -1],
+      ],
+    };
     for (const name of Object.keys(CONSTITUENTS)) {
-      const k = names.indexOf(fileName(name));
-      assert.ok(k >= 0, `${name} missing from the file`);
+      const terms = (DERIVED[name] ?? [[name, 1]]).map(([c, n]) => [row(c), n]);
+      const k = terms[0][0];
       for (let y = 0; y < numYears; y++) {
         const year = firstYear + y;
         const v0 = equilibriumArg(astronomicalArgs(Date.UTC(year, 0, 1)), name)!;
         const nf = nodeFactors(astronomicalArgs(Date.UTC(year, 6, 2)), name)!;
-        const d = ((((v0 + nf.u - equilibrium[k][y]) % 360) + 540) % 360) - 180;
+        const ref = terms.reduce((sum, [r, n]) => sum + n * equilibrium[r][y], 0);
+        const d = angleDiff(v0 + nf.u, ref);
         assert.ok(Math.abs(d) < 0.3, `${name} ${year}: V0+u off by ${d.toFixed(2)}°`);
         assert.ok(Math.abs(nf.f - nodeFactor[k][y]) < 0.003, `${name} ${year}: f ${nf.f.toFixed(4)} vs ${nodeFactor[k][y]}`);
       }
