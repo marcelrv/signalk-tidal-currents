@@ -66,6 +66,8 @@ export interface StaticCatalogFile {
   to_datum?: string;
   /** Separation grids only; never `raw`. */
   datum_method?: string;
+  /** Separation grids only (catalog 1.1.0): true when this exact grid (matching sha256) passed tide-gauge validation. */
+  datum_validated?: boolean;
   /** Spec: required. Real catalog has been observed omitting it on some entries — treat as optional. */
   url?: string;
   sha256?: string;
@@ -323,6 +325,10 @@ function validateSeparationFile(raw: any, sourceId: string, warnings: string[]):
   // Spec §10: the method must be allowed for the datum it converts from or to.
   if (!datumMethodPairAllowed(f.from_datum, f.datum_method) && !datumMethodPairAllowed(f.to_datum, f.datum_method)) {
     warnings.push(`${where}: datum_method "${f.datum_method}" is allowed for neither "${f.from_datum}" nor "${f.to_datum}" — dropped`);
+    return null;
+  }
+  if (f.datum_validated !== undefined && typeof f.datum_validated !== 'boolean') {
+    warnings.push(`${where}: datum_validated is not a boolean — dropped`);
     return null;
   }
   return f;

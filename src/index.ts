@@ -862,8 +862,8 @@ const s100OpenApi = {
           '`igld85`, `lwd` have no code yet (null, not eligible). `datum_method`: `raw`, `model_mdt`, `model_mean`, `provider_field`, ' +
           '`official_grid`, `tide_model_grid`. A file is S-104 eligible when its datum has a code, is not `model_native` and the method ' +
           'is not `raw`; otherwise through a datum-separation grid of the same region with the identical grid (`level_to = level_from + separation`, chart datum preferred): ' +
-          "`datum` / `datumMethod` stay the file's own, `servedDatum` / `via` / `s100VerticalDatum` describe what is served. `datumValidated` is always false until the " +
-          "tide-gauge validation of router-data#56. `nodesInBox` counts the box's nodes with a value (in the first slot that has one; for a not-eligible series, in any slot); a series with none is not listed. " +
+          "`datum` / `datumMethod` stay the file's own, `servedDatum` / `via` / `s100VerticalDatum` describe what is served. `datumValidated` is true when " +
+          "the served datum's separation grid passed tide-gauge validation (router-data#56), else false. `nodesInBox` counts the box's nodes with a value (in the first slot that has one; for a not-eligible series, in any slot); a series with none is not listed. " +
           'A water-level source id is the manifest install id (suffixed `@<datum>:<grid>` when one install yields several series), or `wl:<file>` for a hand-dropped file. A water-level load that fails is logged and left out: the currents answer is unaffected.',
         parameters: [
           S100_BBOX_PARAM,
@@ -1087,7 +1087,7 @@ const s100OpenApi = {
           'GET generates the file through the SAME queue and buffer pool as /s111 (one generation at a time across both routes, up to 4 more ' +
           'requests wait, requests with the same ETag share one run; a full queue is a 503 with `Retry-After`). HEAD runs the same checks and answers ' +
           'the headers of the 200 without generating (no `Content-Length`). Registered on `/plugins/signalk-tidal-currents` only. ' +
-          'No datum is checked against tide-gauge data yet: the in-process answer says `datumValidated: false` (as /coverage). ' +
+          'The in-process answer carries `datumValidated: true` only when every contributing source passed tide-gauge validation (as /coverage). ' +
           'Also available in process: `s104(bbox, opts)` on the separate `tidalCurrentsS100` PropertyValue (`apiVersion` 1), with the same answers from the same code: ' +
           'the options are `start`, `end`, `source`, `verticalDatum` and `res` plus `ifNoneMatch` and `signal`; it resolves with ' +
           '`{ notModified: true, etag, fileName }` on a match, otherwise `{ notModified: false, etag, fileName, size, source, layout: "grid", dataCodingFormat: 2, verticalDatum, servedDatum, datumValidated, pipeTo(writable), chunks(), bytes(), destroy() }` ' +
@@ -1455,9 +1455,8 @@ const s100OpenApi = {
           },
           datumValidated: {
             type: 'boolean',
-            enum: [false],
             description:
-              'Water level: always false for now. The datum comes from the catalog and the file name, not from a check against tide-gauge data (router-data#56).',
+              'Water level: true when the served datum passed tide-gauge validation (catalog `datum_validated`, router-data#56), else false.',
           },
           s100VerticalDatum: {
             type: 'integer',

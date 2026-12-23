@@ -415,15 +415,31 @@ export async function startPlannedCompanions(
  * starts nothing, when there is no water-level install.
  */
 /**
- * A water level whose catalog conversion now points at another grid, one that is already installed, lists that
- * grid in `datumDeps` (replacing the old id, which becomes deletable). Where the catalog cannot resolve a grid
- * the recorded ids stay. Writes only when something changes.
+ * Reconciles manifest datum metadata against the latest catalog:
+ * - A water level whose catalog conversion now points at another already-installed grid updates `datumDeps`.
+ * - A separation-grid install whose filename and sha256 match the catalog syncs `datumValidated` without re-downloading.
+ * Writes only when something changes.
  */
-export function reconcileDatumDeps(deps: { manifestPath: string; dataDir: string }, doc: CatalogDocument): void {
+export function reconcileDatumDeps(
+  deps: { manifestPath: string; dataDir: string; onDataChanged?(reason?: 'download' | 'delete'): void },
+  doc: CatalogDocument,
+): boolean {
   const raw = readManifest(deps.manifestPath);
   const present = new Set(presentManifest(raw, deps.dataDir).installs.map((i) => i.id));
   let changed = false;
   const installs = raw.installs.map((w) => {
+    if (w.type === 'grib2-datum-separation') {
+      if (!w.filename || !w.sha256) return w;
+      const src = doc.sources.find((s) => s.id === w.catalogSourceId && s.type === 'grib2-datum-separation');
+      const catFile = src?.files.find((f) => !isTemplateFile(f) && f.filename === w.filename && f.sha256 === w.sha256);
+      if (!catFile || isTemplateFile(catFile)) return w;
+      const want = catFile.datum_validated === true;
+      if ((w.datumValidated === true) === want) return w;
+      changed = true;
+      if (want) return { ...w, datumValidated: true };
+      const { datumValidated: _drop, ...rest } = w;
+      return rest;
+    }
     if (w.type !== 'grib2-waterlevel') return w;
     const found = catalogFileOf(doc, w);
     const via = found ? companionEligibility(found.source, found.file, doc).via : undefined;
@@ -433,7 +449,11 @@ export function reconcileDatumDeps(deps: { manifestPath: string; dataDir: string
     changed = true;
     return { ...w, datumDeps: [gridId] };
   });
-  if (changed) writeManifestAtomic(deps.manifestPath, { ...raw, installs });
+  if (changed) {
+    writeManifestAtomic(deps.manifestPath, { ...raw, installs });
+    deps.onDataChanged?.('download');
+  }
+  return changed;
 }
 
 async function repairMissingGrids(deps: CompanionDeps, doc: CatalogDocument): Promise<void> {

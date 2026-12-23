@@ -69,6 +69,8 @@ export interface ManifestInstall {
   /** Separation-grid installs: the datums the grid converts between (`level_to = level_from + separation`); `regionId` and `datumMethod` above are the grid's. */
   fromDatum?: string;
   toDatum?: string;
+  /** Separation-grid installs: true when the catalog marks this exact grid (matching sha256) as tide-gauge validated (router-data#56). */
+  datumValidated?: boolean;
 }
 
 /** True for the two 1.1.0 types that live under `waterlevel/` and never take part in the currents stack. */
