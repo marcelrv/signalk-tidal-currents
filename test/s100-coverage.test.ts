@@ -926,7 +926,8 @@ test('isoDuration', () => {
 const SRC = path.join(HERE, '..', 'src');
 
 /** Specifiers that are S-100 code or its dependencies: s100*.js / bbox modules, `s100/...` paths, @dirkwa/s-100 and h5wasm. */
-const S100_SPECIFIER = /(^|\/)(s100[A-Za-z0-9]*|bbox)(\.js)?$|(^|\/)s100\/|^@dirkwa\/s-100(\/|$)|^h5wasm(\/|$)/;
+const S100_SPECIFIER =
+  /(^|\/)(s100[A-Za-z0-9]*|bbox|heightGrid|waterLevelStore|gribwaterlevel)(\.js)?$|(^|\/)s100\/|^@dirkwa\/s-100(\/|$)|^h5wasm(\/|$)/;
 
 /** [start, end) offsets of the brace-delimited body of `function <name>(` in `code`, or undefined. */
 function functionBodyRange(code: string, name: string): [number, number] | undefined {
@@ -1086,7 +1087,7 @@ process.exit(0);
         .map((l) => l.slice(5));
     // The plugin's own modules (dist/*.js, whatever the checkout path is).
     const own = (u: string) => /\/dist\/[^/]+\.js$/.test(u);
-    const s100 = (u: string) => /\/(s100[A-Za-z0-9]*|bbox)\.js$/.test(u);
+    const s100 = (u: string) => /\/(s100[A-Za-z0-9]*|bbox|heightGrid|waterLevelStore|gribwaterlevel)\.js$/.test(u);
     // Robust option: a pattern, not a fixed list of core modules (a new core module must not need a test edit), but the
     // pattern covers every S-100 module and the handle file is checked by name below.
     assert.deepEqual(loads(0, served).filter(own).filter(s100), [], 'S-100 code was loaded before /coverage was called');

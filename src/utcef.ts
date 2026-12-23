@@ -18,9 +18,12 @@
  *     `relative_time_offset` implementation, which needs reference-port HW).
  *   - `relative_time_offset` — not yet implemented (needs HW/range-ratio from
  *     a reference height station); such features are counted but skipped.
+ *   - height grids (UTCEF 1.2.0 §5.4) — only NOTED here (`UtcefData.heightGrids`);
+ *     a grid in an additional member is never inflated (one that is the primary
+ *     document is parsed and dropped). `heightGrid.ts` reads them lazily.
  *
- * A `.utcef` file is a standard ZIP archive (like `.apk`/`.docx`) containing a
- * single `*.json` payload member; the container is detected by magic bytes, so
+ * A `.utcef` file is a standard ZIP archive (like `.apk`/`.docx`) whose first
+ * `*.json` member is the payload; the container is detected by magic bytes, so
  * a raw-JSON `.utcef` and the deprecated gzip `.utcef.gz` are also accepted.
  */
 
@@ -58,6 +61,22 @@ export interface UtcefGridDescriptor {
   dlat: number;
   nx: number;
   ny: number;
+}
+
+/** Where the height grid (UTCEF 1.2.0 §5.4) of one file is: what the startup load notes. */
+export interface HeightGridRef {
+  /** ZIP member that holds it; null = the primary document itself (a heights-only file). */
+  member: string | null;
+  /** Declared size of the uncompressed member (`members[].size_bytes`); absent for a heights-only file. */
+  sizeBytes?: number;
+  /** Declared hex SHA-256 of the uncompressed member, when given. */
+  sha256?: string;
+}
+
+/** A height grid of a loaded directory: its file (relative path) and that file's `size:mtime` as this load saw it. */
+export interface HeightGridFile extends HeightGridRef {
+  file: string;
+  sig: string;
 }
 
 export const UTCEF_EXT_RE = /\.utcef(\.gz)?$/i;
@@ -119,6 +138,8 @@ export interface UtcefData {
   dataSources?: UtcefDataSource[];
   /** Optional regular-grid descriptors by relative filename (`metadata.grid`, UTCEF 1.1.0 §4.1). */
   grids?: Record<string, UtcefGridDescriptor>;
+  /** Files that hold a height grid, in file order (see `HeightGridRef`); absent when none does. Such a file may have no current station at all. */
+  heightGrids?: HeightGridFile[];
   currentStations: UtcefCurrentStation[];
   /** Count of parsed height features (retained for future use, not published). */
   heightStationCount: number;
@@ -137,6 +158,37 @@ function toMsPerSecond(unit: string | undefined): number {
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
 
+/** A valid lattice descriptor (`metadata.grid`, §4.1; `height_grid.grid`, §5.4), or null. */
+export function parseGridDescriptor(g: any): UtcefGridDescriptor | null {
+  const num = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v);
+  const count = (v: unknown): v is number => typeof v === 'number' && Number.isInteger(v) && v >= 1;
+  if (!g || typeof g !== 'object' || !num(g.lon0) || !num(g.lat0) || !num(g.dlon) || !num(g.dlat) || !count(g.nx) || !count(g.ny))
+    return null;
+  if (g.lon0 < -180 || g.lon0 > 360 || g.lat0 < -90 || g.lat0 > 90 || g.dlon <= 0 || g.dlat <= 0) return null;
+  if (g.lat0 + g.dlat * (g.ny - 1) > 90 + 1e-6 || g.dlon * (g.nx - 1) > 360 + 1e-6) return null;
+  return { lon0: g.lon0, lat0: g.lat0, dlon: g.dlon, dlat: g.dlat, nx: g.nx, ny: g.ny };
+}
+
+/** The height grid a primary document declares (§4.3) or is (§5.4); undefined when there is none, or a declaration that cannot be used (warned). */
+function heightGridRef(meta: any, sourceLabel: string, warnings: string[]): HeightGridRef | undefined {
+  if (meta.content === 'height_grid') return { member: null };
+  const declared: any[] = Array.isArray(meta.members) ? meta.members.filter((m: any) => m?.content === 'height_grid') : [];
+  if (declared.length === 0) return undefined;
+  const { name, size_bytes: size, sha256 } = declared[0];
+  const plainName = typeof name === 'string' && /^[^/\\]+\.json$/i.test(name) && !name.includes('..');
+  if (
+    declared.length > 1 ||
+    !plainName ||
+    !Number.isSafeInteger(size) ||
+    size <= 0 ||
+    (sha256 !== undefined && typeof sha256 !== 'string')
+  ) {
+    warnings.push(`${sourceLabel}: invalid height grid declaration in metadata.members — height grid ignored`);
+    return undefined;
+  }
+  return { member: name, sizeBytes: size, ...(sha256 !== undefined ? { sha256 } : {}) };
+}
+
 /** Parse one UTCEF document (already-decompressed JSON text) into current stations. */
 export function parseUtcef(
   text: string,
@@ -150,6 +202,7 @@ export function parseUtcef(
   citationRequired?: string;
   dataSources?: UtcefDataSource[];
   grid?: UtcefGridDescriptor;
+  heightGrid?: HeightGridRef;
   currentStations: UtcefCurrentStation[];
   heightStationCount: number;
   unsupportedFeatureCount: number;
@@ -172,40 +225,9 @@ export function parseUtcef(
   }
   const requireChartDatum = major === 1 && Number.isFinite(minor) && minor >= 1;
 
-  let grid: UtcefGridDescriptor | undefined;
-  if (meta.grid !== undefined) {
-    const g = meta.grid;
-    if (
-      g &&
-      typeof g === 'object' &&
-      typeof g.lon0 === 'number' &&
-      Number.isFinite(g.lon0) &&
-      g.lon0 >= -180 &&
-      g.lon0 <= 360 &&
-      typeof g.lat0 === 'number' &&
-      Number.isFinite(g.lat0) &&
-      g.lat0 >= -90 &&
-      g.lat0 <= 90 &&
-      typeof g.dlon === 'number' &&
-      Number.isFinite(g.dlon) &&
-      g.dlon > 0 &&
-      typeof g.dlat === 'number' &&
-      Number.isFinite(g.dlat) &&
-      g.dlat > 0 &&
-      typeof g.nx === 'number' &&
-      Number.isInteger(g.nx) &&
-      g.nx >= 1 &&
-      typeof g.ny === 'number' &&
-      Number.isInteger(g.ny) &&
-      g.ny >= 1 &&
-      g.lat0 + g.dlat * (g.ny - 1) <= 90 + 1e-6 &&
-      g.dlon * (g.nx - 1) <= 360 + 1e-6
-    ) {
-      grid = { lon0: g.lon0, lat0: g.lat0, dlon: g.dlon, dlat: g.dlat, nx: g.nx, ny: g.ny };
-    } else {
-      warnings.push(`${sourceLabel}: malformed metadata.grid — ignored`);
-    }
-  }
+  const grid = meta.grid === undefined ? undefined : (parseGridDescriptor(meta.grid) ?? undefined);
+  if (meta.grid !== undefined && !grid) warnings.push(`${sourceLabel}: malformed metadata.grid — ignored`);
+  const heightGrid = heightGridRef(meta, sourceLabel, warnings);
 
   const features: any[] = Array.isArray(doc?.dataset?.features) ? doc.dataset.features : [];
   const currentStations: UtcefCurrentStation[] = [];
@@ -346,6 +368,7 @@ export function parseUtcef(
     citationRequired: meta.citation_required,
     dataSources,
     grid,
+    heightGrid,
     currentStations,
     heightStationCount,
     unsupportedFeatureCount,
@@ -353,13 +376,13 @@ export function parseUtcef(
 }
 
 /**
- * Extract the JSON payload from a UTCEF `.utcef` ZIP archive (spec: "Container").
- * A `.utcef` file is an ordinary ZIP containing a single `*.json` member —
- * this reads the central directory and inflates the first `.json` entry.
+ * Inflate one JSON member of a UTCEF `.utcef` ZIP archive (spec: "Container"):
+ * the primary member (the first `.json` entry of the central directory), or the
+ * entry called `member`. Inflating stops with an error beyond `maxBytes`.
  * Kept dependency-free (Node has gzip/inflate in `zlib` but no ZIP container
  * reader), consistent with the plugin's from-scratch GRIB2 decoder.
  */
-function unzipJsonMember(buf: Buffer): string {
+function unzipJsonMember(buf: Buffer, member?: string, maxBytes?: number): Buffer {
   const EOCD_SIG = 0x06054b50; // End Of Central Directory
   const CEN_SIG = 0x02014b50; // Central directory file header
   const LOC_SIG = 0x04034b50; // Local file header
@@ -387,28 +410,36 @@ function unzipJsonMember(buf: Buffer): string {
     const lhOffset = buf.readUInt32LE(cd + 42);
     const name = buf.toString('utf8', cd + 46, cd + 46 + nameLen);
     cd += 46 + nameLen + extraLen + commentLen;
-    if (!/\.json$/i.test(name)) continue;
+    if (member === undefined ? !/\.json$/i.test(name) : name !== member) continue;
 
     if (buf.readUInt32LE(lhOffset) !== LOC_SIG) throw new Error('corrupt ZIP: bad local header');
     const lNameLen = buf.readUInt16LE(lhOffset + 26);
     const lExtraLen = buf.readUInt16LE(lhOffset + 28);
     const dataStart = lhOffset + 30 + lNameLen + lExtraLen;
     const data = buf.subarray(dataStart, dataStart + compSize);
-    if (method === 0) return data.toString('utf8'); // stored
-    if (method === 8) return zlib.inflateRawSync(data).toString('utf8'); // deflate
+    if (method === 0) {
+      if (maxBytes !== undefined && data.length > maxBytes) throw new Error(`ZIP member is larger than ${maxBytes} bytes`);
+      return data; // stored
+    }
+    if (method === 8) return zlib.inflateRawSync(data, maxBytes === undefined ? {} : { maxOutputLength: maxBytes }); // deflate
     throw new Error(`unsupported ZIP compression method ${method}`);
   }
-  throw new Error('ZIP archive contains no .json member');
+  throw new Error(member === undefined ? 'ZIP archive contains no .json member' : `ZIP archive contains no member '${member}'`);
+}
+
+/** One named member of a `.utcef` ZIP archive, uncompressed, at most `maxBytes` long. Throws when it is missing, damaged or longer. */
+export function readUtcefMember(buf: Buffer, member: string, maxBytes: number): Buffer {
+  if (buf.length < 2 || buf[0] !== 0x50 || buf[1] !== 0x4b) throw new Error('not a ZIP archive');
+  return unzipJsonMember(buf, member, maxBytes);
 }
 
 /**
- * Read a single UTCEF file into its JSON text, detecting the container by magic
+ * The JSON text of a UTCEF file's primary document, detecting the container by magic
  * bytes rather than extension: ZIP (`50 4B`, the spec container), gzip
  * (`1F 8B`, deprecated `.utcef.gz`), or raw JSON (anything else).
  */
-function readUtcefFile(full: string): string {
-  const buf = fs.readFileSync(full);
-  if (buf.length >= 2 && buf[0] === 0x50 && buf[1] === 0x4b) return unzipJsonMember(buf); // "PK"
+export function utcefPrimaryText(buf: Buffer): string {
+  if (buf.length >= 2 && buf[0] === 0x50 && buf[1] === 0x4b) return unzipJsonMember(buf).toString('utf8'); // "PK"
   if (buf.length >= 2 && buf[0] === 0x1f && buf[1] === 0x8b) return zlib.gunzipSync(buf).toString('utf8');
   return buf.toString('utf8');
 }
@@ -489,6 +520,7 @@ export function loadUtcefDir(dir: string, cache?: UtcefFileCache): UtcefData | n
   let citationRequired: string | undefined;
   let dataSources: UtcefDataSource[] | undefined;
   let grids: Record<string, UtcefGridDescriptor> | undefined;
+  const heightGrids: HeightGridFile[] = [];
   let heightStationCount = 0;
   let unsupportedFeatureCount = 0;
 
@@ -513,7 +545,7 @@ export function loadUtcefDir(dir: string, cache?: UtcefFileCache): UtcefData | n
         fileWarnings = [];
         parsed = null;
         try {
-          parsed = parseUtcef(readUtcefFile(full), name, fileWarnings);
+          parsed = parseUtcef(utcefPrimaryText(fs.readFileSync(full)), name, fileWarnings);
         } catch (e) {
           fileWarnings.push(`${name}: ${e instanceof Error ? e.message : String(e)}`);
         }
@@ -538,6 +570,11 @@ export function loadUtcefDir(dir: string, cache?: UtcefFileCache): UtcefData | n
     warnings.push(...entry.warnings);
     const parsed = entry.parsed;
     if (!parsed) continue;
+    if (parsed.heightGrid) {
+      heightGrids.push({ file: name, sig, ...parsed.heightGrid });
+      // Heights only: nothing for the currents, its metadata included.
+      if (parsed.heightGrid.member === null && parsed.currentStations.length === 0) continue;
+    }
     if (!title) title = parsed.title;
     if (!copyright) copyright = parsed.copyright;
     if (!license) license = parsed.license;
@@ -586,6 +623,7 @@ export function loadUtcefDir(dir: string, cache?: UtcefFileCache): UtcefData | n
     citationRequired,
     dataSources,
     ...(grids ? { grids } : {}),
+    ...(heightGrids.length > 0 ? { heightGrids } : {}),
     currentStations,
     heightStationCount,
     unsupportedFeatureCount,
@@ -611,8 +649,8 @@ export interface UtcefSample extends CurrentSample {
 let termsTimeMs = NaN;
 let terms = new Map<string, { base: number; f: number } | null>();
 
-/** Memoized base phase and nodal factor for a constituent at timeMs; null if unknown. */
-function constituentTerms(timeMs: number, name: string): { base: number; f: number } | null {
+/** Memoized base phase (deg) and nodal factor for a constituent at timeMs; null if unknown. */
+export function constituentTerms(timeMs: number, name: string): { base: number; f: number } | null {
   if (timeMs !== termsTimeMs) {
     termsTimeMs = timeMs;
     terms = new Map();
