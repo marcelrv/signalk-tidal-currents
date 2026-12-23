@@ -786,6 +786,7 @@ export function createDownloadEngine(opts: DownloadEngineOptions): DownloadEngin
         if (wanted.from_datum !== undefined) install.fromDatum = wanted.from_datum;
         if (wanted.to_datum !== undefined) install.toDatum = wanted.to_datum;
         if (wanted.datum_method !== undefined) install.datumMethod = wanted.datum_method;
+        if (wanted.datum_validated === true) install.datumValidated = true;
       }
       const manifest = readManifest(opts.manifestPath);
       const previousStatic = manifest.installs.find((i) => i.id === install.id);
