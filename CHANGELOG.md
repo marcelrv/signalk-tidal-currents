@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- UTCEF predictions now know the constituents EPS2, MKS2, N4, MTM and MSQM,
+  which the FES tide atlases use.
+
 ## 0.7.1 — 2026-12-20
 
 ### Added

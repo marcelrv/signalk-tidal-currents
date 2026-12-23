@@ -315,7 +315,8 @@ stepMs?, source?}, opts)` → `S111Data` with `layout: 'stations'` (4b): one
   year tables. Correctness is anchored in tests by the identity
   _dV₀/dt == catalog speed_ for every constituent, and by comparing V₀ + u
   and f with XTide's Schureman year tables (pinned values, plus the full
-  OpenCPN table when cached).
+  OpenCPN table when cached; MTM and MSQM are not in it, so they are
+  compared with sums of its other rows).
 - `src/utcef.ts` — UTCEF source. Parses `*.utcef` / `*.utcef.gz` (gzip via
   built-in `zlib`); implements `harmonic_constituents_currents` (full 2D
   u/v vectors → always direction-capable, unlike legacy reference
