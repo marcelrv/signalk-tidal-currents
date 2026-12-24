@@ -52,6 +52,9 @@ export async function loadLevel(state: ApiState): Promise<WaterLevelData | null>
   const holder = state.waterLevel;
   if (!holder) return null;
   try {
+    // The holder takes its height grids from the UTCEF source, which has a throttle of its own.
+    state.utcef?.invalidate();
+    state.utcef?.get();
     holder.refresh?.(); // a hand change in the water-level files is seen now, not after the throttle
     return await holder.get();
   } catch (e) {

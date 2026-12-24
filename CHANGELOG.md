@@ -4,9 +4,9 @@
 
 ### Added
 
-- Astronomical tide heights for S-104: `/coverage`, `/s104`, `s104()` and
-  `s104Levels()` now serve the height grids that UTCEF 1.2.0 files can hold,
-  for any date. Where a forecast with the same datum exists it goes first; a
+- Astronomical tide heights for S-104: `/s104`, `s104()` and `s104Levels()`
+  now serve the height grids that UTCEF 1.2.0 files can hold, for any date,
+  and `/coverage` lists them. Where a forecast with the same datum exists it goes first; a
   forecast in MSL only needs `verticalDatum=3` once a LAT tide is installed.
   The tide counts towards the size limit of merged requests.
   A new `step` option sets their time step (default 30 minutes).

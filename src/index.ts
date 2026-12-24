@@ -469,7 +469,7 @@ function pluginConstructor(app: any) {
       // disk, since the snapshot's current ETags come from live file stats while the loaders re-stat at most once a minute
       // (water level: the snapshot refreshes the holder itself, and its ETags hash the load signatures).
       // Note: a broken harmonic pair, or a GRIB/UTCEF directory with an unstable file (pendingRetry), is re-parsed on each run
-      // while somebody listens (a run is at most one per debounce window and only after a trigger); accepted.
+      // while somebody listens (at most one run per debounce window; an unstable UTCEF file triggers the next run itself until it settles); accepted.
       state.refreshSources = () => {
         if (harmonicStamp() !== loadedStamp) attemptLoad();
         state.grib?.invalidate();

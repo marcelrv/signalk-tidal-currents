@@ -22,6 +22,7 @@ import { levelDataAt } from '../dist/harmonicLevel.js';
 import { heightsAt, parseHeightGrid } from '../dist/heightGrid.js';
 import pluginConstructor from '../dist/index.js';
 import { buildCoverage, coverageSnapshot, waterLevelSourcesOf } from '../dist/s100Coverage.js';
+import { snapshotNow } from '../dist/s100Events.js';
 import { levelClaimedByHigher, sampleS104Grid } from '../dist/s100SampleLevel.js';
 import { S100BudgetError } from '../dist/s100Sample.js';
 import { S104Request, parseS104Query, s104Contributing, s104Etag, s104FileName } from '../dist/s100S104.js';
@@ -76,7 +77,9 @@ interface Setup {
   /** How often the holder reported changed data. */
   reloads(): number;
 }
-function setup(opts: { tide?: Buffer | null; grib?: Record<string, EncodeField[]>; installs?: unknown[] } = {}): Setup {
+function setup(
+  opts: { tide?: Buffer | null; grib?: Record<string, EncodeField[]>; installs?: unknown[]; throttleMs?: number } = {},
+): Setup {
   const dir = fs.mkdtempSync(path.join(ROOT, 'harm-'));
   if (opts.tide !== null) fs.writeFileSync(path.join(dir, 'tide.utcef'), opts.tide ?? combined(tideDoc()));
   for (const [name, fields] of Object.entries(opts.grib ?? {})) {
@@ -88,7 +91,7 @@ function setup(opts: { tide?: Buffer | null; grib?: Record<string, EncodeField[]
   let clock = 0;
   let loads = 0;
   let reloads = 0;
-  const utcef = createUtcefSource(dir, 0);
+  const utcef = createUtcefSource(dir, opts.throttleMs ?? 0);
   const holder = createWaterLevelHolder(
     dir,
     manifest,
@@ -284,6 +287,8 @@ test('/s104 merged: two overlapping height grids, the first by rank owns the sha
     lv.points.map((p) => p.source),
     [null, 'wl:z.utcef'],
   );
+  const cutOff = await createS100Api(two.state, () => true).s104Levels([[5.09, 53.12]], iso(T0), iso(T0 + 24 * HOUR), { step: 'PT1S' });
+  assert.equal(cutOff.points[0].source, null, 'also when the window has more steps than a tide gets: no 413');
   assert.equal((await sampled(data, request({ source: 'wl:z.utcef' }))).instances[0].datasetId, 'wl:z.utcef');
 });
 
@@ -379,6 +384,15 @@ test('/coverage: an astronomical source: any time, no run, the install id it sha
   s.tick();
   const changed = coverageSnapshot(s.state, await s.data()).find((x) => x.quantity === 'waterLevel' && x.id === 'nl-hd')!;
   assert.notEqual(changed.etag, etag);
+});
+
+test('change events: a UTCEF file replaced by hand shows its new tide in the next snapshot, whatever the UTCEF throttle', async () => {
+  const s = setup({ throttleMs: 3_600_000 });
+  const tideOf = async () => [...(await snapshotNow(s.state)).values()].find((x) => x.quantity === 'waterLevel')!.etag;
+  const before = await tideOf();
+  assert.equal(await tideOf(), before);
+  fs.writeFileSync(path.join(s.dir, 'tide.utcef'), combined(tideDoc((d) => (d.height_grid.mean_sea_level[0] = 12345))));
+  assert.notEqual(await tideOf(), before);
 });
 
 test('s104Levels: the heights of the file, as an astronomical source without a run', async () => {

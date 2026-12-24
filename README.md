@@ -561,7 +561,9 @@ interface TidalCurrentsS100ApiV1 {
   weather, from a UTCEF 1.2.0 height grid) is predicted for any time, every
   `step` (default 30 minutes); in a merged file it fills in where no forecast
   of the same datum has a value, before and after the forecast, and in gaps of
-  more than 6 hours between its times. It counts towards the budget of a merged
+  more than 6 hours between its times (not where a second forecast covers such
+  a gap: the first forecast hides the second there and the second hides the
+  tide, so there is no value). The tide counts towards the budget of a merged
   request, also where a forecast hides it: use a larger `step`, or the forecast
   as `source`, if that gives a 413. The datum decides first: with a tide
   in LAT and a forecast in MSL only, merged gives the tide; ask for the

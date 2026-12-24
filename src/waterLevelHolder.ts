@@ -71,6 +71,7 @@ export function createWaterLevelHolder(
   const noGrids = (): HeightGridMemory => ({ grids: [], warnings: [], unread: [] });
   let memory = noGrids();
   let triedAt = -Infinity;
+  /** Reads all of it: a file on a bad card can open and still fail to read, and a reload costs far more (all forecasts). */
   const readable = (file: string): boolean => {
     try {
       fs.readFileSync(path.join(dataDir, file));

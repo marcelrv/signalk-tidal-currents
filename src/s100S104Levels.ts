@@ -221,8 +221,11 @@ async function answerGroup(
         heights.push(h);
         slots.push(slot);
       }
-      // The slots stop at a limit before the window does and a forecast owns them all: too many times, not no data.
-      if (!any && series.windowSteps !== undefined && slotIdx.length === series.slots.length) return { served, over: true };
+      // The slots stop at a limit before the window does and a forecast owns them all: too many times, not no data. (What
+      // another tide owns, it owns at any time: no data.)
+      const cutOff = series.windowSteps !== undefined && slotIdx.length === series.slots.length;
+      const tides = higher.filter((h) => h.harmonic);
+      if (!any && cutOff && !levelClaimedByHigher(tides, series, node.lat, node.lon, env.start)) return { served, over: true };
       if (any) hit = { series, node, times, heights, slots };
     }
     if (hit) {
