@@ -47,6 +47,8 @@ interface GridConstituent {
 export interface HeightGrid {
   /** Path of the `.utcef` file under the Data Directory. */
   file: string;
+  /** `size:mtimeMs` of the file it was read from; empty when parsed from text. */
+  sig: string;
   /** The lattice; node n is at `lon0 + i[n] * dlon`, `lat0 + j[n] * dlat`. */
   grid: UtcefGridDescriptor;
   i: Int32Array;
@@ -131,7 +133,7 @@ export function parseHeightGrid(text: string, file: string, warnings: string[]):
     warnings.push(`${file}: height grid: ${what} — left out`);
   }
 
-  return { file, grid, i, j, meanLevel, constituents, ...verticalOf(meta.vertical, hg.datum_source, n) };
+  return { file, sig: '', grid, i, j, meanLevel, constituents, ...verticalOf(meta.vertical, hg.datum_source, n) };
 }
 
 /** The datum of a grid from its own metadata (never from the file name or the catalog). */
@@ -155,37 +157,60 @@ function verticalOf(vertical: any, datumSource: unknown, n: number): Pick<Height
   return { datum: resolveServedDatum(datum, method), datumSource: ints(datumSource, n, 0, sources.length - 1, 'datum_source') };
 }
 
-/** Tide height of every node above the grid's datum at an instant, metres (into `out` when given). */
-export function heightsAt(grid: HeightGrid, timeMs: number, out: Float32Array = new Float32Array(grid.meanLevel.length)): Float32Array {
-  out.set(grid.meanLevel);
-  for (const c of grid.constituents) {
+/** Tide height above the grid's datum at an instant, metres, by node index. The terms of the instant are computed once, here. */
+export function heightsAt(grid: HeightGrid, timeMs: number): (node: number) => number {
+  const { meanLevel, constituents } = grid;
+  const terms = constituents.map((c) => {
     const t = constituentTerms(timeMs, c.name)!; // known: checked when the grid was read
-    const fc = t.f * Math.cos(t.base * DEG2RAD);
-    const fs = t.f * Math.sin(t.base * DEG2RAD);
-    const { cos, sin } = c;
-    for (let k = 0; k < out.length; k++) out[k] += fc * cos[k] + fs * sin[k];
-  }
-  return out;
+    return { cos: c.cos, sin: c.sin, fc: t.f * Math.cos(t.base * DEG2RAD), fs: t.f * Math.sin(t.base * DEG2RAD) };
+  });
+  return (n) => {
+    let h = meanLevel[n];
+    for (const t of terms) h += t.fc * t.cos[n] + t.fs * t.sin[n];
+    return Math.fround(h); // what a Float32Array would hold, so a file and a point answer round alike
+  };
+}
+
+/** What the loads of one holder share: a reload after some other file changed does not read every grid again. */
+export interface HeightGridMemory {
+  grids: readonly HeightGrid[];
+  /** The warnings of the last load: a repeated one is not logged again. */
+  warnings: readonly string[];
+  /** Files (under the Data Directory) the last load could not READ, as opposed to not use: the same file may work later. */
+  unread: readonly string[];
 }
 
 /**
- * Read the noted height grids. A grid that cannot be used is left out with a warning; it never affects the file's
- * currents. A file that is no longer the one the grid was noted from is left out too: the UTCEF source sees the change at
- * its next check, which changes the holder's stamp and loads again.
+ * Read the noted height grids, taking unchanged ones from `memory` (which is updated). A grid that cannot be used is left
+ * out with a warning; it never affects the file's currents. A file that is no longer the one the grid was noted from is
+ * left out too: the UTCEF source sees the change at its next check, which changes the holder's stamp and loads again.
  */
-export function loadHeightGrids(dataDir: string, refs: readonly HeightGridFile[], warnings: string[]): HeightGrid[] {
+export function loadHeightGrids(
+  dataDir: string,
+  refs: readonly HeightGridFile[],
+  warnings: string[],
+  memory?: HeightGridMemory,
+): HeightGrid[] {
   const out: HeightGrid[] = [];
+  const unread: string[] = [];
   for (const ref of refs) {
+    const known = memory?.grids.find((g) => g.file === ref.file && g.sig === ref.sig);
+    if (known) {
+      out.push(known);
+      continue;
+    }
     try {
       const full = path.join(dataDir, ref.file);
       const buf = fs.readFileSync(full);
       const st = fs.statSync(full);
       if (`${st.size}:${st.mtimeMs}` !== ref.sig || buf.length !== st.size) throw new Error('the file changed since it was listed');
-      out.push(parseHeightGrid(gridText(buf, ref), ref.file, warnings));
+      out.push({ ...parseHeightGrid(gridText(buf, ref), ref.file, warnings), sig: ref.sig });
     } catch (e) {
+      if ((e as NodeJS.ErrnoException)?.syscall !== undefined) unread.push(ref.file);
       warnings.push(`${ref.file}: height grid not used: ${e instanceof Error ? e.message : String(e)}`);
     }
   }
+  if (memory) Object.assign(memory, { grids: out, warnings: [...warnings], unread });
   return out;
 }
 

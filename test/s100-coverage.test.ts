@@ -927,7 +927,7 @@ const SRC = path.join(HERE, '..', 'src');
 
 /** Specifiers that are S-100 code or its dependencies: s100*.js / bbox modules, `s100/...` paths, @dirkwa/s-100 and h5wasm. */
 const S100_SPECIFIER =
-  /(^|\/)(s100[A-Za-z0-9]*|bbox|heightGrid|waterLevelStore|gribwaterlevel)(\.js)?$|(^|\/)s100\/|^@dirkwa\/s-100(\/|$)|^h5wasm(\/|$)/;
+  /(^|\/)(s100[A-Za-z0-9]*|bbox|heightGrid|harmonicLevel|waterLevelStore|gribwaterlevel)(\.js)?$|(^|\/)s100\/|^@dirkwa\/s-100(\/|$)|^h5wasm(\/|$)/;
 
 /** [start, end) offsets of the brace-delimited body of `function <name>(` in `code`, or undefined. */
 function functionBodyRange(code: string, name: string): [number, number] | undefined {
@@ -1087,7 +1087,7 @@ process.exit(0);
         .map((l) => l.slice(5));
     // The plugin's own modules (dist/*.js, whatever the checkout path is).
     const own = (u: string) => /\/dist\/[^/]+\.js$/.test(u);
-    const s100 = (u: string) => /\/(s100[A-Za-z0-9]*|bbox|heightGrid|waterLevelStore|gribwaterlevel)\.js$/.test(u);
+    const s100 = (u: string) => /\/(s100[A-Za-z0-9]*|bbox|heightGrid|harmonicLevel|waterLevelStore|gribwaterlevel)\.js$/.test(u);
     // Robust option: a pattern, not a fixed list of core modules (a new core module must not need a test edit), but the
     // pattern covers every S-100 module and the handle file is checked by name below.
     assert.deepEqual(loads(0, served).filter(own).filter(s100), [], 'S-100 code was loaded before /coverage was called');
@@ -1343,16 +1343,17 @@ test('openapi: /s111 and /s104 are implemented; agreed parameters and responses'
   const vd = s104.parameters.find((x: any) => x.name === 'verticalDatum');
   assert.deepEqual([vd.schema.type, vd.schema.minimum, vd.required], ['integer', 0, false]);
   assert.match(vd.description, /explicit `source`/);
-  assert.ok(!s104.parameters.some((x: any) => x.name === 'step' || x.name === 'depth'), 's104 has neither step nor depth');
+  assert.ok(!s104.parameters.some((x: any) => x.name === 'depth'), 's104 has no depth');
+  assert.match(s104.parameters.find((x: any) => x.name === 'step').description, /astronomical/);
   assert.match(S100_TRANSPORT(draft), /s111\(\), s104\(\)/);
   assert.ok(draft.paths['/s111'].get.parameters.some((x: any) => x.name === 'step'));
   assert.deepEqual(draft.paths['/s104'].get.parameters.find((x: any) => x.name === 'layout').schema.enum, ['grid']);
-  // Each route describes its own source ids; the 400 of /s104 does not mention the step it has no parameter for.
+  // Each route describes its own source ids.
   const srcDesc = (p: string): string => draft.paths[p].get.parameters.find((x: any) => x.name === 'source').description;
   assert.match(srcDesc('/s111'), /legacy:harmonic/);
   assert.doesNotMatch(srcDesc('/s104'), /legacy:harmonic|orphan:grib/);
   assert.match(srcDesc('/s104'), /s104Eligible/);
-  assert.match(draft.paths['/s104'].get.responses['400'].description, /belong to \/s111/);
+  assert.match(draft.paths['/s104'].get.responses['400'].description, /`depth` \(it belongs to \/s111\); `step` with a forecast/);
   assert.match(draft.paths['/s111'].get.responses['400'].description, /step/);
   const cov = spec.paths['/coverage'].get;
   assert.deepEqual(

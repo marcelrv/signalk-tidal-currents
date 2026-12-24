@@ -94,6 +94,8 @@ export interface WaterLevelSourceInput {
   datum: string | null;
   datumMethod: string | null;
   served?: ServedDatum<string>;
+  /** An astronomical source (a height grid), not a forecast. */
+  harmonic?: boolean;
   /** Default: a hash of the other fields. */
   etag?: string;
 }
@@ -439,7 +441,7 @@ function currentSources(state: ApiState, ctx: ResolveCtx, box: BboxWrap, skipCou
       extent: { west: span.west, south: floor6(stats.south), east: span.east, north: ceil6(stats.north) },
       resolution: null, // TODO(router-data#29): UTCEF metadata.grid gives a resolution
       depth: null,
-      time: { start: null, end: null, steps: [isoDuration(S100_DEFAULT_STEP_MS)], defaultStep: isoDuration(S100_DEFAULT_STEP_MS) },
+      time: anyTime(),
       nodesInBox: stats.inBox,
       ...(versionDto(ident.version) ? { version: versionDto(ident.version) } : {}),
       lastUpdated: lastUpdated(ident),
@@ -647,6 +649,12 @@ export interface CoverageSnapshotEntry {
   extent: { west: number; south: number; east: number; north: number };
 }
 
+/** The time of a source that predicts any time. */
+const anyTime = (): CoverageSourceDto['time'] => {
+  const step = isoDuration(S100_DEFAULT_STEP_MS);
+  return { start: null, end: null, steps: [step], defaultStep: step };
+};
+
 const WORLD_BOX: BboxWrap = {
   west: -180,
   south: -90,
@@ -738,13 +746,13 @@ export function buildCoverage(state: ApiState, box: BboxWrap, opts: CoverageOpti
   }
   if (quantity !== 'current') {
     for (const w of opts.waterLevelSources ?? []) {
-      const { datum, datumMethod, served: given, etag, ...rest } = w;
+      const { datum, datumMethod, served: given, etag, harmonic, ...rest } = w;
       const served = given ?? resolveServedDatum(datum, datumMethod);
       sources.push({
         ...rest,
-        kind: 'gribForecast',
+        kind: harmonic ? 'harmonicPrediction' : 'gribForecast',
         quantity: 'waterLevel',
-        dataDynamicity: 5,
+        dataDynamicity: harmonic ? 2 : 5,
         layout: 'grid',
         dataCodingFormat: 2,
         // Box-independent like the current sources: `nodesInBox` is left out (the top-level ETag covers the entries).
@@ -810,10 +818,10 @@ export function seriesNodesInBox(series: LevelSeries, box: BboxWrap): number {
   return 0;
 }
 
-/** What `/coverage` reports of a series besides its datum: extent, resolution and times; null for a series with no slots or no longitude span. */
+/** What `/coverage` reports of a series besides its datum: extent, resolution and times (not those of a request's view of a harmonic series); null for a series with no slots or no longitude span. */
 function levelSeriesInfo(series: LevelSeries): Pick<WaterLevelSourceInput, 'extent' | 'resolution' | 'time'> | null {
   const g = series.grid;
-  if (series.slots.length === 0) return null;
+  if (series.slots.length === 0 && !series.harmonic) return null;
   const lonSpan = (g.ni - 1) * g.di;
   const span = unionArcs([{ start: g.lon0, width: g.globalLon || lonSpan >= 360 - g.di / 2 ? 360 : lonSpan }]);
   if (!span) return null;
@@ -821,16 +829,18 @@ function levelSeriesInfo(series: LevelSeries): Pick<WaterLevelSourceInput, 'exte
   return {
     extent: { west: span.west, south: floor6(g.lat0), east: span.east, north: ceil6(g.lat0 + (g.nj - 1) * g.dj) },
     resolution: { dLon: round6(g.di), dLat: round6(g.dj) },
-    time: {
-      start: new Date(times[0]).toISOString(),
-      end: new Date(times[times.length - 1]).toISOString(),
-      steps: stepsOf([times]).map(isoDuration),
-      count: times.length,
-    },
+    time: series.harmonic
+      ? anyTime()
+      : {
+          start: new Date(times[0]).toISOString(),
+          end: new Date(times[times.length - 1]).toISOString(),
+          steps: stepsOf([times]).map(isoDuration),
+          count: times.length,
+        },
   };
 }
 
-/** The files a series' values come from: its water-level files and the separation grid applied to it. */
+/** The files a series' values come from: its water-level files (or the UTCEF file of a height grid) and the separation grid applied to it. */
 const levelFilesOf = (series: LevelSeries): string[] => (series.datum.via ? [...series.files, series.datum.via.grid] : series.files);
 
 /**
@@ -907,6 +917,7 @@ export function waterLevelSourcesOf(data: WaterLevelData, box: BboxWrap, skipCou
       datum: d.fileDatum,
       datumMethod: d.method,
       served: d,
+      ...(series.harmonic ? { harmonic: true } : {}),
       etag: waterLevelSourceEtag(data, series)!,
     });
   }
@@ -923,7 +934,7 @@ const loggedLevelFailures = new WeakSet<object>();
  */
 export async function handleCoverageRequest(state: ApiState, req: Req, res: Res, stillRunning?: () => boolean): Promise<void> {
   const q = req.query.quantity;
-  // Water-level data is loaded on the first request that asks for it (and only when a `waterlevel/` folder exists).
+  // Water-level data is loaded on the first request that asks for it (and only when a `waterlevel/` folder or a height grid exists).
   const level = async (): Promise<WaterLevelData | null> => {
     const holder = state.waterLevel;
     if (!holder) return null;

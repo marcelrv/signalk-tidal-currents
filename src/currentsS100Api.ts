@@ -51,15 +51,18 @@ export const S100_API_VERSION = 1;
 
 /** What the handle supports beyond the base contract (deep-frozen, one shared object). */
 export interface S100Capabilities {
+  /** `'step'`: `s104` (and `GET /s104`) takes a `step`. Absent on older versions. */
+  readonly s104?: { readonly opts: readonly 'step'[] };
   /** `fields`: optional fields of the answer; `'issued'` = `sources[].issued` (the top-level `issued` is always there). */
   readonly s104Levels: {
-    readonly opts: readonly ('verticalDatum' | 'signal')[];
+    readonly opts: readonly ('verticalDatum' | 'signal' | 'step')[];
     readonly fields: readonly ('node' | 'via' | 'etag' | 'issued')[];
   };
 }
 const CAPABILITIES: S100Capabilities = Object.freeze({
+  s104: Object.freeze({ opts: Object.freeze(['step'] as const) }),
   s104Levels: Object.freeze({
-    opts: Object.freeze(['verticalDatum', 'signal'] as const),
+    opts: Object.freeze(['verticalDatum', 'signal', 'step'] as const),
     fields: Object.freeze(['node', 'via', 'etag', 'issued'] as const),
   }),
 });
@@ -97,7 +100,7 @@ export interface CoverageSourceDto {
   dataCodingFormat: 2 | 1;
   /** The dataset's full extent, longitudes in -180..180; a dataset crossing +-180 has `west > east`. */
   extent: { west: number; south: number; east: number; north: number };
-  /** GRIB cell size in degrees (finest series); null for stations. */
+  /** Cell size in degrees (finest series); null for stations. */
   resolution: { dLon: number; dLat: number } | null;
   /** Current grids and stations only (absent for water level): null = surface. */
   depth?: CoverageDepthDto | null;
@@ -231,10 +234,12 @@ export interface S100OnChangeOptions {
   onReady?(info: { instance: string; seq: number }): unknown;
 }
 
-/** Options of `tidalCurrentsS100.s104`: the query parameters of `GET /s104` (grid only, no `step` / `depth`), plus the request's `If-None-Match` and an abort signal. */
+/** Options of `tidalCurrentsS100.s104`: the query parameters of `GET /s104` (grid only, no `depth`), plus the request's `If-None-Match` and an abort signal. */
 export interface S104InProcessOptions {
   start?: string;
   end?: string;
+  /** ISO 8601 duration, default `'PT30M'`: the time step of the astronomical sources (`dataDynamicity` 2). Forecasts keep their own times; with a forecast as explicit `source` it is a 400. Announced as `capabilities.s104.opts` `'step'`. */
+  step?: string;
   /** `'merged'` (default) or a water-level source id from `coverage()`. */
   source?: string;
   /** S-100 vertical datum code (`coverage().files[].verticalDatum`): picks the datum group of a merged request. */
@@ -280,6 +285,8 @@ export type S104InProcessResult =
 export interface S104LevelsOptions {
   /** S-100 vertical datum code (`coverage().files[]`: 23 LAT, 12 MLLW, 3 MSL): answer from that datum group only. Absent = the first group (lat, mllw, msl) that serves a point. Never mapped or defaulted. */
   verticalDatum?: number;
+  /** ISO 8601 duration, default `'PT30M'`: the time step of the astronomical sources, as in `s104`. Announced as `'step'` in `capabilities.s104Levels.opts`. */
+  step?: string;
   signal?: AbortSignal;
 }
 
@@ -287,8 +294,8 @@ export interface S104LevelsOptions {
 export interface S104LevelsSource {
   /** Source id as `coverage()` lists it. */
   id: string;
-  /** 5 = forecast. */
-  dataDynamicity: 5;
+  /** 5 = forecast, 2 = astronomical prediction (tide only, no weather). */
+  dataDynamicity: 5 | 2;
   /** S-100 vertical datum code of the SERVED heights. */
   s100VerticalDatum: number;
   /** Catalog name of that datum (`lat`, `mllw`, `msl`). */
@@ -315,9 +322,12 @@ export interface S104LevelsPoint {
   at: [number, number];
   /** The grid node the heights are read at (`[lon, lat]`, lon in -180..180): the nearest corner of the point's cell that has a value. Absent when `source` is null. */
   node?: [number, number];
-  /** Id of the ONE source that answers the point; null = no data (`times` and `heights` are empty). */
+  /**
+   * Id of the ONE source that answers the point; null = no data (`times` and `heights` are empty). A forecast answers up to its last
+   * time; for the astronomical tide after it, ask again with a `start` later than that time.
+   */
   source: string | null;
-  /** ISO 8601 UTC, strictly increasing: the source's own times in the window plus the bracketing one on each side. */
+  /** ISO 8601 UTC, strictly increasing: the source's own times (an astronomical source: whole steps since 1970-01-01T00:00Z) in the window plus the bracketing one on each side. */
   times: string[];
   /** Metres above the datum of the source, one per time, rounded as the S-104 file stores them (0.01 m); null = no value there (land, or a higher-priority source owns that time). */
   heights: (number | null)[];
@@ -391,6 +401,7 @@ export interface TidalCurrentsS100ApiV1 {
   /**
    * The S-104 water-level file for a box: the same answer as `GET /plugins/signalk-tidal-currents/s104` (one core behind
    * both). Options as the route's query parameters (docs/s100-openapi.json): `start` / `end` ISO 8601 date-time strings,
+   * `step` an ISO 8601 duration (the time step of astronomical sources),
    * `source` ('merged' or a water-level source id of `coverage()`), `verticalDatum` (an S-100 code of
    * `coverage().files[]`: picks the datum group), `res` an integer node stride, `ifNoneMatch` an `If-None-Match` value
    * (the ETag is weak, `W/"s104-..."`), `signal` to abandon the request: it rejects with an `AbortError`, and when no other request shares the generation it

@@ -30,7 +30,6 @@ import * as path from 'path';
 
 import { Grib2Field, Grib2Grid, isUsableWaterLevelField, isWaterLevelField, parseGrib2, sampleGrid } from './grib2.js';
 import { GRIB_EXT_RE, bracketIndex, sameGrid } from './gribcurrents.js';
-import type { HeightGrid } from './heightGrid.js';
 import type { ManifestInstall } from './manifest.js';
 import { listDataFilesRecursive } from './utcef.js';
 import {
@@ -53,6 +52,8 @@ export interface LevelSlot {
   grid: Grib2Grid;
   /** Metres, row-major (j*ni + i), south to north / west to east. NaN = missing. Already converted to the served datum. */
   values: Float32Array;
+  /** Harmonic series only (`harmonicLevel.ts`), where `values` is empty: the height at a grid index, predicted when read (NaN = no node). */
+  at?: (k: number) => number;
   file: string;
   /** The datum of `values` and whether S-104 may serve it. */
   datum: LevelDatum;
@@ -86,10 +87,20 @@ export interface LevelSeries {
   /**
    * Only on a series whose slot values were dropped (`compactIneligible`: a series that is not eligible is only
    * reported, never sampled): one value per node, 0 where ANY slot had a value, NaN elsewhere. Lets `/coverage` count
-   * the valued nodes of the box without keeping every slot.
+   * the valued nodes of the box without keeping every slot. A harmonic series has it too (0 at its nodes).
    */
   valuedMask?: Float32Array;
+  /**
+   * Set on an astronomical series (`harmonicLevel.ts`): valid at any time, a value at the same nodes always. Its `slots` are
+   * empty as loaded; `levelDataAt` fills them for one request. The object is the same in every such view of the series.
+   */
+  harmonic?: { heightsAt(timeMs: number): (k: number) => number };
+  /** On such a view, when the window has more steps than an instance may hold: how many (`slots` stops just past the limit). */
+  windowSteps?: number;
 }
+
+/** The value of a slot at a grid index, metres; NaN = none. */
+export const slotValue = (slot: LevelSlot, k: number): number => (slot.at ? slot.at(k) : slot.values[k]);
 
 export interface WaterLevelData {
   dir: string;
@@ -109,8 +120,6 @@ export interface WaterLevelData {
    * ETags and the `/s104` ETag hash these.
    */
   fileSigs: Map<string, string>;
-  /** Astronomical tide heights from UTCEF files (`heightGrid.ts`), in file order. Not a forecast: no slots, no run. */
-  heightGrids?: HeightGrid[];
   /** Reasons for anything skipped during parsing. */
   warnings: string[];
 }
@@ -204,7 +213,7 @@ export function buildLevelSeries(all: LevelSlot[]): LevelSeries[] {
  * Series that would share an id (one install, several grids or datums) get `@<served datum>:<grid>` and, if still
  * equal, `#<n>`. `/coverage` source ids and the order inside a group of `waterLevelGroups` use it.
  */
-function waterLevelSeriesIds(series: readonly LevelSeries[]): Map<LevelSeries, string> {
+export function waterLevelSeriesIds(series: readonly LevelSeries[]): Map<LevelSeries, string> {
   const base = (s: LevelSeries): string => (s.installIds.length > 0 ? s.installIds.join('+') : `wl:${s.files[0]}`);
   const counts = new Map<string, number>();
   for (const s of series) counts.set(base(s), (counts.get(base(s)) ?? 0) + 1);
@@ -228,7 +237,8 @@ function waterLevelSeriesIds(series: readonly LevelSeries[]): Map<LevelSeries, s
  * msl), datums not in that list after them, ties by S-100 code. Derived, never configured or stored: `/s104` merged picks
  * the first group that has a value, so a fine MSL grid cannot outrank a LAT chart-datum grid.
  *
- * Inside a group: direct (the file's own datum) before converted, then finest grid first, then `waterLevelSeriesIds`.
+ * Inside a group: forecasts before astronomical series (which so take over where and when no forecast has a value), then
+ * direct (the file's own datum) before converted, then finest grid first, then `waterLevelSeriesIds`.
  * The series of a group may overlap in space and time: 8c takes, per node and time, the first series that has a value.
  */
 export function waterLevelGroups(data: WaterLevelData): WaterLevelGroup[] {
@@ -236,8 +246,9 @@ export function waterLevelGroups(data: WaterLevelData): WaterLevelGroup[] {
 }
 
 /** The groups of `waterLevelGroups`, computed once at load (`/coverage` lists its sources in the same order). */
-function rankGroups(series: readonly LevelSeries[], ids: ReadonlyMap<LevelSeries, string>): WaterLevelGroup[] {
+export function rankGroups(series: readonly LevelSeries[], ids: ReadonlyMap<LevelSeries, string>): WaterLevelGroup[] {
   const ranked = [...series].sort((a, b) => {
+    if (!a.harmonic !== !b.harmonic) return a.harmonic ? 1 : -1;
     const ra = a.datum.via ? 1 : 0;
     const rb = b.datum.via ? 1 : 0;
     if (ra !== rb) return ra - rb;
@@ -568,9 +579,9 @@ export function loadWaterLevelDir(dir: string, opts: LoadWaterLevelOptions = {})
   return { dir, files, series, seriesIds, groups: rankGroups(series, seriesIds), datumGrids: [...applied].sort(), fileSigs, warnings };
 }
 
-/** Is `timeMs` inside the series' slots (plus the clamp slack)? */
+/** Is `timeMs` inside the series' slots (plus the clamp slack)? Always for a harmonic series. */
 export function levelSeriesInRange(series: LevelSeries, timeMs: number): boolean {
-  return bracketIndex(series.slots, timeMs) >= 0;
+  return series.harmonic !== undefined || bracketIndex(series.slots, timeMs) >= 0;
 }
 
 /**
@@ -578,7 +589,8 @@ export function levelSeriesInRange(series: LevelSeries, timeMs: number): boolean
  * corners dropped, weights renormalised), linear in time. Null when the time
  * is out of range, the point is outside the grid, or every contributing
  * corner is missing. Where only one of the two bracketing slots has a value,
- * that value is used (as the current sampler does).
+ * that value is used (as the current sampler does). Not for a harmonic series,
+ * whose slots hold no field.
  */
 export function waterLevelSeriesSample(series: LevelSeries, lat: number, lon: number, timeMs: number): number | null {
   const lo = bracketIndex(series.slots, timeMs);

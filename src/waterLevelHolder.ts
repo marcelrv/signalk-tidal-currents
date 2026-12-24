@@ -14,7 +14,8 @@
  * Files dropped in or replaced by hand are noticed too: at most every `WATER_LEVEL_CHECK_MS`, and only when an S-100
  * caller asks, `get()` compares a stamp of the folder (relative names, sizes and mtimes of its GRIB files, with
  * `datum/`, the manifest's size and mtime, and the UTCEF files with a height grid) with the one the kept result was
- * loaded under.
+ * loaded under. A height grid that could not be read (a file error, not a faulty grid) is tried as often, whatever
+ * `refresh()` asks, and loaded again only once the file can be read. Unchanged grids are not read again.
  */
 
 import * as fs from 'fs';
@@ -22,6 +23,7 @@ import * as path from 'path';
 
 import { GRIB_EXT_RE } from './gribcurrents.js';
 import type { WaterLevelData } from './gribwaterlevel.js';
+import type { HeightGridMemory } from './heightGrid.js';
 import { HeightGridFile, listDataFilesRecursive } from './utcef.js';
 import { WATERLEVEL_DIR } from './waterLevelDatum.js';
 
@@ -37,7 +39,12 @@ export interface WaterLevelHolder {
 }
 
 type StoreModule = {
-  loadWaterLevelStore(dataDir: string, manifestPath: string, heightGrids?: readonly HeightGridFile[]): WaterLevelData | null;
+  loadWaterLevelStore(
+    dataDir: string,
+    manifestPath: string,
+    heightGrids?: readonly HeightGridFile[],
+    memory?: HeightGridMemory,
+  ): WaterLevelData | null;
 };
 
 /** How often a kept result is checked against the folder, ms. */
@@ -61,6 +68,18 @@ export function createWaterLevelHolder(
   let seenAbsent = false;
   /** The last load failed: the next one that succeeds is reported, so subscribers see what came back. */
   let failedBefore = false;
+  const noGrids = (): HeightGridMemory => ({ grids: [], warnings: [], unread: [] });
+  let memory = noGrids();
+  let triedAt = -Infinity;
+  /** Reads all of it: a file on a bad card can open and still fail to read, and a reload costs far more (all forecasts). */
+  const readable = (file: string): boolean => {
+    try {
+      fs.readFileSync(path.join(dataDir, file));
+      return true;
+    } catch {
+      return false;
+    }
+  };
 
   const stat = (p: string): string => {
     try {
@@ -84,6 +103,7 @@ export function createWaterLevelHolder(
         if (pending) onReload?.();
         seenAbsent = true;
         pending = null; // the data went away: forget what was loaded from it
+        memory = noGrids();
         return Promise.resolve(null);
       }
       const t = now();
@@ -94,14 +114,22 @@ export function createWaterLevelHolder(
           onReload?.();
         }
       }
+      if (pending && memory.unread.length > 0 && t - triedAt >= WATER_LEVEL_CHECK_MS) {
+        triedAt = t;
+        if (memory.unread.some(readable)) {
+          pending = null;
+          onReload?.();
+        }
+      }
       if (pending) return pending;
       if (seenAbsent) {
         seenAbsent = false;
         onReload?.(); // data appeared after get() saw none (not the first load, not invalidate())
       }
       checkedAt = t;
+      triedAt = t;
       stamp = stampOf(grids); // before the load: a change during it shows at the next check
-      const mine: Promise<WaterLevelData | null> = importStore().then((m) => m.loadWaterLevelStore(dataDir, manifestPath, grids));
+      const mine: Promise<WaterLevelData | null> = importStore().then((m) => m.loadWaterLevelStore(dataDir, manifestPath, grids, memory));
       pending = mine;
       mine.then(
         () => {

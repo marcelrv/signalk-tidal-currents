@@ -124,7 +124,7 @@ export interface ApiState {
    * download or delete. Unset in tests and for orphans (no entry): the ETag then uses file stats only.
    */
   datasetVersions?: () => ReadonlyMap<string, DatasetVersion>;
-  /** Lazy water-level data for S-100 (8b): nothing is loaded until an S-100 caller asks and `waterlevel/` exists. Set by `start()`; unset in most tests. */
+  /** Lazy water-level data for S-100 (8b): nothing is loaded until an S-100 caller asks and `waterlevel/` or a height grid exists. Set by `start()`; unset in most tests. */
   waterLevel?: WaterLevelHolder | null;
   /**
    * Brings the loaders up to date with the disk NOW (legacy harmonic pair, GRIB, UTCEF; reloads only what changed). Set by
@@ -622,6 +622,7 @@ export async function s104LevelsInProcess(
       : new Array<unknown>(points.length);
   const o: S104LevelsOptions = {};
   if (opts?.verticalDatum !== undefined) o.verticalDatum = opts.verticalDatum;
+  if (opts?.step !== undefined) o.step = opts.step;
   if (opts?.signal !== undefined) o.signal = opts.signal;
   let mod: typeof import('./s100S104Levels.js');
   try {

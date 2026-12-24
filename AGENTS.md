@@ -304,8 +304,8 @@ stepMs?, source?}, opts)` → `S111Data` with `layout: 'stations'` (4b): one
   function `/coverage` and the `/s104` ETag share) use these, never a live stat.
   **Group order is derived** (`rankGroups`, the one place; nothing stored):
   groups by served datum in `WATER_LEVEL_CONVERSION_PREFERENCE` order (lat, mllw,
-  msl; other datums after, then by S-100 code), inside a group direct before
-  converted, finest grid, then id; `/coverage` sources and `files[]` follow it.
+  msl; other datums after, then by S-100 code), inside a group forecasts before
+  harmonic series, direct before converted, finest grid, then id; `/coverage` sources and `files[]` follow it.
 - `src/astro.ts` — dependency-free astronomical engine for UTCEF. UTCEF
   carries only amplitude + Greenwich phase; this derives ω (catalog
   speeds), V₀ (Greenwich equilibrium arg from the mean-longitude
@@ -347,13 +347,20 @@ stepMs?, source?}, opts)` → `S111Data` with `layout: 'stations'` (4b): one
   (`A cos g`, `A sin g` per constituent) and rejects what the spec says an
   engine must reject (datum, method, units, lengths, unknown constituents
   above 2 mm together); a rejected grid is logged and never costs the file
-  its currents. `heightsAt(grid, t)` = every node at one instant, with the
+  its currents. `heightsAt(grid, t)` = a function of the node index at one instant, with the
   shared `constituentTerms` of `utcef.ts` computed once per constituent.
-  The result is `WaterLevelData.heightGrids`. **Not connected yet**:
-  `index.ts` does not pass the noted grids to the holder until `/s104` serves them.
   `createWaterLevelHolder` takes the noted grids as a callback: they count as
   water-level data without a `waterlevel/` folder and are part of its stamp.
+  Unchanged grids survive a reload (`HeightGridMemory`); one that could not be
+  read (a file error) is tried every 60 s and loaded once it can be read.
   Golden values come from router-data's Python (`height-grid-golden.json`).
+- `src/harmonicLevel.ts` — height grids as `LevelSeries` (**lazy**):
+  `harmonic` set, `slots` empty as loaded, `valuedMask` = its nodes.
+  `levelDataAt(data, start, end, step)` returns a per-request view with slots
+  on whole steps since 1970; `/s104` and `s104Levels` call it once, right
+  after the holder. A slot has no field: read it with `slotValue`. Forecasts
+  rank before harmonic series in a datum group, so ownership does the
+  handover; over a harmonic series a forecast claims no clamp slack and no gap over 6 h (`reachesTime`). `/coverage` and the ETags never depend on the view.
 - `src/geoindex.ts` — the one shared cell index (`createCellIndex`) used by
   the UTCEF and legacy indexes: antimeridian-wrapped keys, padded box with a
   linear fallback when the box covers more cells than there are items,
@@ -534,10 +541,10 @@ chunks(), bytes(), destroy()}`; the body is consumed ONCE (a second consume reje
 - `src/s100Http.ts` — shared adapters: `serveStreamRequest(tag, req, res, run)` (200 / 304 / HEAD / errors, idle socket
   timeout, client-close handling, `pipeS100Stream`), `inProcessOutcome` / `inProcessBody` and `plainDecimal` / `plainOrBad`.
 - `src/s100S104.ts` — the pure pieces of `/s104`: `parseS104Query` (bbox, start, end, res, source, layout `grid` only,
-  `verticalDatum` non-negative integer; `step` / `depth` are a 400), `s104Contributing(data, req, isCurrentSource?)`
+  `verticalDatum` non-negative integer, `step` (at most a day) for harmonic series; `depth` is a 400), `s104Contributing(data, req, isCurrentSource?)`
   (ONE function for the 304 / HEAD shortcut, the file name and the job: merged = first group of `waterLevelGroups` with a
   value in the box AND window, or the `verticalDatum` group; series = exactly the group's CONTRIBUTING series (a valued own node in the box and window, the group-choice predicate; only they shadow, so a chosen group yields values unless the request is over budget, which answers 413); explicit =
-  400 unknown / current source / not eligible (exactly `notEligibleReason`) / datum mismatch, 404 no value),
+  400 unknown / current source / not eligible (exactly `notEligibleReason`) / datum mismatch / `step` with a forecast, 404 no value),
   `s104Etag` (weak `W/"s104-<20 hex>"`: `S104_SCHEMA`, versions, precision, budget, step cap, group code, order of groups
   and of the group's series, the request, the contributing ids, `waterLevelSourceEtag` of every EXAMINED series = the chosen group plus the groups ranked before it: a changed file can flip a non-contributor), `s104FileName`
   (`S104_tidal-currents_grid_<datum>_<source>_<hash8>.h5`, defaulted window left out), `s104Issued`.
@@ -563,7 +570,7 @@ chunks(), bytes(), destroy()}`; the body is consumed ONCE (a second consume reje
   file, no writer, queue or pool (it imports none of them directly; the test pins the direct imports only). One snapshot (`holder.get()` captured at entry;
   stop/restart = 503), ONE datum group (`verticalDatum`, else the first group in which a point gets a source), per point ONE
   source: the first series whose nearest VALUED cell corner has a value after ownership (`levelClaimedByHigher` at the node,
-  as `/s104`, which holds for a `/s104` box covering the group's contributing series; only series with a window slot and a valued node shadow). Heights rounded as the writer (`S104_PRECISION`); > 1000 distinct times = 413 with a re-computed
+  as `/s104`, which holds for a `/s104` box covering the group's contributing series; only series with a window slot and a valued node shadow). `step` as `/s104`. Heights rounded as the writer (`S104_PRECISION`); > 1000 distinct times = 413 with a re-computed
   `suggestion.end`; ETag `s104l-<hex20>` over the `/coverage` source ETags of the examined series; time-sliced
   (`S100_DEFAULT_YIELD_MS`, then `setImmediate`). Stub `s104LevelsInProcess` in `api.ts`; `capabilities` (deep-frozen) on the
   handle announces additive options/fields, `apiVersion` stays 1.

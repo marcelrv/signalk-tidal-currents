@@ -362,7 +362,14 @@ function pluginConstructor(app: any) {
       mgr.diskBudget = createDiskBudget(dataDir, downloadEngine);
       mgr.manifestPath = manifestPath;
       // Water level for S-100: nothing is loaded here, the holder imports its loader on the first request that needs it.
-      state.waterLevel = createWaterLevelHolder(dataDir, manifestPath, undefined, undefined, () => changeHub.notify('reload'));
+      state.waterLevel = createWaterLevelHolder(
+        dataDir,
+        manifestPath,
+        undefined,
+        undefined,
+        () => changeHub.notify('reload'),
+        () => state.utcef?.get()?.heightGrids ?? [],
+      );
 
       mgr.dataDir = dataDir;
       // Version info for the /coverage ETags: read from the manifest at request time (no cache, nothing read at start).
@@ -462,7 +469,7 @@ function pluginConstructor(app: any) {
       // disk, since the snapshot's current ETags come from live file stats while the loaders re-stat at most once a minute
       // (water level: the snapshot refreshes the holder itself, and its ETags hash the load signatures).
       // Note: a broken harmonic pair, or a GRIB/UTCEF directory with an unstable file (pendingRetry), is re-parsed on each run
-      // while somebody listens (a run is at most one per debounce window and only after a trigger); accepted.
+      // while somebody listens (at most one run per debounce window; an unstable UTCEF file triggers the next run itself until it settles); accepted.
       state.refreshSources = () => {
         if (harmonicStamp() !== loadedStamp) attemptLoad();
         state.grib?.invalidate();
@@ -572,6 +579,7 @@ function pluginConstructor(app: any) {
         if (u && u.currentStations.length > 0) {
           parts.push(`${u.currentStations.length} UTCEF current station(s)`);
         }
+        if (u?.heightGrids) parts.push(`${u.heightGrids.length} tidal height grid(s)`);
         if (parts.length > 0) {
           app.setPluginStatus(`Loaded ${parts.join(' + ')}`);
         } else {
@@ -854,8 +862,9 @@ const s100OpenApi = {
           'Also available in process: `coverage(bbox, { quantity })` on the separate `tidalCurrentsS100` PropertyValue (`apiVersion` 1), with the same JSON. ' +
           'Registered on `/plugins/signalk-tidal-currents` only, not on `/signalk/v2/api/currents`. ' +
           'With data loaded, a box without sources answers 200 with empty `files` and `sources`.\n\n' +
-          'Water level (S-104): the plugin lists the water-level files of its `waterlevel/` folder (downloaded by the manager, or dropped there), loaded on the first request that asks for ' +
-          'water level; nothing is loaded without that folder. One entry per grid geometry and served datum. Each FILE has its own vertical datum, ' +
+          'Water level (S-104): the plugin lists the water-level files of its `waterlevel/` folder (downloaded by the manager, or dropped there) and the height grids of UTCEF 1.2.0 files, loaded on the first request that asks for ' +
+          'water level; nothing is loaded when there is neither. A height grid is an astronomical source (`kind` harmonicPrediction, `dataDynamicity` 2): valid at any time, so `time.start` / `time.end` are null, ' +
+          'with its datum from the file itself; its id can equal that of the currents of the same install (tell them apart by `quantity`). One entry per grid geometry and served datum. Each GRIB FILE has its own vertical datum, ' +
           'taken from the install manifest, else from the `_wl_<tag>` of its name (router-data rule R1); none, an unknown tag, or the two disagreeing = unknown, never defaulted ' +
           '(listed, not eligible, with the reason). Vertical datum vocabulary (router-data#45), ' +
           'with the S-100 code each maps to (PROVISIONAL, router-data#29): `msl` = 3, `lat` = 23, `mllw` = 12; `model_native`, `chs_cd`, ' +
@@ -1073,13 +1082,14 @@ const s100OpenApi = {
         description:
           "One HDF5 file of water level (heights in metres above the file's vertical datum) for a box and a window. Grid only, on the water-level " +
           "sources' own nodes cut to the box, no resampling: one instance per source, grid geometry and contiguous column run (a grid split at " +
-          '+-180 gives two), each carrying the source id; values are the stored values of the source slots (already in the served datum, after a ' +
-          'separation grid where `/coverage` says `via`), never interpolated, FILL where a node has no value. The times of an instance are its own ' +
-          'valid times inside [start, end] plus the two bracketing ones.\n\n' +
+          '+-180 gives two), each carrying the source id; forecast values are the stored values of the source slots (already in the served datum, after a ' +
+          'separation grid where `/coverage` says `via`), never interpolated, FILL where a node has no value. The times of a forecast instance are its own ' +
+          'valid times inside [start, end] plus the two bracketing ones. An astronomical source (`dataDynamicity` 2: tide only, no weather, no `issued`) is predicted for any time, at whole ' +
+          'multiples of `step` since 1970-01-01T00:00Z inside [start, end] plus the two bracketing ones.\n\n' +
           'ONE vertical datum per file, never mixed (the root attribute `verticalDatum` is the S-100 code, as /coverage `files[].verticalDatum`). ' +
           'merged (default) picks the highest-priority datum group that has at least one value in the box AND the window; the groups are ordered by ' +
           'the served datum (lat, then mllw, then msl, other datums after, ties by code), derived, never configured: a fine MSL grid does not outrank ' +
-          'a LAT chart-datum grid. `verticalDatum` picks a group instead. Inside the group the first series (direct before converted, finest grid, id) ' +
+          'a LAT chart-datum grid. `verticalDatum` picks a group instead. Inside the group the first series (forecasts before astronomical, direct before converted, finest grid, id) ' +
           'that has a value at a node and time owns it, lower ones are FILL there (an explicit `source=` skips this). A `404` is a valid request with ' +
           'no value in the box or window (the message says when water level without a served datum is present in the box: see /coverage ' +
           '`notEligibleReason`); a source that cannot be answered at all is a `400`.\n\n' +
@@ -1089,7 +1099,7 @@ const s100OpenApi = {
           'the headers of the 200 without generating (no `Content-Length`). Registered on `/plugins/signalk-tidal-currents` only. ' +
           'The in-process answer carries `datumValidated: true` only when every contributing source passed tide-gauge validation (as /coverage). ' +
           'Also available in process: `s104(bbox, opts)` on the separate `tidalCurrentsS100` PropertyValue (`apiVersion` 1), with the same answers from the same code: ' +
-          'the options are `start`, `end`, `source`, `verticalDatum` and `res` plus `ifNoneMatch` and `signal`; it resolves with ' +
+          'the options are `start`, `end`, `step`, `source`, `verticalDatum` and `res` plus `ifNoneMatch` and `signal`; it resolves with ' +
           '`{ notModified: true, etag, fileName }` on a match, otherwise `{ notModified: false, etag, fileName, size, source, layout: "grid", dataCodingFormat: 2, verticalDatum, servedDatum, datumValidated, pipeTo(writable), chunks(), bytes(), destroy() }` ' +
           '(the body is consumed once, as for `s111`). Every request failure rejects with a `CurrentsApiError` carrying the HTTP status and body of the table below. An aborted `signal` rejects with an `AbortError` (not a `CurrentsApiError`) and ends an unfinished body with an `AbortError`.',
         parameters: [
@@ -1108,6 +1118,13 @@ const s100OpenApi = {
             description: 'Last time, inclusive, same format as `start`. Default: start + 96 h. Not before start.',
           },
           {
+            name: 'step',
+            in: 'query',
+            schema: { type: 'string', format: 'duration', default: 'PT30M' },
+            description:
+              'Time step of the astronomical sources, an ISO 8601 duration of whole seconds, at most a day (e.g. PT30M, PT1H). Forecasts keep their own times: merged applies it to the astronomical sources only, and with a forecast as explicit `source` it is a 400.',
+          },
+          {
             name: 'res',
             in: 'query',
             schema: { type: 'integer', minimum: 1, default: 1 },
@@ -1117,7 +1134,7 @@ const s100OpenApi = {
             '"merged" (default, reserved): the highest-priority datum group that has a value in the box and window, with ownership inside the group only by series that have a value in the box and window (a series without one never blanks a lower one). ' +
               'Or the `id` of a water-level source from /coverage (an entry with quantity waterLevel and `s104Eligible` true): that source alone, wherever it has values. ' +
               'A 400 for an unknown id, for the id of a current source (use /s111), for a source that is not eligible (the body is its `notEligibleReason`), ' +
-              'and for a source whose served datum differs from `verticalDatum`. A 404 when it has no value in the box and window.',
+              'for a source whose served datum differs from `verticalDatum`, and for a forecast when `step` is given. A 404 when it has no value in the box and window.',
           ),
           {
             name: 'verticalDatum',
@@ -1150,7 +1167,7 @@ const s100OpenApi = {
               },
               'Content-Disposition': {
                 description:
-                  '`attachment; filename="104TCSK_GRID_<DATUM>_<SOURCE>_<HASH>.h5"`, S-100 dataset naming (product number, producer code `TCSK`, then upper case `A-Z 0-9 _`). The name is DISTINCT per served datum, source, box, `verticalDatum`, `res` and an EXPLICIT window; a defaulted `start` or `end` is left out, so it is stable from hour to hour. ' +
+                  '`attachment; filename="104TCSK_GRID_<DATUM>_<SOURCE>_<HASH>.h5"`, S-100 dataset naming (product number, producer code `TCSK`, then upper case `A-Z 0-9 _`). The name is DISTINCT per served datum, source, box, `verticalDatum`, `res`, an explicit `step` and an EXPLICIT window; a defaulted `start` or `end` is left out, so it is stable from hour to hour. ' +
                   'The 304 and the 200 carry the same name; the in-process answer carries it as `fileName`.',
                 schema: { type: 'string' },
               },
@@ -1176,7 +1193,7 @@ const s100OpenApi = {
               'If-None-Match matched the ETag (weak comparison); no body, nothing generated. Carries ETag and Cache-Control. A plan-only pre-check runs first (an empty plan is a 404, an over-budget request goes to the normal 413).',
           },
           '400': S100_ERROR_RESPONSE(
-            'Bad or repeated bbox, start, end, res, source, layout or verticalDatum; `step` or `depth` (they belong to /s111); `layout=stations`; an unknown source, the id of a current source, a source that is not eligible (`notEligibleReason`), or a `source` served as another datum than `verticalDatum`.',
+            'Bad or repeated bbox, start, end, step, res, source, layout or verticalDatum; `depth` (it belongs to /s111); `step` with a forecast as `source`; `layout=stations`; an unknown source, the id of a current source, a source that is not eligible (`notEligibleReason`), or a `source` served as another datum than `verticalDatum`.',
           ),
           '404': S100_ERROR_RESPONSE(
             'A valid request that holds no value: no eligible water level in the box and window (for the requested `verticalDatum`, if given), or the selected source has none there. Nothing is generated.',
@@ -1385,7 +1402,7 @@ const s100OpenApi = {
           resolution: {
             type: 'object',
             nullable: true,
-            description: 'GRIB cell size in degrees (finest series); null for stations (UTCEF metadata.grid comes with router-data#29).',
+            description: 'Cell size in degrees (finest series); null for stations (UTCEF metadata.grid comes with router-data#29).',
             required: ['dLon', 'dLat'],
             properties: { dLon: { type: 'number' }, dLat: { type: 'number' } },
           },

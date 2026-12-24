@@ -17,7 +17,8 @@ import type { LevelSeries, WaterLevelData } from './gribwaterlevel.js';
 import { seriesNodesInBox, waterLevelSeriesMtime, waterLevelSourceEtag } from './s100Coverage.js';
 import { levelHasValueInBoxWindow } from './s100SampleLevel.js';
 import { MAX_EPOCH_MS, S100_DEFAULT_BUDGET, S100_MAX_STEPS } from './s100Sample.js';
-import { S111QueryError, S111_DEFAULT_WINDOW_MS, parseTime, s111Versions, sourceSlug } from './s100S111.js';
+import { S100_DEFAULT_STEP_MS } from './s100SampleStations.js';
+import { S111QueryError, S111_DEFAULT_WINDOW_MS, parseIsoDurationMs, parseTime, s111Versions, sourceSlug } from './s100S111.js';
 import { S100_PRODUCER_CODE, S104_PRECISION, s100NameSlug } from './s100Types.js';
 
 /** Bump only when the file layout logic changes (what is written for the same samples). Part of every ETag. */
@@ -40,13 +41,25 @@ export interface S104Request {
   verticalDatum?: number;
   /** Node stride (1 = every node). */
   res: number;
+  /** Time step of the astronomical sources (forecasts have their own times). */
+  stepMs: number;
+  /** The caller omitted `step`. */
+  stepDefaulted: boolean;
 }
 
 const bad = (error: string): S111QueryError => ({ status: 400, error });
 
+const MAX_STEP_MS = 24 * HOUR_MS;
+export const BAD_STEP = 'step must be an ISO 8601 duration of whole seconds, at most a day, such as PT30M or PT1H';
+/** The `step` of `/s104` and `s104Levels` in ms; null when it is not allowed ({@link BAD_STEP}). */
+export function parseLevelStep(raw: string): number | null {
+  const ms = parseIsoDurationMs(raw);
+  return ms !== null && ms <= MAX_STEP_MS ? ms : null;
+}
+
 /**
  * Parses and normalises the `/s104` query. `nowMs` only matters for an omitted `start` (the current UTC hour).
- * A repeated parameter is a 400; unknown parameters are ignored. `step` and `depth` belong to `/s111`.
+ * A repeated parameter is a 400; unknown parameters are ignored. `depth` belongs to `/s111`.
  */
 export function parseS104Query(query: Record<string, unknown>, nowMs: number): S104Request | S111QueryError {
   // A server fault (the caller's clock), not a bad request: the endpoint answers it with a 500.
@@ -68,8 +81,6 @@ export function parseS104Query(query: Record<string, unknown>, nowMs: number): S
   const box = parseBboxWrap(raw.bbox);
   if ('error' in box) return bad(box.error);
 
-  if (raw.step !== undefined)
-    return bad("step is not allowed on /s104 (a water-level file uses the source's own times; step belongs to /s111)");
   if (raw.depth !== undefined) return bad('depth is not allowed on /s104 (it belongs to /s111)');
   if (raw.layout !== undefined && raw.layout !== 'grid')
     return bad(raw.layout === 'stations' ? 'layout=stations is not available for water level (grid only)' : 'layout must be "grid"');
@@ -108,7 +119,21 @@ export function parseS104Query(query: Record<string, unknown>, nowMs: number): S
     if (!/^\d+$/.test(raw.res) || !Number.isSafeInteger(Number(raw.res)) || Number(raw.res) < 1) return bad('res must be an integer >= 1');
     res = Number(raw.res);
   }
-  return { box, start, end, startDefaulted, endDefaulted, source, ...(verticalDatum !== undefined ? { verticalDatum } : {}), res };
+  const stepDefaulted = raw.step === undefined;
+  const stepMs = raw.step === undefined ? S100_DEFAULT_STEP_MS : parseLevelStep(raw.step);
+  if (stepMs === null) return bad(BAD_STEP);
+  return {
+    box,
+    start,
+    end,
+    startDefaulted,
+    endDefaulted,
+    source,
+    ...(verticalDatum !== undefined ? { verticalDatum } : {}),
+    res,
+    stepMs,
+    stepDefaulted,
+  };
 }
 
 // ── Contributors ──
@@ -152,7 +177,7 @@ export interface S104ContributingError {
  *   resolution suggestion the client retries is a new request with its own contribution set, so an over-budget guess cannot
  *   reach a 200.
  * - explicit source: the series with that id (400 when unknown, a current source (`isCurrentSource`), not eligible, or served
- *   as another datum than `verticalDatum`; 404 without a value in the box and window).
+ *   as another datum than `verticalDatum`, or a forecast when the request has a `step`; 404 without a value in the box and window).
  * A 404 for merged says so when water level without a served datum has values in the box (the series is not eligible).
  */
 export function s104Contributing(
@@ -178,6 +203,8 @@ export function s104Contributing(
         status: 400,
         error: `source '${req.source}' is served as vertical datum ${d.s100VerticalDatum} (${d.servedDatum}), not ${req.verticalDatum}`,
       };
+    if (!series.harmonic && !req.stepDefaulted)
+      return { status: 400, error: `step is not allowed with source '${req.source}': a forecast has its own times` };
     if (!has(series)) return { status: 404, error: `source '${req.source}' has no water level in the requested box and window` };
     return {
       verticalDatum: d.s100VerticalDatum,
@@ -249,6 +276,7 @@ export function s104Etag(data: WaterLevelData, req: S104Request, c: S104Contribu
       c.series.map((s) => data.seriesIds.get(s)),
       c.examined.map((s) => [data.seriesIds.get(s), waterLevelSourceEtag(data, s)]),
       [boxNumbers(req.box), req.start, req.end, req.res, req.source, req.verticalDatum ?? null],
+      c.examined.some((s) => s.harmonic) ? req.stepMs : null,
     ]),
   );
   return `W/"s104-${h.slice(0, 20)}"`;
@@ -283,6 +311,7 @@ export function s104FileName(req: S104Request, servedDatum: string): string {
       req.res,
       req.startDefaulted ? null : req.start,
       req.endDefaulted ? null : req.end,
+      ...(req.stepDefaulted ? [] : [req.stepMs]),
     ]),
   )
     .slice(0, 8)
