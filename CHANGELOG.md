@@ -1,20 +1,18 @@
 # Changelog
 
-## Unreleased
+## 0.8.0 — 2026-12-24
 
 ### Added
 
 - Astronomical tide heights for S-104: `/s104`, `s104()` and `s104Levels()`
-  now serve the height grids that UTCEF 1.2.0 files can hold, for any date,
-  and `/coverage` lists them. Where a forecast with the same datum exists it goes first; a
-  forecast in MSL only needs `verticalDatum=3` once a LAT tide is installed.
-  The tide counts towards the size limit of merged requests.
-  A new `step` option sets their time step (default 30 minutes).
-- Water-level sources in `/coverage`, `s104()` (in-process) and `s104Levels()`
-  now report `datumValidated: true` when their separation grid passed
-  tide-gauge validation in the catalog (`datum_validated`, router-data#56).
+  now serve the tide from the height grids in UTCEF 1.2.0 files, for any
+  date, and `/coverage` lists them. A forecast with the same datum goes first;
+  for a forecast in MSL next to a LAT tide, ask for `verticalDatum=3`. A new
+  `step` option sets the tide's time step, 30 minutes by default (#50, #51).
+- Water-level sources now report `datumValidated: true` when their separation
+  grid passed tide-gauge validation in the catalog (#48).
 - UTCEF predictions now know the constituents EPS2, MKS2, N4, MTM and MSQM,
-  which the FES tide atlases use.
+  which the FES tide atlases use (#49).
 
 ## 0.7.1 — 2026-12-20
 
