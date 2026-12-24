@@ -22,6 +22,7 @@ import type { ApiState, Req, Res } from './api.js';
 import { createResolveCtxForBox } from './bbox.js';
 import type { S100Bbox, S104InProcessOptions, S104InProcessResult } from './currentsS100Api.js';
 import type { WaterLevelData } from './gribwaterlevel.js';
+import { levelDataAt } from './harmonicLevel.js';
 import { stationReachKm } from './resolve.js';
 import { GenAnswer, GenResult, S100Reject, mapGenerationFailure, notRunningBody, runGeneration, thePool } from './s100Generation.js';
 import { StreamOutcome, inProcessBody, inProcessOutcome, plainOrBad, serveStreamRequest } from './s100Http.js';
@@ -33,7 +34,7 @@ import { S104SampleRequest, precheckS104Grid, prepareLevelSeries, sampleS104Grid
 import { selectExplicitSource } from './s100Source.js';
 import { s100WriterAvailable, writeS104Shared } from './s100Writer.js';
 
-/** The fixed answer when no water level is loaded (no `waterlevel/` folder, or no usable field in it). */
+/** The fixed answer when no water level is loaded (no `waterlevel/` folder and no height grid, or nothing usable in them). */
 export const NO_WATER_LEVEL_DATA = 'no water-level data loaded';
 
 /** What `/s104` knows about a file besides its name and size. */
@@ -73,11 +74,11 @@ export interface RunS104Options {
 
 const notRunning = (): S104Outcome => ({ kind: 'error', status: 503, body: notRunningBody() });
 
-/** The loaded water-level data; a 503 when there is none. A failing load rejects (the caller maps it to a 500). */
-async function loadLevel(holder: ApiState['waterLevel']): Promise<WaterLevelData> {
+/** The loaded water-level data with the astronomical series at the request's steps; a 503 when there is none. A failing load rejects (the caller maps it to a 500). */
+async function loadLevel(holder: ApiState['waterLevel'], req: S104Request): Promise<WaterLevelData> {
   const level = (await holder?.get()) ?? null;
   if (!level) throw new S100Reject(503, { error: NO_WATER_LEVEL_DATA });
-  return level;
+  return levelDataAt(level, req.start, req.end, req.stepMs);
 }
 
 /** A small id per water-level holder (one per plugin start), so queue keys of two lifecycles never meet. */
@@ -85,13 +86,14 @@ const holderIds = new WeakMap<object, number>();
 let nextHolderId = 1;
 /**
  * The generation-queue key of an ETag for one holder: the public ETag stays holder-free, but a request after a restart
- * must not join (and then be refused by) a job the previous lifecycle queued under the same ETag.
+ * must not join (and then be refused by) a job the previous lifecycle queued under the same ETag. The step is in it because
+ * the ETag leaves it out while no tide is involved, and the data may gain one before the job runs.
  */
-function queueKey(holder: ApiState['waterLevel'], etag: string): string {
-  if (!holder) return `0|${etag}`;
+function queueKey(holder: ApiState['waterLevel'], etag: string, stepMs: number): string {
+  if (!holder) return `0|${stepMs}|${etag}`;
   let id = holderIds.get(holder);
   if (id === undefined) holderIds.set(holder, (id = nextHolderId++));
-  return `${id}|${etag}`;
+  return `${id}|${stepMs}|${etag}`;
 }
 
 /** Is `id` a current source (`/s111`'s)? Only asked for an id that is no water-level source, to tell the caller where it belongs. */
@@ -140,7 +142,7 @@ async function generate(
   const stale = (): boolean => (isRunning !== undefined && !isRunning()) || state.waterLevel !== holder;
   if (signal.aborted) throw abortError();
   if (stale()) throw new S100Reject(503, notRunningBody());
-  const level = await loadLevel(holder);
+  const level = await loadLevel(holder, req);
   if (signal.aborted) throw abortError();
   if (stale()) throw new S100Reject(503, notRunningBody());
   await prepareLevelSeries(
@@ -154,7 +156,7 @@ async function generate(
   const c = s104Contributing(level, req, currentSourceCheck(state, req));
   if ('status' in c) throw new S100Reject(c.status, { error: c.error });
   const etag = s104Etag(level, req, c);
-  if (etag !== etagAtQueueTime) alias(queueKey(holder, etag));
+  if (etag !== etagAtQueueTime) alias(queueKey(holder, etag, req.stepMs));
   const fileName = s104FileName(req, c.servedDatum);
   const issued = s104Issued(level, c, req.start);
 
@@ -219,7 +221,7 @@ export async function runS104(state: ApiState, query: Record<string, unknown>, o
   let etag: string;
   let fileName: string;
   try {
-    level = await loadLevel(holder);
+    level = await loadLevel(holder, req);
     if (opts.signal?.aborted) throw abortError();
     if (stopped()) return notRunning();
     await prepareLevelSeries(
@@ -253,7 +255,11 @@ export async function runS104(state: ApiState, query: Record<string, unknown>, o
 
   let answer: GenAnswer<JobResult>;
   try {
-    answer = await runGeneration(queueKey(holder, etag), (jc) => generate(state, req, etag, holder, opts.isRunning, jc), opts.signal);
+    answer = await runGeneration(
+      queueKey(holder, etag, req.stepMs),
+      (jc) => generate(state, req, etag, holder, opts.isRunning, jc),
+      opts.signal,
+    );
   } catch (e) {
     return mapGenerationFailure(e, 's104');
   }
@@ -296,7 +302,7 @@ export function handleS104Request(state: ApiState, req: Req, res: Res, isRunning
 function queryOf(bbox: S100Bbox, opts: S104InProcessOptions): Record<string, unknown> {
   const b = bbox ?? ({} as Partial<S100Bbox>);
   const q: Record<string, unknown> = { bbox: `${b.west},${b.south},${b.east},${b.north}` };
-  for (const k of ['start', 'end', 'source'] as const) if (opts[k] !== undefined) q[k] = opts[k];
+  for (const k of ['start', 'end', 'step', 'source'] as const) if (opts[k] !== undefined) q[k] = opts[k];
   // A number the query grammar refuses must not be turned into a valid one on the way (-1e-13 -> "0").
   if (opts.verticalDatum !== undefined)
     q.verticalDatum = typeof opts.verticalDatum === 'number' ? plainOrBad(opts.verticalDatum, 0) : opts.verticalDatum;

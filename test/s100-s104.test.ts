@@ -255,7 +255,8 @@ test('parse: defaults, normalisation and every refusal', () => {
     [{}, /bbox is required/],
     [{ bbox: BOX, layout: 'stations' }, /layout=stations/],
     [{ bbox: BOX, layout: 'x' }, /layout/],
-    [{ bbox: BOX, step: 'PT1H' }, /step/],
+    [{ bbox: BOX, step: '1h' }, /step must be an ISO 8601 duration/],
+    [{ bbox: BOX, step: 'PT0S' }, /step must be an ISO 8601 duration/],
     [{ bbox: BOX, depth: '5' }, /depth/],
     [{ bbox: BOX, verticalDatum: 'x' }, /verticalDatum/],
     [{ bbox: BOX, verticalDatum: '-1' }, /verticalDatum/],
@@ -570,7 +571,7 @@ test('ownership parity: the cell-mask sampler gives the same owners as the naive
             for (const si of slotIdx) {
               const own = slots[si].values[j * g.ni + cell.k];
               assert.ok(
-                Number.isNaN(own) || levelClaimedByHigher(higher, g.lat0 + j * g.dj, cell.lon, slots[si].time),
+                Number.isNaN(own) || levelClaimedByHigher(higher, series, g.lat0 + j * g.dj, cell.lon, slots[si].time),
                 `${data.seriesIds.get(series)} was dropped but owns node ${j},${cell.k} at slot ${si}`,
               );
             }
@@ -585,7 +586,7 @@ test('ownership parity: the cell-mask sampler gives the same owners as the naive
           const si = Math.round((lat - g.lat0) / g.dj);
           const ci = Math.round((lon - g.lon0) / g.di);
           const own = slot.values[si * g.ni + ci];
-          const claimed = levelClaimedByHigher(higher, lat, lon, t);
+          const claimed = levelClaimedByHigher(higher, series, lat, lon, t);
           const got: number = out.values[out.instances.indexOf(inst)].heights[ti][r * inst.grid.columns + c];
           const want = claimed ? NaN : own;
           if (Number.isNaN(want)) assert.ok(Number.isNaN(got), `${data.seriesIds.get(series)} t=${ti} node ${r},${c} must be FILL`);
@@ -644,7 +645,7 @@ test('ownership parity near the antimeridian: a 0..360 higher grid, a lower grid
             const si = Math.round((lat - g.lat0) / g.dj);
             const ci = Math.round(wrap(lon - g.lon0) / g.di);
             const own = slot.values[si * g.ni + ci];
-            const claimed = levelClaimedByHigher(higher, lat, lon, t);
+            const claimed = levelClaimedByHigher(higher, series, lat, lon, t);
             const got: number = out.values[out.instances.indexOf(inst)].heights[ti][r * inst.grid.columns + c];
             const want = claimed ? NaN : own;
             if (Number.isNaN(want)) assert.ok(Number.isNaN(got), `${id} t=${ti} node ${r},${c} must be FILL`);

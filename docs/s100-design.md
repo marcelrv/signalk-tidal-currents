@@ -377,7 +377,7 @@ Order: OpenAPI and the in-process contract first, then `/coverage`, then
      series, one group per S-100 vertical datum.
    - **Lazy store.** `waterLevelStore.ts` (loaded by `waterLevelHolder.ts`
      on the first S-100 request that asks for water level, only when
-     `<dataDir>/waterlevel` exists; not gated on `includeWaterLevel`),
+     `<dataDir>/waterlevel` or a UTCEF height grid exists; not gated on `includeWaterLevel`),
      invalidated by `onDataChanged`. Levels are held as `Float32Array`
      (S-104 precision is 0.01 m), converted once at load.
    - **`/coverage`.** Keeps `datum` / `datumMethod` (the file's own) and adds
@@ -410,12 +410,13 @@ so both answer identically by construction); apiVersion stays 1.
   (`merged`, or a water-level source id exactly as `/coverage` lists it),
   `layout` (`grid` only), and the new optional **`verticalDatum`** (S-100
   code, as `/coverage` `files[].verticalDatum`) to get a file for a datum
-  group that is not the top one. `step` and `depth` are a 400 (they belong to
-  `/s111`); repeated parameters are a 400.
+  group that is not the top one. `step` sets the time step of astronomical
+  sources (a 400 with a forecast as explicit `source`); `depth` is a 400 (it
+  belongs to `/s111`); repeated parameters are a 400.
 - **Datum group, derived order.** `rankGroups` orders the groups by the served
   datum in `WATER_LEVEL_CONVERSION_PREFERENCE` order (lat, mllw, msl; other
-  datums after, then by code); inside a group direct before converted, finest
-  grid, id. Nothing is stored or configured: a fine MSL grid can no longer
+  datums after, then by code); inside a group forecasts before
+  astronomical sources, then direct before converted, finest grid, id. Nothing is stored or configured: a fine MSL grid can no longer
   outrank a LAT chart-datum grid, and `/coverage` sources and `files[]` follow
   the same order.
 - **Which group answers.** ONE function (`s104Contributing`) serves the
@@ -449,6 +450,21 @@ so both answer identically by construction); apiVersion stays 1.
   suggestion is a new request with its own contributors. Computed once per range key from a lazy
   per-series cell mask (module `WeakMap`, freed with the data); only nodes in
   partially defined cells are re-sampled per step. An explicit source skips it.
+- **Astronomical sources.** A UTCEF 1.2.0 height grid is a series with
+  `dataDynamicity` 2 and no run (`harmonicLevel.ts`). It has no slots of its
+  own: each request gets slots on whole multiples of `step` (default PT30M)
+  since 1970-01-01T00:00Z, so the window rule above applies unchanged. The
+  order inside a group makes the handover: where a forecast of the same datum
+  has a value at a node and time it owns it, elsewhere the tide is served.
+  Over the tide a forecast counts at its own times and between two that are
+  at most 6 h apart, without the clamp slack: elsewhere it writes nothing.
+  Each forecast is judged on its own: where a second forecast is itself
+  shadowed inside a long gap of a first one, neither gives way to the tide.
+  Hidden tide steps still count in the budget, as between forecasts.
+  Heights are predicted per node when read; none is stored or interpolated.
+  Its nodes are the same at all times, so a grid without a node in the box
+  never contributes and never causes a 413. `/coverage` lists it without
+  start and end; its ETag follows the UTCEF file, not the request.
 - **ETag and file name.** Weak `W/"s104-<hex>"` over the schema, plugin and
   writer versions, precision, budget, the chosen group, the order of the groups
   and of its series, the normalised request, the ids of the contributing series
@@ -491,7 +507,7 @@ so both answer identically by construction); apiVersion stays 1.
 
 ## `s104Levels` (water levels at points, #35)
 
-`tidalCurrentsS100.s104Levels(points, start, end, { verticalDatum?, signal? })`
+`tidalCurrentsS100.s104Levels(points, start, end, { verticalDatum?, step?, signal? })`
 answers a tide curve as JSON for up to 400 `[lon, lat]` points, with no file.
 It is a read of the loaded water-level data, not a generation: no writer, no
 queue, no pool, and the work is time-sliced so the event loop keeps running.
@@ -502,6 +518,9 @@ queue, no pool, and the work is time-sliced so the event loop keeps running.
   nearest valued corner of the point's cell has a value. A higher series that
   has a value at that node and time owns it (`levelClaimedByHigher`), so the
   heights equal what `/s104` writes at that node, `null` where it has FILL (for a `/s104` box that covers the group's contributing series: its shadow set and group choice depend on its box). Only series with a valued node in the window shadow, as in `/s104`.
+- **One source per point, also at the end of a forecast.** A point served by a
+  forecast stops where the forecast ends; a window that starts after its last
+  time (not at it) gives the astronomical tide of the same datum. `step` is that of `/s104`.
 - **Shape.** `points[]` in the order asked, each `{ at, node?, source, times,
   heights }` (`node` = the grid node read, lon -180..180), and `sources[]` once
   per source used with the `/coverage` fields (`servedDatum`, `via`,

@@ -15,19 +15,24 @@
  * - Ownership inside a group (`owned`, the merged case): per (node, time) the first series in group order that has a value
  *   there owns it; lower series get NaN. "Has a value at (lat, lon, t)" for a higher series H is, by definition,
  *   `levelSeriesInRange(H, t) && waterLevelSeriesSample(H, lat, lon, t) !== null` (the clamp slack of the loader, bilinear
- *   with NaN corners dropped). Done cheaply: a per-series cell mask (bit 0 = some corner defined in some slot, bit 1 = all
+ *   with NaN corners dropped); over a harmonic series without that slack and only by its own slots (`reachesTime`, `hasValueAt`). Done cheaply: a per-series cell mask (bit 0 = some corner defined in some slot, bit 1 = all
  *   four corners defined in every slot, so the sample is certainly non-null) settles most nodes with one lookup; claims
  *   are made ONCE per range key (which higher series are in range at t) for all nodes, and only nodes in partially
  *   defined cells are re-checked per step with the real sample.
  * - Budget: nodes x steps over all instances is checked BEFORE sampling (S100BudgetError, suggestions verified with a
  *   probe of this same sampler).
  *
- * The cell masks live in a module-level WeakMap keyed by the series object: freed with the data when it reloads.
+ * A harmonic series (`harmonicLevel.ts`) has its slots at the request's `step` and the same valued nodes in all of them, so
+ * whether it has a value somewhere never needs a prediction.
+ *
+ * The cell masks live in a module-level WeakMap keyed by the series object (its `harmonic` object, shared by the views of
+ * each request): freed with the data when it reloads.
  */
 
 import { BboxWrap } from './bbox.js';
-import { type Grib2Grid, locateGridCell } from './grib2.js';
-import { LevelSeries, levelSeriesInRange, waterLevelSeriesSample } from './gribwaterlevel.js';
+import { type Grib2Grid, locateGridCell, sampleGrid } from './grib2.js';
+import { bracketIndex } from './gribcurrents.js';
+import { LevelSeries, levelSeriesInRange, slotValue, waterLevelSeriesSample } from './gribwaterlevel.js';
 import {
   PlanShape,
   S100BudgetError,
@@ -106,10 +111,11 @@ interface LevelCache {
 }
 
 /** The only long-lived cache of this module, keyed by the series object: freed with the data when it reloads. */
-const caches = new WeakMap<LevelSeries, LevelCache>();
+const caches = new WeakMap<object, LevelCache>();
 const cacheOf = (series: LevelSeries): LevelCache => {
-  let c = caches.get(series);
-  if (!c) caches.set(series, (c = {}));
+  const key = series.harmonic ?? series;
+  let c = caches.get(key);
+  if (!c) caches.set(key, (c = {}));
   return c;
 };
 
@@ -127,7 +133,9 @@ function runSync<T>(gen: Build<T>): T {
 }
 
 /** An ineligible series is loaded compact: its slots hold empty value arrays and nothing is ever sampled from it. */
-const hasValues = (series: LevelSeries): boolean => series.slots.some((s) => s.values.length > 0);
+const hasValues = (series: LevelSeries): boolean => series.harmonic !== undefined || series.slots.some((s) => s.values.length > 0);
+/** The arrays that say which nodes have a value (NaN = none): the fields of the slots, or the one mask of a harmonic series. */
+const valueArrays = (series: LevelSeries): Float32Array[] => (series.harmonic ? [series.valuedMask!] : series.slots.map((s) => s.values));
 
 function* buildValued(series: LevelSeries): Build<Uint8Array> {
   const cache = cacheOf(series);
@@ -135,8 +143,7 @@ function* buildValued(series: LevelSeries): Build<Uint8Array> {
   if (!hasValues(series)) return new Uint8Array(0); // not cached: nothing to keep
   const n = series.grid.ni * series.grid.nj;
   const valued = new Uint8Array(n);
-  for (const slot of series.slots) {
-    const v = slot.values;
+  for (const v of valueArrays(series)) {
     for (let k0 = 0; k0 < n; k0 += BUILD_BLOCK) {
       const k1 = Math.min(n, k0 + BUILD_BLOCK);
       for (let k = k0; k < k1; k++) if (!Number.isNaN(v[k])) valued[k] = 1;
@@ -152,9 +159,9 @@ function* buildMask(series: LevelSeries): Build<Uint8Array> {
   const g = series.grid;
   const n = g.ni * g.nj;
   const any = yield* buildValued(series);
-  const all = new Uint8Array(n).fill(series.slots.length > 0 ? 1 : 0);
-  for (const slot of series.slots) {
-    const v = slot.values;
+  const arrays = valueArrays(series);
+  const all = new Uint8Array(n).fill(arrays.length > 0 ? 1 : 0);
+  for (const v of arrays) {
     for (let k0 = 0; k0 < n; k0 += BUILD_BLOCK) {
       const k1 = Math.min(n, k0 + BUILD_BLOCK);
       for (let k = k0; k < k1; k++) if (Number.isNaN(v[k])) all[k] = 0;
@@ -243,7 +250,10 @@ interface LevelPlan {
 
 const allIndexes = (n: number): number[] => Array.from({ length: n }, (_, i) => i);
 const nodesOf = (p: LevelPlan): number => p.ks.length * p.rows;
-const shapeOf = (p: LevelPlan): PlanShape => ({ nodes: nodesOf(p), steps: p.slotIdx.length });
+/** Steps of a plan; the real number when the slots stop at the limit (`windowSteps`). */
+const stepsOf = (p: LevelPlan): number =>
+  p.slotIdx.length === p.series.slots.length ? (p.series.windowSteps ?? p.slotIdx.length) : p.slotIdx.length;
+const shapeOf = (p: LevelPlan): PlanShape => ({ nodes: nodesOf(p), steps: stepsOf(p) });
 
 /** Indexes into `series.slots` of the slots an instance of the series holds for a window (in it, plus both bracketing ones). */
 export function levelWindowSlots(series: LevelSeries, start: number, end: number): number[] {
@@ -290,21 +300,52 @@ export function levelHasValueInBoxWindow(series: LevelSeries, box: BboxWrap, str
   const runs = columnRuns(g, box, stride);
   const cols = runs.reduce((a, run) => a + run.length, 0);
   if (cols === 0) return false;
-  if (rows.length * cols * slotIdx.length > S100_DEFAULT_BUDGET || slotIdx.length > S100_MAX_STEPS) return true;
+  // Not for a harmonic series: its nodes are known without scanning slots, and one without a node here must not cause a 413.
+  if (!series.harmonic && (rows.length * cols * slotIdx.length > S100_DEFAULT_BUDGET || slotIdx.length > S100_MAX_STEPS)) return true;
   const valued = runSync(buildValued(series));
   for (const j of rows)
     for (const run of runs)
       for (const c of run) {
         const idx = j * g.ni + c.k;
         if (!valued[idx]) continue;
+        if (series.harmonic) return true;
         for (const si of slotIdx) if (!Number.isNaN(series.slots[si].values[idx])) return true;
       }
   return false;
 }
 
-/** The ownership definition, per node: does a higher series have a value at (lat, lon, t)? Slow reference of what the sampler computes. */
-export function levelClaimedByHigher(higher: readonly LevelSeries[], lat: number, lon: number, t: number): boolean {
-  return higher.some((h) => levelSeriesInRange(h, t) && waterLevelSeriesSample(h, lat, lon, t) !== null);
+/**
+ * Does a higher series that reaches `t` have a value at (lat, lon, t), as seen by `lower`? Over a harmonic series a forecast
+ * must have it itself: at its own time in that slot, between two times in both (the sample would accept either one).
+ */
+function hasValueAt(h: LevelSeries, lower: LevelSeries, lat: number, lon: number, t: number): boolean {
+  if (h.harmonic) return sampleGrid(h.grid, h.valuedMask!, lat, lon) !== null;
+  if (!lower.harmonic) return waterLevelSeriesSample(h, lat, lon, t) !== null;
+  const i = bracketIndex(h.slots, t);
+  const slots = h.slots.slice(i, h.slots[i].time === t ? i + 1 : i + 2);
+  return slots.every((s) => sampleGrid(s.grid, s.values, lat, lon) !== null);
+}
+
+/** Between forecast times further apart than this the tide is served (a missing file, two runs far apart). */
+const MAX_FORECAST_GAP_MS = 6 * 3_600_000;
+
+/**
+ * Can `h` own times of the lower series at `t`? Over another forecast: in range with the loader's clamp slack. Over a
+ * harmonic series only at its own times and between two that are not far apart: elsewhere it writes no value, so the tide
+ * would have a hole there.
+ */
+const reachesTime = (h: LevelSeries, lower: LevelSeries, t: number): boolean => {
+  if (h.harmonic || !lower.harmonic) return levelSeriesInRange(h, t);
+  const i = bracketIndex(h.slots, t);
+  if (i < 0) return false;
+  const from = h.slots[i].time;
+  const to = h.slots[i + 1]?.time;
+  return t === from || (t > from && to !== undefined && to - from <= MAX_FORECAST_GAP_MS);
+};
+
+/** The ownership definition, per node of `lower`: does a higher series have a value at (lat, lon, t)? Slow reference of what the sampler computes. */
+export function levelClaimedByHigher(higher: readonly LevelSeries[], lower: LevelSeries, lat: number, lon: number, t: number): boolean {
+  return higher.some((h) => reachesTime(h, lower, t) && hasValueAt(h, lower, lat, lon, t));
 }
 
 // ── Validation and budget ──
@@ -450,7 +491,7 @@ async function sampleLevel(req: S104SampleRequest, opts: S104SampleOptions, prob
     const ownByKey = new Map<string, { own: Uint8Array; inRange: number[] }>();
     const ownFor = async (t: number): Promise<{ own: Uint8Array; inRange: number[] }> => {
       const inRange: number[] = [];
-      for (let j = 0; j < higher.length; j++) if (levelSeriesInRange(higher[j], t)) inRange.push(j);
+      for (let j = 0; j < higher.length; j++) if (reachesTime(higher[j], series, t)) inRange.push(j);
       const key = inRange.join(',');
       let e = ownByKey.get(key);
       if (!e) {
@@ -496,14 +537,14 @@ async function sampleLevel(req: S104SampleRequest, opts: S104SampleOptions, prob
             for (const j of inRange) {
               if (stats[j]?.[n] !== 2) continue; // null = disjoint grid: owns nothing
               counters.recheckSamples++;
-              if (waterLevelSeriesSample(higher[j], la, plan.lons[c], t) !== null) {
+              if (hasValueAt(higher[j], series, la, plan.lons[c], t)) {
                 o = OWN_NO;
                 break;
               }
             }
             if (o === OWN_NO) continue;
           }
-          const v = slot.values[rowBase + plan.ks[c]];
+          const v = slotValue(slot, rowBase + plan.ks[c]);
           if (Number.isNaN(v)) continue;
           if (probe) return true;
           out[n] = v;
@@ -527,7 +568,7 @@ async function sampleLevel(req: S104SampleRequest, opts: S104SampleOptions, prob
     const dLat = Math.abs(g.dj * stride) || Math.abs(g.di * stride) || 1;
     instances.push({
       datasetId: req.ids.get(series)!,
-      dataDynamicity: S100Dynamicity.HydrodynamicForecast,
+      dataDynamicity: series.harmonic ? S100Dynamicity.AstronomicalPrediction : S100Dynamicity.HydrodynamicForecast,
       times,
       grid: {
         origin: [plan.lons[0], lat(0)],

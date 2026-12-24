@@ -46,13 +46,13 @@ const loggedFailures = new WeakSet<object>();
 /**
  * The loaded water-level data for a snapshot (the async part, kept apart so the caller can tell a reload the holder
  * reports while it loads from one its own synchronous snapshot build causes). The holder is only asked here, i.e. only
- * once somebody listens. A load that fails (or a missing `waterlevel/` folder) leaves water level out: logged once, never thrown.
+ * once somebody listens. A load that fails (or no water-level data) leaves water level out: logged once, never thrown.
  */
 export async function loadLevel(state: ApiState): Promise<WaterLevelData | null> {
   const holder = state.waterLevel;
   if (!holder) return null;
   try {
-    holder.refresh?.(); // a hand change in waterlevel/ is seen now, not after the throttle
+    holder.refresh?.(); // a hand change in the water-level files is seen now, not after the throttle
     return await holder.get();
   } catch (e) {
     if (!loggedFailures.has(holder)) {

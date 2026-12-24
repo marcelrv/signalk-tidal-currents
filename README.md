@@ -51,8 +51,9 @@ link).
 **Water level** (same sheet, off by default): *Include water-level data
 for selected regions* also downloads water levels for the currents regions
 you have installed, where the catalog publishes them, and removes them with
-their region. Other plugins, such as a chart provider, get them as S-104
-files (see [S-100 handle](#s-100-handle-tidalcurrentss100)).
+their region. Astronomical tide heights need no switch: they are part of the
+UTCEF currents files that have them. Other plugins, such as a chart
+provider, get both as S-104 files (see [S-100 handle](#s-100-handle-tidalcurrentss100)).
 
 ## Features
 
@@ -452,6 +453,7 @@ interface TidalCurrentsS100ApiV1 {
     opts?: {
       start?: string; // as s111
       end?: string;
+      step?: string; // time step of astronomical sources, e.g. 'PT30M' (default); feature-detect: capabilities?.s104?.opts.includes('step')
       source?: string; // 'merged' (default) or a water-level source id from coverage()
       verticalDatum?: number; // S-100 code from coverage().files[]: picks the datum group
       res?: number; // node stride
@@ -482,14 +484,14 @@ interface TidalCurrentsS100ApiV1 {
     points: [lon: number, lat: number][], // 1..400
     start: string,
     end: string,
-    opts?: { verticalDatum?: number; signal?: AbortSignal },
+    opts?: { verticalDatum?: number; step?: string; signal?: AbortSignal },
   ): Promise<{
     etag: string; // "s104l-..."
     issued: string | null; // newest file time of the sources (not the model run)
-    sources: { id: string; dataDynamicity: 5; s100VerticalDatum: number; servedDatum: string; via?: { toDatum: string; grid: string }; datumValidated: boolean; etag: string; issued?: string }[];
+    sources: { id: string; dataDynamicity: 5 | 2; s100VerticalDatum: number; servedDatum: string; via?: { toDatum: string; grid: string }; datumValidated: boolean; etag: string; issued?: string }[];
     points: { at: [number, number]; node?: [number, number]; source: string | null; times: string[]; heights: (number | null)[] }[];
   }>;
-  capabilities?: { readonly s104Levels: { readonly opts: readonly ('verticalDatum' | 'signal')[]; readonly fields: readonly ('node' | 'via' | 'etag' | 'issued')[] } };
+  capabilities?: { readonly s104?: { readonly opts: readonly 'step'[] }; readonly s104Levels: { readonly opts: readonly ('verticalDatum' | 'signal' | 'step')[]; readonly fields: readonly ('node' | 'via' | 'etag' | 'issued')[] } };
   // Change events: one diff event per coalesced (500 ms) download / delete / priority change / reload.
   // Feature-detect: `typeof handle.onChange === 'function'` (older providers report apiVersion 1 without it).
   onChange(
@@ -548,13 +550,22 @@ interface TidalCurrentsS100ApiV1 {
 
 - `s104` returns the S-104 (water level) HDF5 file for a box and a window, the
   same answer as `GET /plugins/signalk-tidal-currents/s104?bbox=...` (grid
-  only; no `step` or `depth`). A file holds ONE vertical datum, never mixed:
+  only; no `depth`). A file holds ONE vertical datum, never mixed:
   `source: 'merged'` takes the highest-priority datum group that has a value in
   the box and window (LAT, then MLLW, then MSL), `verticalDatum` picks another
   group (codes as `coverage().files[]`), and an explicit `source` is a
   water-level source id of `coverage()` (a 400 when it is unknown, a current
   source, not eligible, or served as another datum than `verticalDatum`).
-  Heights are metres above that datum, taken straight from the loaded fields.
+  Heights are metres above that datum. A forecast is taken straight from the
+  loaded fields. An astronomical source (`dataDynamicity` 2: the tide without
+  weather, from a UTCEF 1.2.0 height grid) is predicted for any time, every
+  `step` (default 30 minutes); in a merged file it fills in where no forecast
+  of the same datum has a value, before and after the forecast, and in gaps of
+  more than 6 hours between its times. It counts towards the budget of a merged
+  request, also where a forecast hides it: use a larger `step`, or the forecast
+  as `source`, if that gives a 413. The datum decides first: with a tide
+  in LAT and a forecast in MSL only, merged gives the tide; ask for the
+  forecast with `verticalDatum: 3`.
   No water level loaded rejects with 503 whatever the current data; 404 is a
   valid request with no value in the box and window. The ETag, `fileName`,
   `notModified`, errors, budget (413 with `suggestion` / `bound` for `res` and
@@ -567,7 +578,9 @@ interface TidalCurrentsS100ApiV1 {
   8601 strings. It uses the same datum groups and ownership as `s104`: one
   datum for the whole answer (`opts.verticalDatum`, else the first group that
   serves a point), and per point one source, read at the nearest cell corner
-  that has a value. Each point returns `{ at, node, source, times, heights }`
+  that has a value (so a point with a forecast stops where the forecast ends;
+  for the astronomical tide after it, ask again with a `start` later than its
+  last time, one second is enough). Each point returns `{ at, node, source, times, heights }`
   (heights in metres above the datum, rounded to 0.01 m, `null` = no value);
   `sources[]` describes each source used (`servedDatum`, `via`, `datumValidated`,
   `etag`, `issued`) and `etag` identifies the answer. `sources[].issued` is the

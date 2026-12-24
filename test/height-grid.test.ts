@@ -4,7 +4,6 @@
 /** UTCEF 1.2.0 height grids: noting them at startup, reading them lazily, predicting. All synthetic. */
 
 import { strict as assert } from 'node:assert';
-import * as crypto from 'node:crypto';
 import * as fs from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
 import * as path from 'node:path';
@@ -18,59 +17,11 @@ import { createUtcefSource, loadUtcefDir, readUtcefMember } from '../dist/utcef.
 import { WATER_LEVEL_CHECK_MS, createWaterLevelHolder } from '../dist/waterLevelHolder.js';
 import { loadWaterLevelStore } from '../dist/waterLevelStore.js';
 import { ROOT } from './grid-testutil.js';
-import { makeZip } from './utcef-testutil.js';
+import { combined, currentsDoc, gridDoc, makeZip } from './utcef-testutil.js';
 
 const golden = JSON.parse(
   fs.readFileSync(path.join(path.dirname(fileURLToPath(import.meta.url)), 'fixtures', 'height-grid-golden.json'), 'utf8'),
 );
-
-/** A two-node grid document; `edit` changes it. */
-function gridDoc(edit: (doc: any) => void = () => {}): any {
-  const doc: any = {
-    metadata: { schema_version: '1.2.0', content: 'height_grid', vertical: { chart_datum: 'LAT', datum_method: 'official_grid' } },
-    height_grid: {
-      grid: { lon0: 4, lat0: 52, dlon: 0.01, dlat: 0.01, nx: 3, ny: 2 },
-      units: { height: 'millimeters', phase: 'decidegrees' },
-      i: [0, 2],
-      j: [0, 1],
-      mean_sea_level: [1500, 900],
-      constituents: { M2: { amplitude: [1000, 0], phase_g: [900, 0] } },
-    },
-  };
-  edit(doc);
-  return doc;
-}
-
-const currentsDoc = (members?: unknown): any => ({
-  metadata: { schema_version: members ? '1.2.0' : '1.1.0', title: 'Currents', ...(members ? { members } : {}) },
-  dataset: {
-    type: 'FeatureCollection',
-    features: [
-      {
-        type: 'Feature',
-        id: 'S1',
-        geometry: { type: 'Point', coordinates: [4, 52] },
-        properties: {
-          prediction_method: 'harmonic_constituents_currents',
-          harmonic_constituents: { M2: { u_amplitude: 1, u_phase_g: 0, v_amplitude: 0, v_phase_g: 0 } },
-        },
-      },
-    ],
-  },
-});
-
-/** A combined currents + heights file; `entry` changes the member declaration. */
-function combined(doc: any = gridDoc(), entry: Record<string, unknown> = {}): Buffer {
-  const text = JSON.stringify(doc);
-  const declared = {
-    name: 'a.heights.json',
-    content: 'height_grid',
-    size_bytes: Buffer.byteLength(text),
-    sha256: crypto.createHash('sha256').update(text).digest('hex'),
-    ...entry,
-  };
-  return makeZip({ 'a.json': JSON.stringify(currentsDoc([declared])), 'a.heights.json': text });
-}
 
 function dirOf(files: Record<string, Buffer | string>): string {
   const dir = fs.mkdtempSync(path.join(ROOT, 'hg-'));
@@ -98,7 +49,7 @@ test('prediction: every known constituent equals the router-data formula within 
   assert.deepEqual(warnings, []);
   golden.times.forEach((t: number, k: number) => {
     const h = heightsAt(grid, t);
-    golden.heights[k].forEach((want: number, n: number) => assert.ok(Math.abs(h[n] - want) < 1e-4, `${t} node ${n}: ${h[n]} vs ${want}`));
+    golden.heights[k].forEach((want: number, n: number) => assert.ok(Math.abs(h(n) - want) < 1e-4, `${t} node ${n}: ${h(n)} vs ${want}`));
   });
 });
 
@@ -140,14 +91,16 @@ test('store: heights without a waterlevel/ folder, from a member or from a heigh
   const { data, warned } = stored(dir);
   assert.equal(warned, '');
   assert.deepEqual(
-    data!.heightGrids!.map((g) => [g.file, g.datum.servedDatum, g.datum.s100VerticalDatum, g.datum.eligible, [...g.i], [...g.j]]),
+    data!.series.map((s) => [data!.seriesIds.get(s), s.files, s.datum.servedDatum, s.datum.s100VerticalDatum, s.datum.eligible]),
     [
-      ['a.utcef', 'lat', 23, true, [0, 2], [0, 1]],
-      ['z.utcef', 'lat', 23, true, [0, 2], [0, 1]],
+      ['wl:a.utcef', ['a.utcef'], 'lat', 23, true],
+      ['wl:z.utcef', ['z.utcef'], 'lat', 23, true],
     ],
   );
-  assert.deepEqual(data!.series, []);
-  assert.equal(heightsAt(data!.heightGrids![0], 0)[1], Math.fround(0.9), 'amplitude 0: the mean level');
+  assert.deepEqual(data!.groups, [{ verticalDatum: 23, series: data!.series }]);
+  const at = data!.series[0].harmonic!.heightsAt(0);
+  assert.equal(at(5), Math.fround(0.9), 'the second node, amplitude 0: the mean level');
+  assert.ok(Number.isNaN(at(1)), 'no node there');
   // The heights-only file is no currents data: its metadata and file name stay out.
   const utcef = loadUtcefDir(dir)!;
   assert.deepEqual([utcef.title, utcef.files], ['Currents', ['a.utcef']]);
@@ -278,14 +231,14 @@ test('holder: loads on the first get(), reloads when a UTCEF file with a grid ch
 
   fs.writeFileSync(path.join(dir, 'a.utcef'), combined());
   const first = await holder.get();
-  assert.equal(first!.heightGrids!.length, 1);
+  assert.equal(first!.series.length, 1);
   assert.equal(await holder.get(), first);
   assert.deepEqual([loads, reloads], [1, 1], 'kept, and the new data was reported');
 
   fs.writeFileSync(path.join(dir, 'a.utcef'), combined(gridDoc((d) => (d.height_grid.mean_sea_level = [1501, 90]))));
   clock += WATER_LEVEL_CHECK_MS;
   const second = await holder.get();
-  assert.equal(second!.heightGrids![0].meanLevel[0], Math.fround(1.501));
+  assert.equal(second!.series[0].harmonic!.heightsAt(0)(5), Math.fround(0.09));
   assert.deepEqual([loads, reloads], [2, 2]);
 
   fs.rmSync(path.join(dir, 'a.utcef'));

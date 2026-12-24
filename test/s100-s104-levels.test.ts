@@ -103,7 +103,10 @@ function mixedDir(): string {
 test('capabilities: present, deep-frozen, and the handle stays apiVersion 1', () => {
   const api = apiOf(stateOf(null));
   assert.equal(api.apiVersion, 1);
-  assert.deepEqual(api.capabilities, { s104Levels: { opts: ['verticalDatum', 'signal'], fields: ['node', 'via', 'etag', 'issued'] } });
+  assert.deepEqual(api.capabilities, {
+    s104: { opts: ['step'] },
+    s104Levels: { opts: ['verticalDatum', 'signal', 'step'], fields: ['node', 'via', 'etag', 'issued'] },
+  });
   assert.ok(Object.isFrozen(api.capabilities));
   assert.ok(Object.isFrozen(api.capabilities.s104Levels));
   assert.ok(Object.isFrozen(api.capabilities.s104Levels.opts));

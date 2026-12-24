@@ -21,10 +21,13 @@ import { normalizeLon } from './bbox.js';
 import { CURRENTS_API_PROVIDER_ID, CurrentsApiError } from './currentsApi.js';
 import type { S104LevelsOptions, S104LevelsPoint, S104LevelsResult, S104LevelsSource } from './currentsS100Api.js';
 import { type Grib2Grid, locateGridCell } from './grib2.js';
-import type { LevelSeries, LevelSlot, WaterLevelData, WaterLevelGroup } from './gribwaterlevel.js';
+import { type LevelSeries, type LevelSlot, type WaterLevelData, type WaterLevelGroup, slotValue } from './gribwaterlevel.js';
+import { levelDataAt } from './harmonicLevel.js';
 import { isoUtc, waterLevelRunOf, waterLevelSeriesMtime, waterLevelSourceEtag } from './s100Coverage.js';
 import { MAX_EPOCH_MS, S100_DEFAULT_YIELD_MS, abortError } from './s100Sample.js';
 import { levelClaimedByHigher, levelWindowSlots } from './s100SampleLevel.js';
+import { S100_DEFAULT_STEP_MS } from './s100SampleStations.js';
+import { BAD_STEP, parseLevelStep } from './s100S104.js';
 import { parseTime, s111Versions } from './s100S111.js';
 import { S104_PRECISION } from './s100Types.js';
 import { WATER_LEVEL_DATUMS } from './waterLevelDatum.js';
@@ -57,6 +60,8 @@ interface Request {
   start: number;
   end: number;
   verticalDatum?: number;
+  /** Time step of the astronomical sources. */
+  stepMs: number;
 }
 
 function validate(points: unknown, startRaw: unknown, endRaw: unknown, opts: S104LevelsOptions): Request {
@@ -98,7 +103,9 @@ function validate(points: unknown, startRaw: unknown, endRaw: unknown, opts: S10
     if (!S104_LEVELS_DATUM_CODES.includes(v)) throw bad(`verticalDatum ${v} is not served (codes: ${S104_LEVELS_DATUM_CODES.join(', ')})`);
     verticalDatum = v;
   }
-  return { points: pts, start, end, ...(verticalDatum !== undefined ? { verticalDatum } : {}) };
+  const stepMs = opts.step === undefined ? S100_DEFAULT_STEP_MS : typeof opts.step === 'string' ? parseLevelStep(opts.step) : null;
+  if (stepMs === null) throw bad(BAD_STEP);
+  return { points: pts, start, end, stepMs, ...(verticalDatum !== undefined ? { verticalDatum } : {}) };
 }
 
 // ── The node of a point ──
@@ -138,7 +145,7 @@ function nearestValuedNode(series: LevelSeries, lat: number, lon: number, slotId
   let best: Node | null = null;
   let bestD = Infinity;
   for (const k of [...ks.keys()].sort((a, b) => a - b)) {
-    if (!slotIdx.some((si) => !Number.isNaN(series.slots[si].values[k]))) continue;
+    if (series.harmonic ? Number.isNaN(series.valuedMask![k]) : !slotIdx.some((si) => !Number.isNaN(series.slots[si].values[k]))) continue;
     const [i, j] = ks.get(k)!;
     const nodeLat = g.lat0 + j * g.dj;
     const nodeLon = g.lon0 + i * g.di;
@@ -190,6 +197,7 @@ async function answerGroup(
     let hit: Served | null = null;
     for (let s = 0; s < group.series.length && !hit; s++) {
       const series = group.series[s];
+      await env.turn();
       const slotIdx = env.slots(series);
       if (slotIdx.length === 0) continue;
       const node = nearestValuedNode(series, lat, lon, slotIdx);
@@ -203,9 +211,9 @@ async function answerGroup(
       for (const si of slotIdx) {
         await env.turn();
         const slot = series.slots[si];
-        const v = slot.values[node.k];
+        const v = slotValue(slot, node.k);
         let h: number | null = null;
-        if (!Number.isNaN(v) && !(higher.length > 0 && levelClaimedByHigher(higher, node.lat, node.lon, slot.time))) {
+        if (!Number.isNaN(v) && !(higher.length > 0 && levelClaimedByHigher(higher, series, node.lat, node.lon, slot.time))) {
           h = roundHeight(v);
           any = true;
         }
@@ -213,6 +221,8 @@ async function answerGroup(
         heights.push(h);
         slots.push(slot);
       }
+      // The slots stop at a limit before the window does and a forecast owns them all: too many times, not no data.
+      if (!any && series.windowSteps !== undefined && slotIdx.length === series.slots.length) return { served, over: true };
       if (any) hit = { series, node, times, heights, slots };
     }
     if (hit) {
@@ -252,8 +262,8 @@ async function solve(req: Request, end: number, data: WaterLevelData | null, tur
       let p = contrib.get(s);
       if (p === undefined) {
         const idx = env.slots(s);
-        let any = false;
-        scan: for (const si of idx) {
+        let any = s.harmonic !== undefined && idx.length > 0; // it has a node, valued at any time
+        scan: for (const si of any ? [] : idx) {
           const v = s.slots[si].values;
           const dup = wrapPeriod(s.grid);
           for (let k = 0; k < v.length; k++) {
@@ -312,6 +322,7 @@ export async function runS104Levels(
   let data: WaterLevelData | null;
   try {
     data = (await holder?.get()) ?? null;
+    if (data) data = levelDataAt(data, req.start, req.end, req.stepMs);
   } catch (e) {
     check(); // aborted or stopped meanwhile: that answer, not the load error
     throw e;
@@ -348,7 +359,7 @@ export async function runS104Levels(
     const run = waterLevelRunOf(answered.get(s) ?? []);
     return {
       id: ids!.get(s)!,
-      dataDynamicity: 5,
+      dataDynamicity: s.harmonic ? 2 : 5,
       s100VerticalDatum: d.s100VerticalDatum!,
       servedDatum: d.servedDatum,
       ...(d.via ? { via: { toDatum: d.via.toDatum, grid: d.via.grid } } : {}),
@@ -363,10 +374,17 @@ export async function runS104Levels(
     if (m !== null && (issuedMs === null || m > issuedMs)) issuedMs = m;
   }
 
+  // The points of one source share its times: format each once, not 400 x 1000 times in one go.
+  const isoOf = new Map<number, string>();
+  const timeText = (t: number): string => {
+    let s = isoOf.get(t);
+    if (s === undefined) isoOf.set(t, (s = isoUtc(t)));
+    return s;
+  };
   const out: S104LevelsPoint[] = sol.served.map((s, i) => {
     const at: [number, number] = [req.points[i][0], req.points[i][1]];
     if (!s) return { at, source: null, times: [], heights: [] };
-    return { at, node: [s.node.lon, s.node.lat], source: ids!.get(s.series)!, times: s.times.map(isoUtc), heights: s.heights };
+    return { at, node: [s.node.lon, s.node.lat], source: ids!.get(s.series)!, times: s.times.map(timeText), heights: s.heights };
   });
 
   const etag = `s104l-${sha(
@@ -381,6 +399,7 @@ export async function runS104Levels(
       req.start,
       req.end,
       req.verticalDatum ?? null,
+      sol.examined.some((s) => s.harmonic) ? req.stepMs : null,
     ]),
   ).slice(0, 20)}`;
   return { etag, issued: issuedMs === null ? null : isoUtc(issuedMs), sources, points: out };
