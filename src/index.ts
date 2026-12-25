@@ -32,6 +32,7 @@ import type { S100ChangeReason } from './changeEvents.js';
 import { S100_API_PROPERTY, createS100Api } from './currentsS100Api.js';
 import { AUTO_DOWNLOAD_CHOICES, AutoDownloadController, createAutoDownloadScheduler } from './autoDownload.js';
 import { createCatalogClient } from './catalog.js';
+import type { CatalogDocument } from './catalogTypes.js';
 import { DownloadEngine, cancelAllJobs, createDownloadEngine } from './downloads.js';
 import { GRIB_EXT_RE, createGribSource, gribSlotCount } from './gribcurrents.js';
 import { HarmonicsData, findHarmonicFiles, loadHarmonicsDir } from './harmonics.js';
@@ -155,6 +156,7 @@ function pluginConstructor(app: any) {
   let catalogRefreshTimer: ReturnType<typeof setInterval> | null = null;
   let autoDownload: AutoDownloadController | null = null;
   let unsubscribeAnyDone: (() => void) | null = null;
+  let unsubscribeCatalogRefreshed: (() => void) | null = null;
   let activeEngine: DownloadEngine | null = null;
   const state: ApiState = { data: null, error: 'not started' };
   let mountedV2 = false;
@@ -515,10 +517,13 @@ function pluginConstructor(app: any) {
       });
       mgr.onDataChanged = onDataChanged;
       // A catalog refresh can set or withdraw a datum_validated flag; with auto-download Off no sweep would pick that up.
-      catalogClient.onRefreshed?.((s) => {
-        if (!running || !s.document || !fs.existsSync(path.join(dataDir, WATERLEVEL_DIR))) return;
-        reconcileDatumDeps({ manifestPath, dataDir, onDataChanged }, s.document);
-      });
+      // The cached catalog is reconciled at start too: a refresh that finished while the plugin was stopped saved it unreconciled.
+      const reconcileWith = (doc: CatalogDocument | null) => {
+        if (!running || !doc || !fs.existsSync(path.join(dataDir, WATERLEVEL_DIR))) return;
+        reconcileDatumDeps({ manifestPath, dataDir, onDataChanged }, doc);
+      };
+      unsubscribeCatalogRefreshed?.();
+      unsubscribeCatalogRefreshed = catalogClient.onRefreshed?.((s) => reconcileWith(s.document)) ?? null;
 
       mgr.getPriority = () => currentPriority;
       mgr.setPriority = (order) => {
@@ -702,6 +707,11 @@ function pluginConstructor(app: any) {
       // an onPropertyValues callback runs synchronously and may call at once.
       running = true;
       changeHub.onStart(); // a new instance id; listeners (if any) get the 'restart' event
+      try {
+        reconcileWith(catalogClient.get().document);
+      } catch (e) {
+        console.warn(`[${PLUGIN_ID}] datum flag reconcile at start failed: ${e}`);
+      }
       if (!currentsApiEmitted && typeof app.emitPropertyValue === 'function') {
         try {
           app.emitPropertyValue(CURRENTS_API_PROPERTY, currentsApi);
@@ -725,6 +735,8 @@ function pluginConstructor(app: any) {
       changeHub.onStop(); // drops pending work, ends the /s100/events connections; in-process listeners stay registered
       unsubscribeAnyDone?.();
       unsubscribeAnyDone = null;
+      unsubscribeCatalogRefreshed?.();
+      unsubscribeCatalogRefreshed = null;
       // The old engine must not keep running: a job finishing after a restart would commit without the
       // completion handler (datumDeps, grid request, undecline) that was just removed.
       if (activeEngine) cancelAllJobs(activeEngine);

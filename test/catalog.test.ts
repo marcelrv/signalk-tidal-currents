@@ -316,7 +316,9 @@ test('onRefreshed listeners run after a successful refresh only, and can unsubsc
       throw new Error('a failing listener does not break the refresh');
     });
     globalThis.fetch = (async () => ({ ok: true, json: async () => validCatalogJson() })) as any;
-    assert.equal((await client.refresh()).status, 'cached');
+    const ok = await client.refresh();
+    assert.equal(ok.status, 'cached');
+    assert.equal(ok.error, null);
     globalThis.fetch = (async () => {
       throw new Error('network down');
     }) as any;

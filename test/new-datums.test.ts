@@ -19,6 +19,7 @@ import { validateCatalogDocument } from '../dist/catalogTypes.js';
 import { loadWaterLevelDir } from '../dist/gribwaterlevel.js';
 import { ManifestInstall, readManifest, writeManifestAtomic } from '../dist/manifest.js';
 import { buildCoverage, waterLevelSourceEtag, waterLevelSourcesOf } from '../dist/s100Coverage.js';
+import { pluginConstructor } from '../dist/index.js';
 import { reconcileDatumDeps } from '../dist/waterLevelCompanions.js';
 import {
   CHART_DATUMS,
@@ -275,5 +276,47 @@ test('loader: a BSCD2000 gauge_offsets grid converts the BAL level; where the gr
     for (let k = 4; k < 16; k++) assert.ok(Math.abs(v[k] - 0.3) < 1e-3, `node ${k}: ${v[k]}`);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('plugin start reconciles the cached catalog: a flag it no longer asserts is dropped (signalk-tidal-currents#54)', () => {
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'stc-start-reconcile-'));
+  try {
+    fs.mkdirSync(path.join(dataDir, 'waterlevel'));
+    const { document } = validateCatalogDocument(rawCatalogFixture('catalog-1.1.0-waterlevel.json'));
+    // The cache: a refresh that finished while the plugin was stopped, without datum_validated on file A.
+    fs.writeFileSync(path.join(dataDir, 'catalog-cache.json'), JSON.stringify({ fetchedAt: new Date().toISOString(), document }));
+    const manifestPath = path.join(dataDir, 'install-manifest.json');
+    writeManifestAtomic(manifestPath, {
+      manifest_version: 1,
+      installs: [
+        {
+          id: 'cur-wl:A:forecast',
+          catalogSourceId: 'cur-wl',
+          type: 'grib2-waterlevel',
+          regionId: 'A',
+          fileType: 'forecast',
+          files: [],
+          size_bytes: 0,
+          downloaded_at: '2026-12-01T00:00:00Z',
+          verticalDatum: 'lat',
+          datumMethod: 'official_grid',
+          datumValidated: true,
+        } as ManifestInstall,
+      ],
+    });
+    const app = { emitPropertyValue: () => {}, setPluginStatus: () => {}, setPluginError: () => {}, handleMessage: () => {} };
+    const plugin = pluginConstructor(app);
+    const reg = () => () => {};
+    const group = { get: reg(), post: reg(), put: reg(), delete: reg() };
+    plugin.registerWithRouter({ ...group, access: () => group } as any);
+    plugin.start({ dataDir, publishDelta: false, catalogUrl: 'http://127.0.0.1:9/catalog.json' });
+    try {
+      assert.equal(readManifest(manifestPath).installs[0].datumValidated, undefined);
+    } finally {
+      plugin.stop();
+    }
+  } finally {
+    fs.rmSync(dataDir, { recursive: true, force: true });
   }
 });
