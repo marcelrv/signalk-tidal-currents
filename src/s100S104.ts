@@ -142,7 +142,7 @@ export function parseS104Query(query: Record<string, unknown>, nowMs: number): S
 export interface S104Contributing {
   /** S-100 vertical datum code of the chosen group (the file's root attribute). */
   verticalDatum: number;
-  /** Catalog name of the served datum (`lat`, `mllw`, `msl`). */
+  /** Catalog name of the served datum (`lat`, `bscd2000`, `mllw`, `msl`). */
   servedDatum: string;
   /**
    * The series to sample, in group order: exactly the CONTRIBUTING ones (`levelHasValueInBoxWindow`: a valued own node in the
@@ -169,7 +169,7 @@ export interface S104ContributingError {
 
 /**
  * The datum group and series that answer a request (sync, no sampling beyond early-exit value probes; no disk access):
- * - merged: the highest-priority group (`waterLevelGroups` order: lat, mllw, msl, ...) with at least one value in the box
+ * - merged: the highest-priority group (`waterLevelGroups` order: lat, bscd2000, mllw, msl, ...) with at least one value in the box
  *   AND the window (the planned nodes of the slots inside it plus both bracketing ones); with `verticalDatum`, that group
  *   alone. Datums are never mixed in one file. Inside the group, the series with such a value CONTRIBUTE; only they shadow
  *   lower ones (a series without a value in the box never blanks anything), so the answer is never empty after this check.

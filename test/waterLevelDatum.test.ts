@@ -39,6 +39,7 @@ test('every datum of the vocabulary has a file tag and the tags are the router-d
     chs_cd: 'cd',
     igld85: 'igld85',
     lwd: 'lwd',
+    bscd2000: 'bscd2000',
   });
 });
 

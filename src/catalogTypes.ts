@@ -23,7 +23,13 @@
  *     optional here defensively (the download engine derives a fallback URL).
  */
 
-import { WATER_LEVEL_DATUM_METHODS, WATER_LEVEL_FILE_TAGS, datumMethodPairAllowed, waterLevelFileName } from './waterLevelDatum.js';
+import {
+  CHART_DATUMS,
+  WATER_LEVEL_DATUM_METHODS,
+  WATER_LEVEL_FILE_TAGS,
+  datumMethodPairAllowed,
+  waterLevelFileName,
+} from './waterLevelDatum.js';
 
 /** Highest `catalog_schema_version` major this plugin understands. */
 export const SUPPORTED_CATALOG_SCHEMA_MAJOR = 1;
@@ -100,6 +106,12 @@ export interface TemplateCatalogFile {
   vertical_datum?: string;
   datum_method?: string;
   datum_conversions?: DatumConversion[];
+  /**
+   * `grib2-waterlevel` files only (catalog 1.1.0, router-data#55): true when the file's method passed tide-gauge
+   * validation on its own chart datum. Not tied to a sha256 (a forecast file is new every cycle). Kept only when it is
+   * a boolean on a chart datum (`CHART_DATUMS`); dropped with a warning otherwise, the file stays.
+   */
+  datum_validated?: boolean;
 }
 
 /** A way to reach another datum from a water-level file's own: the separation grid is `source_id` / the file of `region_id`. */
@@ -297,6 +309,17 @@ function validateWaterLevelFile(raw: any, source: any, sourceId: string, warning
   }
   const conversions = validateDatumConversions(raw.datum_conversions, where, warnings);
   const file: TemplateCatalogFile = { ...raw, vertical_datum: datum, datum_method: method };
+  if (
+    raw.datum_validated !== undefined &&
+    (typeof raw.datum_validated !== 'boolean' || (raw.datum_validated && !CHART_DATUMS.includes(datum)))
+  ) {
+    warnings.push(
+      typeof raw.datum_validated !== 'boolean'
+        ? `${where}: datum_validated is not a boolean — ignored`
+        : `${where}: datum_validated on "${datum}", which is not a chart datum — ignored`,
+    );
+    delete file.datum_validated;
+  }
   if (conversions) file.datum_conversions = conversions;
   else delete file.datum_conversions;
   return file;

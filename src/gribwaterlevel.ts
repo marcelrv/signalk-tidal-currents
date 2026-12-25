@@ -233,7 +233,7 @@ export function waterLevelSeriesIds(series: readonly LevelSeries[]): Map<LevelSe
  * The eligible series grouped by S-100 vertical datum, one group per code: what one S-104 file per datum is built from
  * (8c). Series that are not eligible are in no group.
  *
- * The groups are ordered by the served datum in `WATER_LEVEL_CONVERSION_PREFERENCE` order (chart datum first: lat, mllw,
+ * The groups are ordered by the served datum in `WATER_LEVEL_CONVERSION_PREFERENCE` order (chart datum first: lat, bscd2000, mllw,
  * msl), datums not in that list after them, ties by S-100 code. Derived, never configured or stored: `/s104` merged picks
  * the first group that has a value, so a fine MSL grid cannot outrank a LAT chart-datum grid.
  *
@@ -295,6 +295,8 @@ interface FileDatum {
   datum: string | null;
   method: string | null;
   region: string | null;
+  /** The install's `datumValidated`: the catalog marked the file's own datum as validated (signalk-tidal-currents#53). */
+  validated: boolean;
   /** Set when the datum is refused: the file is loaded (reported) but never eligible. */
   refused?: string;
 }
@@ -304,7 +306,11 @@ function fileDatumOf(file: string, install: ManifestInstall | undefined): FileDa
   const named = parseWaterLevelName(file);
   const tagDatum = named ? TAG_DATUMS.get(named.tag) : undefined;
   const fromManifest = install?.verticalDatum || undefined;
-  const base = { method: install?.datumMethod || null, region: install?.regionId ?? named?.region ?? null };
+  const base = {
+    method: install?.datumMethod || null,
+    region: install?.regionId ?? named?.region ?? null,
+    validated: install?.datumValidated === true,
+  };
   if (named && tagDatum === undefined)
     return {
       ...base,
@@ -485,7 +491,7 @@ export function loadWaterLevelDir(dir: string, opts: LoadWaterLevelOptions = {})
   /** The served datum of one file's level on one grid, and the separation values to add. */
   const servedOn = (fd: FileDatum, install: ManifestInstall | undefined, grid: Grib2Grid): { datum: LevelDatum; sep?: Float64Array } => {
     if (fd.refused !== undefined) return { datum: unknownServedDatum(fd.refused) };
-    const direct = resolveServedDatum(fd.datum, fd.method);
+    const direct = resolveServedDatum(fd.datum, fd.method, [], fd.validated);
     if (direct.eligible || fd.datum === null) return { datum: direct };
     const usable: Array<ConversionCandidate<string> & { sep: SeparationFile; values: Float64Array }> = [];
     const unusable: Array<ConversionCandidate<string>> = [];

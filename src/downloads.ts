@@ -962,6 +962,7 @@ export function createDownloadEngine(opts: DownloadEngineOptions): DownloadEngin
       install.verticalDatum = wlDatum;
       const method = templateFile.datum_method ?? source.datum_method;
       if (method !== undefined) install.datumMethod = method;
+      if (templateFile.datum_validated === true) install.datumValidated = true;
     }
     const manifest = readManifest(opts.manifestPath);
     // Capture the install this one is about to replace (same id — same

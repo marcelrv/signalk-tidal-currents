@@ -265,9 +265,9 @@ export type S104InProcessResult =
       layout: 'grid';
       /** S-100 dataCodingFormat: 2 = regular grid. */
       dataCodingFormat: 2;
-      /** S-100 vertical datum code of the file's values (23 = LAT, 12 = MLLW, 3 = MSL). */
+      /** S-100 vertical datum code of the file's values (23 = LAT, 44 = BSCD2000, 12 = MLLW, 3 = MSL). */
       verticalDatum: number;
-      /** Catalog name of that datum (`lat`, `mllw`, `msl`). */
+      /** Catalog name of that datum (`lat`, `bscd2000`, `mllw`, `msl`). */
       servedDatum: string;
       /** True when every contributing source's served datum passed tide-gauge validation (router-data#56), else false. */
       datumValidated: boolean;
@@ -283,7 +283,7 @@ export type S104InProcessResult =
 
 /** Options of `tidalCurrentsS100.s104Levels`. */
 export interface S104LevelsOptions {
-  /** S-100 vertical datum code (`coverage().files[]`: 23 LAT, 12 MLLW, 3 MSL): answer from that datum group only. Absent = the first group (lat, mllw, msl) that serves a point. Never mapped or defaulted. */
+  /** S-100 vertical datum code (`coverage().files[]`: 23 LAT, 44 BSCD2000, 12 MLLW, 3 MSL): answer from that datum group only. Absent = the first group (lat, bscd2000, mllw, msl) that serves a point. Never mapped or defaulted. */
   verticalDatum?: number;
   /** ISO 8601 duration, default `'PT30M'`: the time step of the astronomical sources, as in `s104`. Announced as `'step'` in `capabilities.s104Levels.opts`. */
   step?: string;
@@ -298,7 +298,7 @@ export interface S104LevelsSource {
   dataDynamicity: 5 | 2;
   /** S-100 vertical datum code of the SERVED heights. */
   s100VerticalDatum: number;
-  /** Catalog name of that datum (`lat`, `mllw`, `msl`). */
+  /** Catalog name of that datum (`lat`, `bscd2000`, `mllw`, `msl`). */
   servedDatum: string;
   /** Set when the level is served through a separation grid, as in `CoverageSourceDto.via`. */
   via?: { toDatum: string; grid: string };
@@ -406,7 +406,7 @@ export interface TidalCurrentsS100ApiV1 {
    * `coverage().files[]`: picks the datum group), `res` an integer node stride, `ifNoneMatch` an `If-None-Match` value
    * (the ETag is weak, `W/"s104-..."`), `signal` to abandon the request: it rejects with an `AbortError`, and when no other request shares the generation it
    * is aborted. A file holds ONE vertical datum (never mixed);
-   * merged picks the highest-priority datum group (lat, mllw, msl) that has a value in the box and window.
+   * merged picks the highest-priority datum group (lat, bscd2000, mllw, msl) that has a value in the box and window.
    *
    * Resolves with `{ notModified: true, etag, fileName }` or the file: `etag`, `fileName`, `size`, `source`, `layout` ('grid'),
    * `dataCodingFormat` (2), `verticalDatum` (S-100 code), `servedDatum` (name), `datumValidated` (false until the datums are
@@ -424,7 +424,7 @@ export interface TidalCurrentsS100ApiV1 {
    * Each point is answered by ONE source (the first of the datum group that has a value at the nearest valued corner of
    * its cell; no stitching), with that source's own times in the window plus the bracketing ones, and heights equal to
    * what `s104()` would write there (same datum groups, same ownership; equal for a `/s104` box that covers the group's contributing series, as its shadow set and group choice depend on its box), rounded to 0.01 m. ONE datum group answers the
-   * whole call, never mixed: `opts.verticalDatum` picks it, else the first group (lat, mllw, msl) in which a point gets a
+   * whole call, never mixed: `opts.verticalDatum` picks it, else the first group (lat, bscd2000, mllw, msl) in which a point gets a
    * source. A point nothing covers has `source: null` and empty `times` / `heights`.
    *
    * No water level loaded, or none on the asked datum: resolves with `sources: []` and every point null (not a 503).

@@ -564,19 +564,25 @@ test('water level eligibility: the vocabulary table', () => {
     assert.match(r.notEligibleReason!, /unknown/);
   }
   // Known strings without a code yet, and strings outside the vocabulary.
-  for (const d of ['chs_cd', 'igld85', 'lwd']) {
+  for (const d of ['chs_cd', 'igld85']) {
     const r = waterLevelEligibility(d, 'official_grid');
     assert.equal(r.s104Eligible, false, d);
     assert.equal(r.s100VerticalDatum, null);
     assert.match(r.notEligibleReason!, /router-data#29/);
   }
+  // LWD has no code and is never relabelled: not a "not yet".
+  const lwd = waterLevelEligibility('lwd', 'official_grid');
+  assert.equal(lwd.s104Eligible, false);
+  assert.equal(lwd.s100VerticalDatum, null);
+  assert.match(lwd.notEligibleReason!, /not served as another datum/);
   const odd = waterLevelEligibility('mean_tide_level', 'official_grid');
   assert.equal(odd.s104Eligible, false);
   assert.match(odd.notEligibleReason!, /unknown vertical datum 'mean_tide_level'/);
   assert.equal(waterLevelEligibility('msl', 'made_up').s104Eligible, false);
   // The vocabulary is exactly router-data#45's.
-  assert.deepEqual(Object.keys(WATER_LEVEL_DATUMS).sort(), ['chs_cd', 'igld85', 'lat', 'lwd', 'mllw', 'model_native', 'msl']);
+  assert.deepEqual(Object.keys(WATER_LEVEL_DATUMS).sort(), ['bscd2000', 'chs_cd', 'igld85', 'lat', 'lwd', 'mllw', 'model_native', 'msl']);
   assert.deepEqual([...WATER_LEVEL_DATUM_METHODS].sort(), [
+    'gauge_offsets',
     'model_mdt',
     'model_mean',
     'official_grid',

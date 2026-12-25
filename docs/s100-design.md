@@ -381,8 +381,10 @@ Order: OpenAPI and the in-process contract first, then `/coverage`, then
      invalidated by `onDataChanged`. Levels are held as `Float32Array`
      (S-104 precision is 0.01 m), converted once at load.
    - **`/coverage`.** Keeps `datum` / `datumMethod` (the file's own) and adds
-     `servedDatum`, `via` (toDatum and grid file), and `datumValidated`,
-     always `false` until the tide-gauge validation of router-data#56.
+     `servedDatum`, `via` (toDatum and grid file), and `datumValidated`:
+     true when the catalog marks the served datum as tide-gauge validated,
+     through the separation grid's `datum_validated` (router-data#56) or,
+     for a file served on its own chart datum, the file's (router-data#55).
      `s100VerticalDatum`, `s104Eligible` and the S-104 `files[]` groups
      follow the SERVED datum. `nodesInBox` counts the box's nodes with a value
      (first slot that has one; any slot for a not-eligible series, which
@@ -414,7 +416,7 @@ so both answer identically by construction); apiVersion stays 1.
   sources (a 400 with a forecast as explicit `source`); `depth` is a 400 (it
   belongs to `/s111`); repeated parameters are a 400.
 - **Datum group, derived order.** `rankGroups` orders the groups by the served
-  datum in `WATER_LEVEL_CONVERSION_PREFERENCE` order (lat, mllw, msl; other
+  datum in `WATER_LEVEL_CONVERSION_PREFERENCE` order (lat, bscd2000, mllw, msl; other
   datums after, then by code); inside a group forecasts before
   astronomical sources, then direct before converted, finest grid, id. Nothing is stored or configured: a fine MSL grid can no longer
   outrank a LAT chart-datum grid, and `/coverage` sources and `files[]` follow
@@ -513,7 +515,7 @@ It is a read of the loaded water-level data, not a generation: no writer, no
 queue, no pool, and the work is time-sliced so the event loop keeps running.
 
 - **Same rules as `/s104`.** One datum group for the whole answer (never mixed):
-  `verticalDatum`, else the first group (lat, mllw, msl) in which a point gets a
+  `verticalDatum`, else the first group (lat, bscd2000, mllw, msl) in which a point gets a
   source. Inside it, a point is answered by ONE source: the first series whose
   nearest valued corner of the point's cell has a value. A higher series that
   has a value at that node and time owns it (`levelClaimedByHigher`), so the
@@ -560,7 +562,8 @@ not make their own maps, so the switch is off by default.
   catch-up of the missing water-level files only (no other refresh).
 - **Eligible files.** A file's datum is its own `vertical_datum`, else the
   source's; neither means invalid (no default). The datum rule is the one
-  `/coverage` uses (`msl`, `lat`, `mllw` today; `model_native`/`raw` never),
+  `/coverage` uses (`msl`, `lat`, `mllw`, `bscd2000` today; `lwd` has no S-100 code and is
+  never served as another datum; `model_native`/`raw` never),
   shared in one module. A file is eligible when its own datum passes, or
   when a `datum_conversions` entry leads to a datum that passes and its
   separation grid resolves in the catalog (the form router-data#28 takes).

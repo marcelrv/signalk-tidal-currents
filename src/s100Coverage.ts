@@ -70,8 +70,9 @@ export { WATER_LEVEL_DATUMS, WATER_LEVEL_DATUM_METHODS, waterLevelEligibility } 
 export type { WaterLevelEligibility } from './waterLevelDatum.js';
 
 /**
- * `datumValidated` of every water-level source: no datum is checked against tide-gauge data yet, so a converted or
- * tagged level is eligible for S-104 but not validated. Flip (per source) when router-data#56 lands.
+ * The `datumValidated` default of a water-level source without a catalog flag: eligible for S-104 but not validated.
+ * A source is validated per its catalog `datum_validated` (separation grid, router-data#56; or the file on its own chart
+ * datum, router-data#55).
  */
 export const WATER_LEVEL_DATUM_VALIDATED = false as const;
 

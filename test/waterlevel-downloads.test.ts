@@ -730,3 +730,19 @@ test('cancelAllJobs cancels queued and active jobs, which then commit nothing', 
     slow.close();
   }
 });
+
+test('a water-level download records the catalog datum_validated, and a refresh without it clears the flag (signalk-tidal-currents#53)', async () => {
+  await withServer(async (baseUrl) => {
+    const { manifestPath, doc, engine } = setup(baseUrl);
+    const fileA = doc.sources.find((s) => s.id === 'cur-wl')!.files.find((f) => (f as { region_id?: string }).region_id === 'A') as {
+      datum_validated?: boolean;
+    };
+    const installA = () => readManifest(manifestPath).installs.find((i) => i.id === 'cur-wl:A:forecast');
+    fileA.datum_validated = true;
+    assert.equal((await finish(engine, engine.start('cur-wl', { region_id: 'A' }).id)).state, 'done');
+    assert.equal(installA()?.datumValidated, true);
+    delete fileA.datum_validated;
+    assert.equal((await finish(engine, engine.start('cur-wl', { region_id: 'A' }).id)).state, 'done');
+    assert.equal(installA()?.datumValidated, undefined);
+  });
+});

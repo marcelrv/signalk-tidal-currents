@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- Baltic water level on BSCD2000 (Baltic Sea Chart Datum 2000, S-100 vertical
+  datum 44): the CMEMS Baltic level is served above BSCD2000 through its
+  gauge-fitted separation grid. Where the grid has no value there is no level
+  (router-data#52).
+- Water-level files report `datumValidated: true` when the catalog marks the
+  file's own chart datum as validated against tide gauges (router-data#55).
+- Great Lakes water level on Low Water Datum is accepted and listed. LWD has
+  no S-100 code, so it is not served as S-104.
+
 ## 0.8.0 — 2026-12-24
 
 ### Added
