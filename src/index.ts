@@ -32,6 +32,7 @@ import type { S100ChangeReason } from './changeEvents.js';
 import { S100_API_PROPERTY, createS100Api } from './currentsS100Api.js';
 import { AUTO_DOWNLOAD_CHOICES, AutoDownloadController, createAutoDownloadScheduler } from './autoDownload.js';
 import { createCatalogClient } from './catalog.js';
+import type { CatalogDocument } from './catalogTypes.js';
 import { DownloadEngine, cancelAllJobs, createDownloadEngine } from './downloads.js';
 import { GRIB_EXT_RE, createGribSource, gribSlotCount } from './gribcurrents.js';
 import { HarmonicsData, findHarmonicFiles, loadHarmonicsDir } from './harmonics.js';
@@ -39,7 +40,7 @@ import { createSseAdmission } from './sseAdmission.js';
 import { ManagerReadRouterLike, ManagerRouterLike, ManagerState, registerManagerRoutes } from './managerApi.js';
 import { ManifestInstall, currentsInstalls, readManifest } from './manifest.js';
 import { createDiskBudget } from './storage.js';
-import { installStillNeeded, onDownloadDone, startPlannedCompanions } from './waterLevelCompanions.js';
+import { installStillNeeded, onDownloadDone, reconcileDatumDeps, startPlannedCompanions } from './waterLevelCompanions.js';
 import {
   DEFAULT_PRIORITY,
   DatasetRankEntry,
@@ -155,6 +156,7 @@ function pluginConstructor(app: any) {
   let catalogRefreshTimer: ReturnType<typeof setInterval> | null = null;
   let autoDownload: AutoDownloadController | null = null;
   let unsubscribeAnyDone: (() => void) | null = null;
+  let unsubscribeCatalogRefreshed: (() => void) | null = null;
   let activeEngine: DownloadEngine | null = null;
   const state: ApiState = { data: null, error: 'not started' };
   let mountedV2 = false;
@@ -514,6 +516,14 @@ function pluginConstructor(app: any) {
           .catch((e) => console.warn(`[${PLUGIN_ID}] water-level follow-up failed: ${e}`));
       });
       mgr.onDataChanged = onDataChanged;
+      // A catalog refresh can set or withdraw a datum_validated flag; with auto-download Off no sweep would pick that up.
+      // The cached catalog is reconciled at start too: a refresh that finished while the plugin was stopped saved it unreconciled.
+      const reconcileWith = (doc: CatalogDocument | null) => {
+        if (!running || !doc || !fs.existsSync(path.join(dataDir, WATERLEVEL_DIR))) return;
+        reconcileDatumDeps({ manifestPath, dataDir, onDataChanged }, doc);
+      };
+      unsubscribeCatalogRefreshed?.();
+      unsubscribeCatalogRefreshed = catalogClient.onRefreshed?.((s) => reconcileWith(s.document)) ?? null;
 
       mgr.getPriority = () => currentPriority;
       mgr.setPriority = (order) => {
@@ -697,6 +707,11 @@ function pluginConstructor(app: any) {
       // an onPropertyValues callback runs synchronously and may call at once.
       running = true;
       changeHub.onStart(); // a new instance id; listeners (if any) get the 'restart' event
+      try {
+        reconcileWith(catalogClient.get().document);
+      } catch (e) {
+        console.warn(`[${PLUGIN_ID}] datum flag reconcile at start failed: ${e}`);
+      }
       if (!currentsApiEmitted && typeof app.emitPropertyValue === 'function') {
         try {
           app.emitPropertyValue(CURRENTS_API_PROPERTY, currentsApi);
@@ -720,6 +735,8 @@ function pluginConstructor(app: any) {
       changeHub.onStop(); // drops pending work, ends the /s100/events connections; in-process listeners stay registered
       unsubscribeAnyDone?.();
       unsubscribeAnyDone = null;
+      unsubscribeCatalogRefreshed?.();
+      unsubscribeCatalogRefreshed = null;
       // The old engine must not keep running: a job finishing after a restart would commit without the
       // completion handler (datumDeps, grid request, undecline) that was just removed.
       if (activeEngine) cancelAllJobs(activeEngine);
@@ -867,12 +884,13 @@ const s100OpenApi = {
           'with its datum from the file itself; its id can equal that of the currents of the same install (tell them apart by `quantity`). One entry per grid geometry and served datum. Each GRIB FILE has its own vertical datum, ' +
           'taken from the install manifest, else from the `_wl_<tag>` of its name (router-data rule R1); none, an unknown tag, or the two disagreeing = unknown, never defaulted ' +
           '(listed, not eligible, with the reason). Vertical datum vocabulary (router-data#45), ' +
-          'with the S-100 code each maps to (PROVISIONAL, router-data#29): `msl` = 3, `lat` = 23, `mllw` = 12; `model_native`, `chs_cd`, ' +
-          '`igld85`, `lwd` have no code yet (null, not eligible). `datum_method`: `raw`, `model_mdt`, `model_mean`, `provider_field`, ' +
-          '`official_grid`, `tide_model_grid`. A file is S-104 eligible when its datum has a code, is not `model_native` and the method ' +
+          'with the S-100 code each maps to (PROVISIONAL, router-data#29): `msl` = 3, `lat` = 23, `mllw` = 12, `bscd2000` = 44; `model_native`, `chs_cd`, ' +
+          '`igld85` have no code yet (null, not eligible); `lwd` has no S-100 code and is never relabelled as another datum (not eligible). ' +
+          '`datum_method`: `raw`, `model_mdt`, `model_mean`, `provider_field`, `official_grid`, `tide_model_grid`, `gauge_offsets`. A file is S-104 eligible when its datum has a code, is not `model_native` and the method ' +
           'is not `raw`; otherwise through a datum-separation grid of the same region with the identical grid (`level_to = level_from + separation`, chart datum preferred): ' +
           "`datum` / `datumMethod` stay the file's own, `servedDatum` / `via` / `s100VerticalDatum` describe what is served. `datumValidated` is true when " +
-          "the served datum's separation grid passed tide-gauge validation (router-data#56), else false. `nodesInBox` counts the box's nodes with a value (in the first slot that has one; for a not-eligible series, in any slot); a series with none is not listed. " +
+          "the served datum passed tide-gauge validation: through the separation grid's own flag, which counts only when the installed grid's sha256 matches the catalog (router-data#56), or, for a file served on its own " +
+          "chart datum, the catalog's `datum_validated` on that file (router-data#55); else false. `nodesInBox` counts the box's nodes with a value (in the first slot that has one; for a not-eligible series, in any slot); a series with none is not listed. " +
           'A water-level source id is the manifest install id (suffixed `@<datum>:<grid>` when one install yields several series), or `wl:<file>` for a hand-dropped file. A water-level load that fails is logged and left out: the currents answer is unaffected.',
         parameters: [
           S100_BBOX_PARAM,
@@ -1088,7 +1106,7 @@ const s100OpenApi = {
           'multiples of `step` since 1970-01-01T00:00Z inside [start, end] plus the two bracketing ones.\n\n' +
           'ONE vertical datum per file, never mixed (the root attribute `verticalDatum` is the S-100 code, as /coverage `files[].verticalDatum`). ' +
           'merged (default) picks the highest-priority datum group that has at least one value in the box AND the window; the groups are ordered by ' +
-          'the served datum (lat, then mllw, then msl, other datums after, ties by code), derived, never configured: a fine MSL grid does not outrank ' +
+          'the served datum (lat, then bscd2000, then mllw, then msl, other datums after, ties by code), derived, never configured: a fine MSL grid does not outrank ' +
           'a LAT chart-datum grid. `verticalDatum` picks a group instead. Inside the group the first series (forecasts before astronomical, direct before converted, finest grid, id) ' +
           'that has a value at a node and time owns it, lower ones are FILL there (an explicit `source=` skips this). A `404` is a valid request with ' +
           'no value in the box or window (the message says when water level without a served datum is present in the box: see /coverage ' +
@@ -1142,7 +1160,7 @@ const s100OpenApi = {
             required: false,
             schema: { type: 'integer', minimum: 0 },
             description:
-              'The S-100 vertical datum code of the file (`/coverage` `files[].verticalDatum`, e.g. 23 LAT, 12 MLLW, 3 MSL): picks that datum group, to get a file for a datum that is not the highest priority. ' +
+              'The S-100 vertical datum code of the file (`/coverage` `files[].verticalDatum`, e.g. 23 LAT, 44 BSCD2000, 12 MLLW, 3 MSL): picks that datum group, to get a file for a datum that is not the highest priority. ' +
               'Without it merged takes the highest-priority group that has a value. A non-negative integer (a 400 otherwise); a group with no value in the box and window (or no such group) is a 404. ' +
               'With an explicit `source` it must equal the code that source is served as, else 400.',
           },
@@ -1447,7 +1465,7 @@ const s100OpenApi = {
           datum: {
             type: 'string',
             nullable: true,
-            description: 'Water level: catalog datum string, e.g. msl, lat, mllw, model_native (null = unknown).',
+            description: 'Water level: catalog datum string, e.g. msl, lat, mllw, bscd2000, model_native (null = unknown).',
           },
           datumMethod: {
             type: 'string',
@@ -1473,12 +1491,12 @@ const s100OpenApi = {
           datumValidated: {
             type: 'boolean',
             description:
-              'Water level: true when the served datum passed tide-gauge validation (catalog `datum_validated`, router-data#56), else false.',
+              'Water level: true when the served datum passed tide-gauge validation (catalog `datum_validated`: of the separation grid whose sha256 matches the catalog, router-data#56, or of the file served on its own chart datum, router-data#55), else false.',
           },
           s100VerticalDatum: {
             type: 'integer',
             nullable: true,
-            description: 'Water level: S-100 code of the SERVED level (3 MSL, 23 LAT, 12 MLLW); PROVISIONAL (router-data#29).',
+            description: 'Water level: S-100 code of the SERVED level (3 MSL, 23 LAT, 12 MLLW, 44 BSCD2000); PROVISIONAL (router-data#29).',
           },
           s104Eligible: { type: 'boolean', description: 'Water level: can /s104 serve it.' },
           notEligibleReason: { type: 'string' },

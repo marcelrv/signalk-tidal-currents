@@ -303,7 +303,7 @@ stepMs?, source?}, opts)` → `S111Data` with `layout: 'stations'` (4b): one
   (`waterLevelSourceEtag`, `waterLevelSeriesMtime` in `s100Coverage.ts`, the ONE
   function `/coverage` and the `/s104` ETag share) use these, never a live stat.
   **Group order is derived** (`rankGroups`, the one place; nothing stored):
-  groups by served datum in `WATER_LEVEL_CONVERSION_PREFERENCE` order (lat, mllw,
+  groups by served datum in `WATER_LEVEL_CONVERSION_PREFERENCE` order (lat, bscd2000, mllw,
   msl; other datums after, then by S-100 code), inside a group forecasts before
   harmonic series, direct before converted, finest grid, then id; `/coverage` sources and `files[]` follow it.
 - `src/astro.ts` — dependency-free astronomical engine for UTCEF. UTCEF

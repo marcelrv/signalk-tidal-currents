@@ -418,6 +418,7 @@ export async function startPlannedCompanions(
  * Reconciles manifest datum metadata against the latest catalog:
  * - A water level whose catalog conversion now points at another already-installed grid updates `datumDeps`.
  * - A separation-grid install whose filename and sha256 match the catalog syncs `datumValidated` without re-downloading.
+ * - A water-level install syncs `datumValidated` with its catalog file (the flag covers the method, not one cycle's file).
  * Writes only when something changes.
  */
 export function reconcileDatumDeps(
@@ -442,6 +443,21 @@ export function reconcileDatumDeps(
     }
     if (w.type !== 'grib2-waterlevel') return w;
     const found = catalogFileOf(doc, w);
+    // Only for the datum and method the install was made with: a cycle on another datum gets the flag at its download.
+    // A file the catalog no longer lists has nothing vouching for it: the flag goes.
+    const want =
+      found !== null &&
+      found.file.datum_validated === true &&
+      w.verticalDatum === found.file.vertical_datum &&
+      w.datumMethod === found.file.datum_method;
+    if (want !== (w.datumValidated === true)) {
+      changed = true;
+      if (want) w = { ...w, datumValidated: true };
+      else {
+        const { datumValidated: _drop, ...rest } = w;
+        w = rest;
+      }
+    }
     const via = found ? companionEligibility(found.source, found.file, doc).via : undefined;
     if (!via) return w;
     const gridId = separationInstallId(via.gridSourceId, via.gridFilename);

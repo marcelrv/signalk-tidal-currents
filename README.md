@@ -470,9 +470,9 @@ interface TidalCurrentsS100ApiV1 {
         source: string;
         layout: 'grid';
         dataCodingFormat: 2;
-        verticalDatum: number; // S-100 code of the file's values (23 LAT, 12 MLLW, 3 MSL)
-        servedDatum: string; // 'lat' | 'mllw' | 'msl'
-        datumValidated: boolean; // true when every contributing source passed tide-gauge validation (router-data#56)
+        verticalDatum: number; // S-100 code of the file's values (23 LAT, 44 BSCD2000, 12 MLLW, 3 MSL)
+        servedDatum: string; // 'lat' | 'bscd2000' | 'mllw' | 'msl'
+        datumValidated: boolean; // true when every contributing source passed tide-gauge validation (router-data#55, #56)
         pipeTo(w: Writable): Promise<void>;
         chunks(): AsyncIterable<Uint8Array>;
         bytes(): Promise<Uint8Array>;
@@ -552,7 +552,7 @@ interface TidalCurrentsS100ApiV1 {
   same answer as `GET /plugins/signalk-tidal-currents/s104?bbox=...` (grid
   only; no `depth`). A file holds ONE vertical datum, never mixed:
   `source: 'merged'` takes the highest-priority datum group that has a value in
-  the box and window (LAT, then MLLW, then MSL), `verticalDatum` picks another
+  the box and window (LAT, then BSCD2000, then MLLW, then MSL), `verticalDatum` picks another
   group (codes as `coverage().files[]`), and an explicit `source` is a
   water-level source id of `coverage()` (a 400 when it is unknown, a current
   source, not eligible, or served as another datum than `verticalDatum`).

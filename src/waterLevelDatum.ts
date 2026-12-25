@@ -24,9 +24,15 @@ export const WATER_LEVEL_DATUMS: Readonly<Record<string, number | null>> = {
   chs_cd: null,
   // TODO(router-data#29): International Great Lakes Datum 1985, no S-100 code chosen.
   igld85: null,
-  // TODO(router-data#29): low water datum, no S-100 code chosen.
+  // Low Water Datum of the Great Lakes (a fixed height above IGLD 1985 per lake): the S-100 vertical datum list has no
+  // code for it, and it is never relabelled as another datum, so it is not served as S-104 (signalk-tidal-currents#53).
   lwd: null,
+  // Baltic Sea Chart Datum 2000, IHO GI Registry chart datum 44 (router-data#52).
+  bscd2000: 44,
 };
+
+/** Chart datums: the datums a water-level file's own `datum_validated` may be true for (catalog spec §9.1). */
+export const CHART_DATUMS: readonly string[] = ['lat', 'mllw', 'chs_cd', 'lwd', 'bscd2000'];
 
 /** `datum_method` values of the catalog (router-data#45): how the level was tied to its datum. */
 export const WATER_LEVEL_DATUM_METHODS: readonly string[] = [
@@ -36,6 +42,7 @@ export const WATER_LEVEL_DATUM_METHODS: readonly string[] = [
   'provider_field',
   'official_grid',
   'tide_model_grid',
+  'gauge_offsets',
 ];
 
 export interface WaterLevelEligibility {
@@ -63,6 +70,7 @@ export function waterLevelEligibility(datum: string | null | undefined, datumMet
   if (!Object.prototype.hasOwnProperty.call(WATER_LEVEL_DATUMS, datum)) return no(null, `unknown vertical datum '${datum}'`);
   const code = WATER_LEVEL_DATUMS[datum];
   if (datum === 'model_native') return no(null, 'model-native water level is refused until reference-level grids exist (router-data#28)');
+  if (datum === 'lwd') return no(null, 'Low Water Datum has no S-100 vertical datum code and is not served as another datum');
   if (code === null) return no(null, `no S-100 vertical datum code for '${datum}' yet (router-data#29)`);
   if (datumMethod === 'raw') return no(code, 'raw model level is refused until reference-level grids exist (router-data#28)');
   if (datumMethod !== null && datumMethod !== undefined && !WATER_LEVEL_DATUM_METHODS.includes(datumMethod))
@@ -73,7 +81,7 @@ export function waterLevelEligibility(datum: string | null | undefined, datumMet
 // ── Served datum: the file's own datum, or one reached through a separation grid ──
 
 /** The datum a conversion is preferred to land on: chart datum first. */
-export const WATER_LEVEL_CONVERSION_PREFERENCE: readonly string[] = ['lat', 'mllw', 'msl'];
+export const WATER_LEVEL_CONVERSION_PREFERENCE: readonly string[] = ['lat', 'bscd2000', 'mllw', 'msl'];
 
 function conversionRank(datum: string): number {
   const i = WATER_LEVEL_CONVERSION_PREFERENCE.indexOf(datum);
@@ -114,6 +122,11 @@ export interface ServedDatum<G = string> {
   reason?: string;
 }
 
+/** The file's own validation: true only for a chart datum the catalog marked `datum_validated` (served without conversion). */
+function directValidated(datum: string | null, fileValidated: boolean | undefined): boolean {
+  return fileValidated === true && datum !== null && CHART_DATUMS.includes(datum);
+}
+
 /** A file whose datum is missing or refused: not eligible, never defaulted. */
 export function unknownServedDatum<G = string>(reason: string): ServedDatum<G> {
   return { eligible: false, s100VerticalDatum: null, servedDatum: 'unknown', fileDatum: null, method: null, reason };
@@ -130,15 +143,23 @@ export function resolveServedDatum<G = string>(
   fileDatum: string | null | undefined,
   fileMethod: string | null | undefined,
   candidates: readonly ConversionCandidate<G>[] = [],
+  fileValidated?: boolean,
 ): ServedDatum<G> {
   const datum = fileDatum === undefined || fileDatum === '' ? null : fileDatum;
   const method = fileMethod === undefined || fileMethod === '' ? null : fileMethod;
   const direct = waterLevelEligibility(datum, method);
   const base = { fileDatum: datum, method, servedDatum: datum ?? 'unknown' };
-  if (direct.s104Eligible) return { ...base, eligible: true, s100VerticalDatum: direct.s100VerticalDatum };
+  if (direct.s104Eligible)
+    return {
+      ...base,
+      eligible: true,
+      s100VerticalDatum: direct.s100VerticalDatum,
+      ...(directValidated(datum, fileValidated) ? { datumValidated: true } : {}),
+    };
 
   // A conversion starts from the file's own datum: with none known there is nothing to convert from.
-  if (datum === null) return { ...base, eligible: false, s100VerticalDatum: null, reason: direct.notEligibleReason };
+  // LWD is never served as another datum, so a separation grid from it is not used either.
+  if (datum === null || datum === 'lwd') return { ...base, eligible: false, s100VerticalDatum: null, reason: direct.notEligibleReason };
   let unusable: string | undefined;
   for (const c of [...candidates].sort((a, b) => conversionRank(a.toDatum) - conversionRank(b.toDatum))) {
     if (c.unusableReason !== undefined) {
@@ -178,6 +199,7 @@ export const WATER_LEVEL_FILE_TAGS: Readonly<Record<string, string>> = {
   chs_cd: 'cd',
   igld85: 'igld85',
   lwd: 'lwd',
+  bscd2000: 'bscd2000',
 };
 
 /** Datums a `datum_method` may be combined with (router-data#45, updated in #49). `raw` is only for the model's own level. */
@@ -185,9 +207,10 @@ export const WATER_LEVEL_METHOD_DATUMS: Readonly<Record<string, readonly string[
   raw: ['model_native'],
   model_mdt: ['msl'],
   model_mean: ['msl'],
-  provider_field: ['msl', 'mllw'],
+  provider_field: ['msl', 'mllw', 'lwd'],
   official_grid: ['msl', 'lat', 'mllw', 'chs_cd', 'igld85', 'lwd'],
   tide_model_grid: ['lat'],
+  gauge_offsets: ['bscd2000'],
 };
 
 /** True when `method` may be used with `datum` (both in the vocabulary). */

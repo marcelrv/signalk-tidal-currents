@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- Baltic water level on BSCD2000 (Baltic Sea Chart Datum 2000, S-100 vertical
+  datum 44): the CMEMS Baltic level is served above BSCD2000 through its
+  gauge-fitted separation grid. Where the grid has no value, `/s104` writes no
+  level at that node (router-data#52).
+- Water-level files served on their own chart datum report `datumValidated:
+true` when the catalog marks that datum as validated against tide gauges
+  (router-data#55). The flag follows catalog refreshes.
+- Great Lakes water level on Low Water Datum is accepted and listed. LWD has
+  no S-100 code, so it is not served as S-104.
+
 ## 0.8.0 — 2026-12-24
 
 ### Added
@@ -282,8 +296,8 @@
   failing entirely.
 - **Source selection**: `GET /vector` and `environment.current` publishing
   prefer GRIB forecasts when they cover the position/time and fall back
-  to the nearest vector-capable station (configurable via *Prefer GRIB
-  over stations* or setting a full priority stack per dataset). Responses
+  to the nearest vector-capable station (configurable via _Prefer GRIB
+  over stations_ or setting a full priority stack per dataset). Responses
   report the `source` used.
 - Per-file parse caches: GRIB2 files are cached in decoded form so the
   grid endpoint stays fast even with multiple time queries against the
@@ -293,8 +307,8 @@
 
 ### Changed
 
-- **Breaking**: the three independent *Harmonics/GRIB2/UTCEF Data
-  Directory* settings are replaced by a single **Data Directory** setting.
+- **Breaking**: the three independent _Harmonics/GRIB2/UTCEF Data
+  Directory_ settings are replaced by a single **Data Directory** setting.
   All three file kinds are now found by searching that one directory
   recursively — the Manager's own `harmonic/`/`grib/`/`utcef/` subfolders
   (further split by region for GRIB2/UTCEF) are just its own tidiness
@@ -310,10 +324,10 @@
 - `GET /vector` response: new `source` field; `station` is `null` for
   GRIB-backed answers. `speedKn` is a magnitude for GRIB samples (no
   flood/ebb axis in gridded data).
-- The REST API responds as long as *any* source is loaded (previously
+- The REST API responds as long as _any_ source is loaded (previously
   required the harmonics files).
 - Source-resolution order defaults to GRIB → UTCEF → legacy station
-  (reversed to UTCEF → station → GRIB when *Prefer GRIB over stations*
+  (reversed to UTCEF → station → GRIB when _Prefer GRIB over stations_
   is off). Can be fully overridden per dataset via the priority stack UI.
 
 ## 0.1.0 — 2026-07-02

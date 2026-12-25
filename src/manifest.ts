@@ -69,7 +69,11 @@ export interface ManifestInstall {
   /** Separation-grid installs: the datums the grid converts between (`level_to = level_from + separation`); `regionId` and `datumMethod` above are the grid's. */
   fromDatum?: string;
   toDatum?: string;
-  /** Separation-grid installs: true when the catalog marks this exact grid (matching sha256) as tide-gauge validated (router-data#56). */
+  /**
+   * Separation-grid installs: true when the catalog marks this exact grid (matching sha256) as tide-gauge validated
+   * (router-data#56). Water-level installs: true when the catalog marks the file's own chart datum as validated; it covers
+   * the method, not one file, so it carries over from cycle to cycle and follows the catalog (signalk-tidal-currents#53).
+   */
   datumValidated?: boolean;
 }
 

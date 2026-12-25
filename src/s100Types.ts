@@ -135,7 +135,7 @@ export interface S111Data {
 /** A complete S-104 answer, ready for the writer. Grid only; one vertical datum per file. */
 export interface S104Data {
   issued: number;
-  /** S-100 vertical datum code (23 = LAT, 12 = MLLW, 3 = MSL). */
+  /** S-100 vertical datum code (23 = LAT, 44 = BSCD2000, 12 = MLLW, 3 = MSL). */
   verticalDatum: number;
   instances: (S100Instance & { grid: S100Grid })[];
   values: S104InstanceValues[];

@@ -660,3 +660,19 @@ test('the repair of a missing grid honours the disk threshold', async () => {
   await onDownloadDone(full, done('cur-grib', 'cur-grib:A:forecast'), settingsOf(false, []), () => {});
   assert.deepEqual(h.started, []);
 });
+
+test('companionEligibility: a BSCD2000 gauge_offsets grid makes a model-level file eligible as S-100 datum 44 (signalk-tidal-currents#53)', () => {
+  const raw = rawCatalogFixture('catalog-1.1.0-waterlevel.json');
+  Object.assign(raw.sources[2].files[0], { filename: 'B_native_to_bscd2000.grb2', to_datum: 'bscd2000', datum_method: 'gauge_offsets' });
+  raw.sources[1].files[1].datum_conversions = [{ to_datum: 'bscd2000', source_id: 'sep-grids', region_id: 'B' }];
+  const { document: doc, warnings } = validateCatalogDocument(raw);
+  assert.ok(!warnings.some((w) => /"B"|bscd2000|gauge_offsets/.test(w)), warnings.join('\n'));
+  const source = doc.sources.find((s) => s.id === 'cur-wl')!;
+  assert.deepEqual(companionEligibility(source, source.files.find((f: any) => f.region_id === 'B') as any, doc), {
+    eligible: true,
+    datum: 'model_native',
+    method: 'raw',
+    s100VerticalDatum: 44,
+    via: { toDatum: 'bscd2000', gridSourceId: 'sep-grids', gridFilename: 'B_native_to_bscd2000.grb2' },
+  });
+});
