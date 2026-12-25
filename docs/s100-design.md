@@ -383,7 +383,8 @@ Order: OpenAPI and the in-process contract first, then `/coverage`, then
    - **`/coverage`.** Keeps `datum` / `datumMethod` (the file's own) and adds
      `servedDatum`, `via` (toDatum and grid file), and `datumValidated`:
      true when the catalog marks the served datum as tide-gauge validated,
-     through the separation grid's `datum_validated` (router-data#56) or,
+     through the separation grid's `datum_validated` (router-data#56; only
+     when the installed grid's sha256 matches the catalog's) or,
      for a file served on its own chart datum, the file's (router-data#55).
      `s100VerticalDatum`, `s104Eligible` and the S-104 `files[]` groups
      follow the SERVED datum. `nodesInBox` counts the box's nodes with a value
@@ -524,7 +525,7 @@ queue, no pool, and the work is time-sliced so the event loop keeps running.
   forecast stops where the forecast ends; a window that starts after its last
   time (not at it) gives the astronomical tide of the same datum. `step` is that of `/s104`.
 - **Shape.** `points[]` in the order asked, each `{ at, node?, source, times,
-  heights }` (`node` = the grid node read, lon -180..180), and `sources[]` once
+heights }` (`node` = the grid node read, lon -180..180), and `sources[]` once
   per source used with the `/coverage` fields (`servedDatum`, `via`,
   `datumValidated`, `etag`). Heights are rounded as the file stores them
   (0.01 m). No water level, or none on the asked datum, is a 200 with

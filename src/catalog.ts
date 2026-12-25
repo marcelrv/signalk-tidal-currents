@@ -41,6 +41,8 @@ export interface CatalogClient {
    * staleAfterMs, or the cache was written by a different plugin version.
    */
   isStale(staleAfterMs: number, now?: number): boolean;
+  /** Called after each successful refresh (not after a failed one). Returns the unsubscribe. */
+  onRefreshed?(listener: (state: CatalogState) => void): () => void;
 }
 
 export interface CatalogClientOptions {
@@ -89,6 +91,7 @@ export function createCatalogClient(opts: CatalogClientOptions): CatalogClient {
     : { status: 'empty', document: null, fetchedAt: null, error: null, sourceUrl: opts.url, warnings: [] };
 
   let cachedPluginVersion: string | undefined = cached?.pluginVersion;
+  const listeners = new Set<(state: CatalogState) => void>();
 
   return {
     get(): CatalogState {
@@ -98,6 +101,10 @@ export function createCatalogClient(opts: CatalogClientOptions): CatalogClient {
       if (!state.fetchedAt || cachedPluginVersion !== opts.pluginVersion) return true;
       const age = now - Date.parse(state.fetchedAt);
       return Number.isNaN(age) || age > staleAfterMs; // unparsable fetchedAt counts as stale
+    },
+    onRefreshed(listener: (s: CatalogState) => void): () => void {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
     },
     async refresh(): Promise<CatalogState> {
       try {
@@ -109,6 +116,13 @@ export function createCatalogClient(opts: CatalogClientOptions): CatalogClient {
         writeCachedCatalogAtomic(opts.cacheFile, document, fetchedAt, opts.pluginVersion);
         cachedPluginVersion = opts.pluginVersion;
         state = { status: 'cached', document, fetchedAt, error: null, sourceUrl: opts.url, warnings };
+        for (const l of listeners) {
+          try {
+            l(state);
+          } catch (e) {
+            console.warn(`catalog refresh listener failed: ${e}`);
+          }
+        }
       } catch (e) {
         // Keep serving the previous document (if any) — never null it out on
         // a transient network failure.

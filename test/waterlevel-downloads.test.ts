@@ -746,3 +746,18 @@ test('a water-level download records the catalog datum_validated, and a refresh 
     assert.equal(installA()?.datumValidated, undefined);
   });
 });
+
+test('a datum_validated flag the catalog withdraws while the download runs is not recorded (signalk-tidal-currents#54)', async () => {
+  await withServer(async (baseUrl) => {
+    const { manifestPath, doc, engine } = setup(baseUrl);
+    const files = doc.sources.find((s) => s.id === 'cur-wl')!.files;
+    const idx = files.findIndex((f) => (f as { region_id?: string }).region_id === 'A');
+    (files[idx] as { datum_validated?: boolean }).datum_validated = true;
+    const job = engine.start('cur-wl', { region_id: 'A' });
+    // A catalog refresh replaces the file entry; the job still holds the old one.
+    const { datum_validated: _drop, ...withdrawn } = files[idx] as { datum_validated?: boolean };
+    files[idx] = withdrawn as (typeof files)[number];
+    assert.equal((await finish(engine, job.id)).state, 'done');
+    assert.equal(readManifest(manifestPath).installs.find((i) => i.id === 'cur-wl:A:forecast')?.datumValidated, undefined);
+  });
+});

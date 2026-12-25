@@ -304,3 +304,30 @@ test('an unparsable fetchedAt counts as stale', () => {
     fs.rmSync(path.dirname(cacheFile), { recursive: true, force: true });
   }
 });
+
+test('onRefreshed listeners run after a successful refresh only, and can unsubscribe', async () => {
+  const cacheFile = tmpCacheFile();
+  const originalFetch = globalThis.fetch;
+  try {
+    const client = createCatalogClient({ url: URL, cacheFile, pluginVersion: V1 });
+    const seen: number[] = [];
+    const off = client.onRefreshed!((s) => seen.push(s.document?.sources.length ?? -1));
+    client.onRefreshed!(() => {
+      throw new Error('a failing listener does not break the refresh');
+    });
+    globalThis.fetch = (async () => ({ ok: true, json: async () => validCatalogJson() })) as any;
+    assert.equal((await client.refresh()).status, 'cached');
+    globalThis.fetch = (async () => {
+      throw new Error('network down');
+    }) as any;
+    await client.refresh();
+    assert.deepEqual(seen, [1]);
+    off();
+    globalThis.fetch = (async () => ({ ok: true, json: async () => validCatalogJson() })) as any;
+    await client.refresh();
+    assert.deepEqual(seen, [1]);
+  } finally {
+    globalThis.fetch = originalFetch;
+    fs.rmSync(path.dirname(cacheFile), { recursive: true, force: true });
+  }
+});

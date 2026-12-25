@@ -962,7 +962,14 @@ export function createDownloadEngine(opts: DownloadEngineOptions): DownloadEngin
       install.verticalDatum = wlDatum;
       const method = templateFile.datum_method ?? source.datum_method;
       if (method !== undefined) install.datumMethod = method;
-      if (templateFile.datum_validated === true) install.datumValidated = true;
+      // The catalog as it is now, not as it was when the download started: a refresh meanwhile may have withdrawn the flag.
+      const nowFile = opts.catalog
+        .get()
+        .document?.sources.find((s) => s.id === source.id && s.type === 'grib2-waterlevel')
+        ?.files.filter(isTemplateFile)
+        .find((f) => f.region_id === templateFile.region_id && f.type === templateFile.type && f.variant === templateFile.variant);
+      if (nowFile?.datum_validated === true && nowFile.vertical_datum === wlDatum && nowFile.datum_method === method)
+        install.datumValidated = true;
     }
     const manifest = readManifest(opts.manifestPath);
     // Capture the install this one is about to replace (same id — same

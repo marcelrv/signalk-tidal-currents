@@ -39,7 +39,7 @@ import { createSseAdmission } from './sseAdmission.js';
 import { ManagerReadRouterLike, ManagerRouterLike, ManagerState, registerManagerRoutes } from './managerApi.js';
 import { ManifestInstall, currentsInstalls, readManifest } from './manifest.js';
 import { createDiskBudget } from './storage.js';
-import { installStillNeeded, onDownloadDone, startPlannedCompanions } from './waterLevelCompanions.js';
+import { installStillNeeded, onDownloadDone, reconcileDatumDeps, startPlannedCompanions } from './waterLevelCompanions.js';
 import {
   DEFAULT_PRIORITY,
   DatasetRankEntry,
@@ -514,6 +514,11 @@ function pluginConstructor(app: any) {
           .catch((e) => console.warn(`[${PLUGIN_ID}] water-level follow-up failed: ${e}`));
       });
       mgr.onDataChanged = onDataChanged;
+      // A catalog refresh can set or withdraw a datum_validated flag; with auto-download Off no sweep would pick that up.
+      catalogClient.onRefreshed?.((s) => {
+        if (!running || !s.document || !fs.existsSync(path.join(dataDir, WATERLEVEL_DIR))) return;
+        reconcileDatumDeps({ manifestPath, dataDir, onDataChanged }, s.document);
+      });
 
       mgr.getPriority = () => currentPriority;
       mgr.setPriority = (order) => {
@@ -872,7 +877,7 @@ const s100OpenApi = {
           '`datum_method`: `raw`, `model_mdt`, `model_mean`, `provider_field`, `official_grid`, `tide_model_grid`, `gauge_offsets`. A file is S-104 eligible when its datum has a code, is not `model_native` and the method ' +
           'is not `raw`; otherwise through a datum-separation grid of the same region with the identical grid (`level_to = level_from + separation`, chart datum preferred): ' +
           "`datum` / `datumMethod` stay the file's own, `servedDatum` / `via` / `s100VerticalDatum` describe what is served. `datumValidated` is true when " +
-          "the served datum passed tide-gauge validation: through the separation grid's own flag (router-data#56), or, for a file served on its own " +
+          "the served datum passed tide-gauge validation: through the separation grid's own flag, which counts only when the installed grid's sha256 matches the catalog (router-data#56), or, for a file served on its own " +
           "chart datum, the catalog's `datum_validated` on that file (router-data#55); else false. `nodesInBox` counts the box's nodes with a value (in the first slot that has one; for a not-eligible series, in any slot); a series with none is not listed. " +
           'A water-level source id is the manifest install id (suffixed `@<datum>:<grid>` when one install yields several series), or `wl:<file>` for a hand-dropped file. A water-level load that fails is logged and left out: the currents answer is unaffected.',
         parameters: [
@@ -1474,7 +1479,7 @@ const s100OpenApi = {
           datumValidated: {
             type: 'boolean',
             description:
-              'Water level: true when the served datum passed tide-gauge validation (catalog `datum_validated`: of the separation grid, router-data#56, or of the file served on its own chart datum, router-data#55), else false.',
+              'Water level: true when the served datum passed tide-gauge validation (catalog `datum_validated`: of the separation grid whose sha256 matches the catalog, router-data#56, or of the file served on its own chart datum, router-data#55), else false.',
           },
           s100VerticalDatum: {
             type: 'integer',
