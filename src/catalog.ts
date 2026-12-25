@@ -107,15 +107,31 @@ export function createCatalogClient(opts: CatalogClientOptions): CatalogClient {
       return () => listeners.delete(listener);
     },
     async refresh(): Promise<CatalogState> {
+      const startedAt = new Date().toISOString();
       try {
         const resp = await fetch(opts.url);
         if (!resp.ok) throw new Error(`HTTP ${resp.status} fetching catalog`);
         const raw = await resp.json();
         const { document, warnings } = validateCatalogDocument(raw);
-        const fetchedAt = new Date().toISOString();
-        writeCachedCatalogAtomic(opts.cacheFile, document, fetchedAt, opts.pluginVersion);
-        cachedPluginVersion = opts.pluginVersion;
-        state = { status: 'cached', document, fetchedAt, error: null, sourceUrl: opts.url, warnings };
+        // A fetch that began after this one and already wrote the cache (another client on the same file, after a
+        // restart) is newer: keep it rather than overwrite it with this older answer.
+        const onDisk = loadCachedCatalog(opts.cacheFile);
+        if (onDisk && onDisk.fetchedAt > startedAt && onDisk.pluginVersion === opts.pluginVersion) {
+          cachedPluginVersion = onDisk.pluginVersion;
+          state = {
+            status: 'cached',
+            document: onDisk.document,
+            fetchedAt: onDisk.fetchedAt,
+            error: null,
+            sourceUrl: opts.url,
+            warnings: [],
+          };
+        } else {
+          const fetchedAt = new Date().toISOString();
+          writeCachedCatalogAtomic(opts.cacheFile, document, fetchedAt, opts.pluginVersion);
+          cachedPluginVersion = opts.pluginVersion;
+          state = { status: 'cached', document, fetchedAt, error: null, sourceUrl: opts.url, warnings };
+        }
         for (const l of listeners) {
           try {
             l(state);

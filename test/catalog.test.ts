@@ -333,3 +333,30 @@ test('onRefreshed listeners run after a successful refresh only, and can unsubsc
     fs.rmSync(path.dirname(cacheFile), { recursive: true, force: true });
   }
 });
+
+test('a fetch that finishes after a newer one on the same cache file does not overwrite it', async () => {
+  const cacheFile = tmpCacheFile();
+  const originalFetch = globalThis.fetch;
+  try {
+    let releaseOld!: () => void;
+    const oldGate = new Promise<void>((r) => (releaseOld = r));
+    globalThis.fetch = (async () => {
+      await oldGate;
+      return { ok: true, json: async () => validCatalogJson('old') };
+    }) as any;
+    const oldClient = createCatalogClient({ url: URL, cacheFile, pluginVersion: V1 });
+    const oldRefresh = oldClient.refresh();
+    await new Promise((r) => setTimeout(r, 5));
+    globalThis.fetch = (async () => ({ ok: true, json: async () => validCatalogJson('new') })) as any;
+    const newClient = createCatalogClient({ url: URL, cacheFile, pluginVersion: V1 });
+    await newClient.refresh();
+    releaseOld();
+    const late = await oldRefresh;
+    const cached = JSON.parse(fs.readFileSync(cacheFile, 'utf8'));
+    assert.equal(cached.document.sources[0].id, 'new');
+    assert.equal(late.document?.sources[0].id, 'new', 'the late client adopts the newer cache');
+  } finally {
+    globalThis.fetch = originalFetch;
+    fs.rmSync(path.dirname(cacheFile), { recursive: true, force: true });
+  }
+});
