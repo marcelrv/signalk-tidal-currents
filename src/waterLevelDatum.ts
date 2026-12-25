@@ -158,7 +158,8 @@ export function resolveServedDatum<G = string>(
     };
 
   // A conversion starts from the file's own datum: with none known there is nothing to convert from.
-  if (datum === null) return { ...base, eligible: false, s100VerticalDatum: null, reason: direct.notEligibleReason };
+  // LWD is never served as another datum, so a separation grid from it is not used either.
+  if (datum === null || datum === 'lwd') return { ...base, eligible: false, s100VerticalDatum: null, reason: direct.notEligibleReason };
   let unusable: string | undefined;
   for (const c of [...candidates].sort((a, b) => conversionRank(a.toDatum) - conversionRank(b.toDatum))) {
     if (c.unusableReason !== undefined) {

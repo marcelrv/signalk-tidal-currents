@@ -58,6 +58,10 @@ test('LWD with provider_field is accepted, but has no S-100 code: listed, never 
   assert.equal(served.eligible, false);
   assert.equal(served.servedDatum, 'lwd');
   assert.equal('datumValidated' in served, false);
+  // Not through a separation grid either.
+  const viaGrid = resolveServedDatum('lwd', 'provider_field', [{ toDatum: 'msl', method: 'official_grid', grid: 'g' }], true);
+  assert.equal(viaGrid.eligible, false);
+  assert.equal(viaGrid.servedDatum, 'lwd');
 });
 
 test('a file served on its own chart datum carries its own validation; MSL or a conversion never takes it', () => {
