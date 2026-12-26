@@ -3,8 +3,8 @@
 
 /**
  * Bounding boxes that may cross the antimeridian (west > east), for the S-100
- * routes. `/grid` and `/stations` keep their own strict `parseBbox`
- * (west < east); nothing there calls this module.
+ * routes. `/grid` and `/stations` keep their own `parseBbox` (api.ts), which
+ * reads such a box as `east + 360`; nothing there calls this module.
  *
  * A crossing box is handled as two plain boxes, `[west, 180]` and
  * `[-180, east]`, so everything downstream (the resolver's layer pre-filter,

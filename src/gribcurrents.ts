@@ -601,11 +601,22 @@ export function gribVectorAt(
   return null;
 }
 
-/** Integer (i, j) index window of a grid's own lattice covering `bbox`, or null when the grid and the bbox are disjoint. */
-export function gribLatticeWindow(
-  grid: Grib2Grid,
-  bbox: { west: number; south: number; east: number; north: number },
-): { iMin: number; iMax: number; jMin: number; jMax: number } | null {
+/** An inclusive (i, j) index window of a grid's own lattice. */
+export interface LatticeWindow {
+  iMin: number;
+  iMax: number;
+  jMin: number;
+  jMax: number;
+}
+
+/**
+ * The index windows of a grid's own lattice covering `bbox`; empty when the
+ * grid and the bbox are disjoint. One window, except for a grid of all
+ * longitudes whose seam (between its last and first column) lies inside the
+ * bbox: that takes a window at each end of the columns. No window repeats a
+ * meridian of another one.
+ */
+export function gribLatticeWindows(grid: Grib2Grid, bbox: { west: number; south: number; east: number; north: number }): LatticeWindow[] {
   // lonIndex must return the index CLOSEST to the grid's own span, not the
   // [0, 360/di) principal value: a plain "% 360" modulo always folds a
   // faraway west edge to a huge positive index instead of a small negative
@@ -627,12 +638,31 @@ export function gribLatticeWindow(
     iMinF = 0;
     iMaxF = grid.ni - 1;
   }
-  const iMin = Math.max(0, Math.floor(iMinF));
-  const iMax = Math.min(grid.ni - 1, Math.ceil(iMaxF));
   const jMin = Math.max(0, Math.floor((bbox.south - grid.lat0) / grid.dj));
   const jMax = Math.min(grid.nj - 1, Math.ceil((bbox.north - grid.lat0) / grid.dj));
-  if (iMax < iMin || jMax < jMin) return null;
-  return { iMin, iMax, jMin, jMax };
+  if (jMax < jMin) return [];
+  const windows: LatticeWindow[] = [];
+  const add = (iMin: number, iMax: number): void => {
+    if (iMin <= iMax) windows.push({ iMin, iMax, jMin, jMax });
+  };
+  const turn = 360 / grid.di;
+  // Columns to use. A grid stored 0..360 inclusive holds its first meridian
+  // twice: only column 0 counts, which is on the lattice at every stride. The
+  // 0.1 absorbs a rounded spacing (0.083333 -> 4320.02 columns a turn).
+  const last = (grid.globalLon ? Math.min(grid.ni, Math.ceil(turn - 0.1)) : grid.ni) - 1;
+  // 1e-9: 514.8 - 154.8 is just under 360 in floating point.
+  if (grid.globalLon && bbox.east - bbox.west >= 360 - 1e-9) {
+    add(0, last);
+    return windows;
+  }
+  add(Math.max(0, Math.floor(iMinF)), Math.min(last, Math.ceil(iMaxF)));
+  if (grid.globalLon) {
+    // The columns repeat every 360 degrees, so the same window one turn further
+    // west and east counts too, less the columns the first window holds.
+    add(0, Math.min(Math.ceil(iMaxF - turn), Math.floor(iMinF) - 1));
+    add(Math.max(0, Math.floor(iMinF + turn), Math.ceil(iMaxF) + 1), Math.min(last, Math.ceil(iMaxF + turn)));
+  }
+  return windows;
 }
 
 /** Total forecast slots across all series (status line / summary). */

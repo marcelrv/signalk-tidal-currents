@@ -104,7 +104,8 @@ harmonic currents — see `specs/utcef-specification.md` in `router-data`).
   parse cache — a full re-decode of every file on each change froze small
   ARM boxes once many regions were installed).
 - `src/bbox.ts` — antimeridian-aware boxes for the S-100 routes (nothing calls
-  it from `/grid` or `/stations`, which keep the strict `parseBbox`).
+  it from `/grid` or `/stations`: their `parseBbox` in `api.ts` reads `west > east`
+  as `east + 360` and also accepts longitudes past ±180).
   `parseBboxWrap(raw)`: `west > east` = a box crossing ±180° (`parts` =
   `[west,180]` + `[-180,east]`), lon in [-180,180], lat in [-90,90],
   south < north, west != east; a west edge of 180 reads as -180, an east edge
@@ -622,6 +623,9 @@ chunks(), bytes(), destroy()}`; the body is consumed ONCE (a second consume reje
   3. _Geometry-only stride._ Per grid, a power-of-two base stride from the
      bbox size and the grid's cell size alone (`baseStride`), nodes = the
      grid's own (i, j) multiples of the stride from index 0 (lattices nest).
+     An all-longitude grid can give two index windows (`gribLatticeWindows`:
+     the box crosses its first/last column) sharing one base stride,
+     without a meridian in both.
      Station winners are counted first — in-view stations are gathered as
      array positions through the cell index (`inBboxRanks`, unsorted), read
      from the `ownWin` array (`resolve.ts`) and only the time-dependent ones go

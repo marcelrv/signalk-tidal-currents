@@ -1606,7 +1606,13 @@ const openApiSpec = {
         parameters: [
           { name: 'latitude', in: 'query', schema: { type: 'number' }, description: 'Nearest-N mode (with longitude)' },
           { name: 'longitude', in: 'query', schema: { type: 'number' }, description: 'Nearest-N mode (with latitude)' },
-          { name: 'bbox', in: 'query', schema: { type: 'string' }, description: 'Viewport mode: "west,south,east,north"' },
+          {
+            name: 'bbox',
+            in: 'query',
+            schema: { type: 'string' },
+            description:
+              'Viewport mode: "west,south,east,north". A box across 180° is written either way: "175,-20,-175,-10" (west > east, both within -180..180) or "175,-20,185,-10".',
+          },
           {
             name: 'maxPoints',
             in: 'query',
@@ -1627,7 +1633,14 @@ const openApiSpec = {
           'Legacy harmonic stations are skipped unless stations=1. ' +
           'maxPoints caps the count; GRIB lattice density depends only on the view size and grid resolution (power-of-two steps on the grid nodes), stations are thinned on a stable spatial ladder.',
         parameters: [
-          { name: 'bbox', in: 'query', required: true, schema: { type: 'string' }, description: '"west,south,east,north"' },
+          {
+            name: 'bbox',
+            in: 'query',
+            required: true,
+            schema: { type: 'string' },
+            description:
+              '"west,south,east,north". A box across 180° is written either way: "175,-20,-175,-10" (west > east, both within -180..180) or "175,-20,185,-10".',
+          },
           { name: 'time', in: 'query', schema: { type: 'string', format: 'date-time' } },
           { name: 'maxPoints', in: 'query', schema: { type: 'integer', default: 400, maximum: 5000 } },
           {

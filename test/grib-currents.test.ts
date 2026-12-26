@@ -284,7 +284,8 @@ test('GET /stations?bbox= returns every station in the viewport', () => {
 
   // Malformed bbox → 400.
   assert.equal(call('/stations', { bbox: '5,53,not-a-number,54' }).code, 400);
-  assert.equal(call('/stations', { bbox: '10,53,5,54' }).code, 400); // west >= east
+  assert.equal(call('/stations', { bbox: '5,53,5,54' }).code, 400); // west == east
+  assert.equal(call('/stations', { bbox: '190,53,185,54' }).code, 400); // reversed, outside -180..180
 });
 
 test('GET /grid samples the GRIB vector field over a bbox', () => {
