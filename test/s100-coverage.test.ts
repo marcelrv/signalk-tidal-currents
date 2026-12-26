@@ -570,11 +570,7 @@ test('water level eligibility: the vocabulary table', () => {
     assert.equal(r.s100VerticalDatum, null);
     assert.match(r.notEligibleReason!, /router-data#29/);
   }
-  // LWD has no code and is never relabelled: not a "not yet".
-  const lwd = waterLevelEligibility('lwd', 'official_grid');
-  assert.equal(lwd.s104Eligible, false);
-  assert.equal(lwd.s100VerticalDatum, null);
-  assert.match(lwd.notEligibleReason!, /not served as another datum/);
+  assert.deepEqual(waterLevelEligibility('lwd', 'official_grid'), { s100VerticalDatum: 24, s104Eligible: true });
   const odd = waterLevelEligibility('mean_tide_level', 'official_grid');
   assert.equal(odd.s104Eligible, false);
   assert.match(odd.notEligibleReason!, /unknown vertical datum 'mean_tide_level'/);

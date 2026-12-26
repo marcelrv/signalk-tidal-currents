@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 /**
- * signalk-tidal-currents#53: LWD with `provider_field`, `datum_validated` on water-level files (router-data#55), and
+ * signalk-tidal-currents#53 and #60: LWD with `provider_field`, `datum_validated` on water-level files (router-data#55), and
  * BSCD2000 with `gauge_offsets` (router-data#52).
  */
 
@@ -16,7 +16,7 @@ import { test } from 'node:test';
 import { ApiState } from '../dist/api.js';
 import { parseBboxWrap } from '../dist/bbox.js';
 import { validateCatalogDocument } from '../dist/catalogTypes.js';
-import { loadWaterLevelDir } from '../dist/gribwaterlevel.js';
+import { loadWaterLevelDir, rankGroups } from '../dist/gribwaterlevel.js';
 import { ManifestInstall, readManifest, writeManifestAtomic } from '../dist/manifest.js';
 import { buildCoverage, waterLevelSourceEtag, waterLevelSourcesOf } from '../dist/s100Coverage.js';
 import { pluginConstructor } from '../dist/index.js';
@@ -50,19 +50,68 @@ test('BSCD2000 is S-100 vertical datum 44, reached with gauge_offsets, and ranks
   assert.ok(CHART_DATUMS.includes('bscd2000') && !CHART_DATUMS.includes('msl') && !CHART_DATUMS.includes('model_native'));
 });
 
-test('LWD with provider_field is accepted, but has no S-100 code: listed, never served as another datum', () => {
+test('LWD is S-100 vertical datum 24 (localDatum), served as itself and never converted (signalk-tidal-currents#60)', () => {
   assert.ok(datumMethodPairAllowed('lwd', 'provider_field'));
-  const r = waterLevelEligibility('lwd', 'provider_field');
-  assert.equal(r.s104Eligible, false);
-  assert.equal(r.s100VerticalDatum, null);
-  const served = resolveServedDatum('lwd', 'provider_field', [], true);
-  assert.equal(served.eligible, false);
-  assert.equal(served.servedDatum, 'lwd');
-  assert.equal('datumValidated' in served, false);
-  // Not through a separation grid either.
-  const viaGrid = resolveServedDatum('lwd', 'provider_field', [{ toDatum: 'msl', method: 'official_grid', grid: 'g' }], true);
-  assert.equal(viaGrid.eligible, false);
-  assert.equal(viaGrid.servedDatum, 'lwd');
+  assert.deepEqual(waterLevelEligibility('lwd', 'provider_field'), { s100VerticalDatum: 24, s104Eligible: true });
+  assert.deepEqual(WATER_LEVEL_CONVERSION_PREFERENCE, ['lat', 'bscd2000', 'mllw', 'lwd', 'msl']);
+  const toMsl = [{ toDatum: 'msl', method: 'official_grid', grid: 'g' }];
+  for (const candidates of [[], toMsl]) {
+    const served = resolveServedDatum('lwd', 'provider_field', candidates, true);
+    assert.equal(served.eligible, true);
+    assert.equal(served.servedDatum, 'lwd');
+    assert.equal(served.s100VerticalDatum, 24);
+    assert.equal(served.datumValidated, true);
+    assert.equal(served.via, undefined);
+  }
+  // Not servable as itself: refused, not converted.
+  const raw = resolveServedDatum('lwd', 'raw', toMsl);
+  assert.equal(raw.eligible, false);
+  assert.equal(raw.servedDatum, 'lwd');
+  assert.equal(raw.via, undefined);
+  assert.match(raw.reason!, /raw model level/);
+});
+
+test('datum groups go by name: another local datum with code 24 is not grouped with LWD', () => {
+  const dir = tmp('stc60-groups-');
+  try {
+    fs.writeFileSync(path.join(dir, 'erie_wl_lwd.grb2'), encodeGrib2File([levelField(0, 0.5)]));
+    fs.writeFileSync(path.join(dir, 'x_wl_msl.grb2'), encodeGrib2File([levelField(0, 0.1)]));
+    const data = loadWaterLevelDir(dir);
+    assert.ok(data);
+    // The LWD series, and the MSL one relabelled as a made-up local datum with code 24.
+    const lwd = data.series.find((s) => s.datum.servedDatum === 'lwd')!;
+    const msl = data.series.find((s) => s.datum.servedDatum === 'msl')!;
+    const other = { ...msl, datum: { ...msl.datum, servedDatum: 'other_local', s100VerticalDatum: 24 } };
+    const groups = rankGroups(
+      [other, lwd],
+      new Map([
+        [other, 'a'],
+        [lwd, 'b'],
+      ]),
+    );
+    assert.deepEqual(
+      groups.map((g) => [g.verticalDatum, g.series.map((s) => s.datum.servedDatum)]),
+      [
+        [24, ['lwd']],
+        [24, ['other_local']],
+      ],
+    );
+    const box = parseBboxWrap('14,54,16,56') as never;
+    const inputs = waterLevelSourcesOf(data, box);
+    const cov = buildCoverage({} as ApiState, box, {
+      quantity: 'waterLevel',
+      waterLevelSources: inputs.map((w) => (w.datum === 'msl' ? { ...w, served: other.datum } : w)),
+    });
+    assert.deepEqual(
+      cov.files.map((f) => ['verticalDatum' in f ? f.verticalDatum : null, f.sources.length]),
+      [
+        [24, 1],
+        [24, 1],
+      ],
+    );
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test('a file served on its own chart datum carries its own validation; MSL or a conversion never takes it', () => {

@@ -11,8 +11,9 @@
 - Water-level files served on their own chart datum report `datumValidated:
 true` when the catalog marks that datum as validated against tide gauges
   (router-data#55). The flag follows catalog refreshes.
-- Great Lakes water level on Low Water Datum is accepted and listed. LWD has
-  no S-100 code, so it is not served as S-104.
+- Great Lakes water level on Low Water Datum (LWD) is served as S-104 with
+  vertical datum 24 (local datum), and downloaded with its currents when
+  water-level data is included (#60).
 
 ### Fixed
 

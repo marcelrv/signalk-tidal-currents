@@ -374,7 +374,7 @@ Order: OpenAPI and the in-process contract first, then `/coverage`, then
      eligibility and the served datum for the download planner, the
      loader and `/coverage`. Series are keyed by grid geometry AND served
      datum, never mixing datums; `waterLevelGroups` hands 8c the eligible
-     series, one group per S-100 vertical datum.
+     series, one group per served datum (by name: code 24 is generic).
    - **Lazy store.** `waterLevelStore.ts` (loaded by `waterLevelHolder.ts`
      on the first S-100 request that asks for water level, only when
      `<dataDir>/waterlevel` or a UTCEF height grid exists; not gated on `includeWaterLevel`),
@@ -417,7 +417,7 @@ so both answer identically by construction); apiVersion stays 1.
   sources (a 400 with a forecast as explicit `source`); `depth` is a 400 (it
   belongs to `/s111`); repeated parameters are a 400.
 - **Datum group, derived order.** `rankGroups` orders the groups by the served
-  datum in `WATER_LEVEL_CONVERSION_PREFERENCE` order (lat, bscd2000, mllw, msl; other
+  datum in `WATER_LEVEL_CONVERSION_PREFERENCE` order (lat, bscd2000, mllw, lwd, msl; other
   datums after, then by code); inside a group forecasts before
   astronomical sources, then direct before converted, finest grid, id. Nothing is stored or configured: a fine MSL grid can no longer
   outrank a LAT chart-datum grid, and `/coverage` sources and `files[]` follow
@@ -516,7 +516,7 @@ It is a read of the loaded water-level data, not a generation: no writer, no
 queue, no pool, and the work is time-sliced so the event loop keeps running.
 
 - **Same rules as `/s104`.** One datum group for the whole answer (never mixed):
-  `verticalDatum`, else the first group (lat, bscd2000, mllw, msl) in which a point gets a
+  `verticalDatum`, else the first group (lat, bscd2000, mllw, lwd, msl) in which a point gets a
   source. Inside it, a point is answered by ONE source: the first series whose
   nearest valued corner of the point's cell has a value. A higher series that
   has a value at that node and time owns it (`levelClaimedByHigher`), so the
@@ -563,8 +563,8 @@ not make their own maps, so the switch is off by default.
   catch-up of the missing water-level files only (no other refresh).
 - **Eligible files.** A file's datum is its own `vertical_datum`, else the
   source's; neither means invalid (no default). The datum rule is the one
-  `/coverage` uses (`msl`, `lat`, `mllw`, `bscd2000` today; `lwd` has no S-100 code and is
-  never served as another datum; `model_native`/`raw` never),
+  `/coverage` uses (`msl`, `lat`, `mllw`, `bscd2000`, `lwd` today; `lwd` is code 24, localDatum,
+  and is never converted to another datum; `model_native`/`raw` never),
   shared in one module. A file is eligible when its own datum passes, or
   when a `datum_conversions` entry leads to a datum that passes and its
   separation grid resolves in the catalog (the form router-data#28 takes).

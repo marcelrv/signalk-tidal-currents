@@ -124,7 +124,7 @@ export interface WaterLevelData {
   warnings: string[];
 }
 
-/** The eligible series of one S-100 vertical datum code (what one S-104 file holds). */
+/** The eligible series of one served datum (what one S-104 file holds). */
 export interface WaterLevelGroup {
   verticalDatum: number;
   series: LevelSeries[];
@@ -230,11 +230,12 @@ export function waterLevelSeriesIds(series: readonly LevelSeries[]): Map<LevelSe
 }
 
 /**
- * The eligible series grouped by S-100 vertical datum, one group per code: what one S-104 file per datum is built from
- * (8c). Series that are not eligible are in no group.
+ * The eligible series grouped by served datum, one group per datum: what one S-104 file per datum is built from
+ * (8c). The name counts, not only the S-100 code: 24 (localDatum) can stand for different datums. Series that are not
+ * eligible are in no group.
  *
  * The groups are ordered by the served datum in `WATER_LEVEL_CONVERSION_PREFERENCE` order (chart datum first: lat, bscd2000, mllw,
- * msl), datums not in that list after them, ties by S-100 code. Derived, never configured or stored: `/s104` merged picks
+ * lwd, msl), datums not in that list after them, ties by S-100 code. Derived, never configured or stored: `/s104` merged picks
  * the first group that has a value, so a fine MSL grid cannot outrank a LAT chart-datum grid.
  *
  * Inside a group: forecasts before astronomical series (which so take over where and when no forecast has a value), then
@@ -257,19 +258,20 @@ export function rankGroups(series: readonly LevelSeries[], ids: ReadonlyMap<Leve
     if (fa !== fb) return fa - fb;
     return ids.get(a)! < ids.get(b)! ? -1 : ids.get(a)! > ids.get(b)! ? 1 : 0;
   });
-  const byCode = new Map<number, WaterLevelGroup & { datum: string }>();
+  const byDatum = new Map<string, WaterLevelGroup & { datum: string }>();
   for (const s of ranked) {
     const code = s.datum.s100VerticalDatum;
     if (!s.datum.eligible || code === null) continue;
-    let g = byCode.get(code);
-    if (!g) byCode.set(code, (g = { verticalDatum: code, series: [], datum: s.datum.servedDatum }));
+    const datum = s.datum.servedDatum;
+    let g = byDatum.get(datum);
+    if (!g) byDatum.set(datum, (g = { verticalDatum: code, series: [], datum }));
     g.series.push(s);
   }
   const rank = (datum: string): number => {
     const i = WATER_LEVEL_CONVERSION_PREFERENCE.indexOf(datum);
     return i === -1 ? WATER_LEVEL_CONVERSION_PREFERENCE.length : i;
   };
-  return [...byCode.values()]
+  return [...byDatum.values()]
     .sort((a, b) => rank(a.datum) - rank(b.datum) || a.verticalDatum - b.verticalDatum)
     .map(({ verticalDatum, series }) => ({ verticalDatum, series }));
 }

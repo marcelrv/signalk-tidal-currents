@@ -1204,6 +1204,82 @@ test('real writer: the file reads back with verticalDatum and the sampled height
   await until(() => leftovers().length === 0, 'the temp dirs are gone');
 });
 
+/** Two lakes, each on its own Low Water Datum, and a finer MSL level over the first one. */
+const lakesDir = (): string =>
+  dataDirOf({
+    'erie_wl_lwd.grb2': levels([0, 1], 0.5),
+    'huron_wl_lwd.grb2': levels([0, 1], 0.2, { la1: 53.5 }),
+    'sea_wl_msl.grb2': levels([0, 1], 9, { n: 9, d: 0.05 }),
+  });
+
+test('LWD: /coverage lists it as eligible with its name; verticalDatum=24 picks it; no other datum ever returns it', async () => {
+  await useWriter('stub');
+  const state = stateOf(lakesDir());
+  const api = createS100Api(state, () => true);
+  const cov = await api.coverage({ west: 4.8, south: 52.8, east: 5.4, north: 54 }, { quantity: 'waterLevel' });
+  assert.deepEqual(
+    cov.files.map((f) => [f.product, (f as { verticalDatum: number }).verticalDatum, f.sources]),
+    [
+      ['S-104', 24, ['wl:erie_wl_lwd.grb2', 'wl:huron_wl_lwd.grb2']],
+      ['S-104', 3, ['wl:sea_wl_msl.grb2']],
+    ],
+  );
+  const erie = cov.sources.find((s) => s.id === 'wl:erie_wl_lwd.grb2')!;
+  assert.deepEqual([erie.datum, erie.servedDatum, erie.s100VerticalDatum, erie.s104Eligible], ['lwd', 'lwd', 24, true]);
+
+  for (const extra of ['', 'verticalDatum=24', 'source=wl:erie_wl_lwd.grb2']) {
+    const o = await run(state, q(1, extra));
+    assert.equal(o.kind, 'file', extra);
+    if (o.kind !== 'file') continue;
+    o.reader.destroy();
+    assert.deepEqual([o.verticalDatum, o.servedDatum], [24, 'lwd'], extra);
+    assert.match(o.fileName, /_LWD_/);
+  }
+  const msl = await run(state, q(1, 'verticalDatum=3'));
+  assert.equal(msl.kind, 'file');
+  if (msl.kind === 'file') {
+    msl.reader.destroy();
+    assert.equal(msl.servedDatum, 'msl');
+  }
+  for (const code of [12, 23, 44]) assert.equal(errOf(await run(state, q(1, `verticalDatum=${code}`))).status, 404, String(code));
+  // Only LWD in the box: MSL is a 404, and the LWD source itself refuses to be MSL.
+  assert.equal(errOf(await run(state, q(1, 'verticalDatum=3', '4.8,53.6,5.6,54'))).status, 404);
+  const mismatch = errOf(await run(state, q(1, 'source=wl:erie_wl_lwd.grb2&verticalDatum=3')));
+  assert.equal(mismatch.status, 400);
+  assert.match(mismatch.body.error, /24 \(lwd\), not 3/);
+});
+
+test(
+  'real writer: a box over two lakes is one LWD file with code 24 and one instance per lake, values unshifted',
+  { skip: skipReal },
+  async () => {
+    await useWriter('real');
+    const api = createS100Api(stateOf(lakesDir()), () => true);
+    const r = await api.s104({ west: 4.8, south: 52.8, east: 5.4, north: 54 }, { start: iso(T0), end: iso(T0 + HOUR) });
+    assert.ok(!r.notModified);
+    if (r.notModified) return;
+    const bytes = await r.bytes();
+    const { openS104 } = await readerOf('s104');
+    const { openH5 } = await readerOf('hdf5');
+    const { attrs } = (await openH5(bytes)).file;
+    assert.deepEqual(
+      [attrs.verticalDatum, attrs.verticalDatumReference].map((a) => Number(a.value)),
+      [24, 1],
+    );
+    const ds = await openS104(bytes);
+    try {
+      assert.equal(ds.verticalDatum, 24);
+      assert.equal(ds.series.length, 2);
+      const heights = ds.series.map((s: any) => [...(s.read(0).height as Float32Array)].filter((v) => !Number.isNaN(v)));
+      for (const v of heights[0]) near(v, 0.5, 0.011);
+      for (const v of heights[1]) near(v, 0.2, 0.011);
+      assert.ok(heights[0].length > 0 && heights[1].length > 0);
+    } finally {
+      ds.close();
+    }
+  },
+);
+
 test('prepareLevelSeries rejects with AbortError when the signal aborts between chunks, and before a series', async () => {
   const data = load(dataDirOf({ 'A_wl_lat.grb2': levels([0, 1, 2], 1, { n: 60, d: 0.01 }) }));
   const ac = new AbortController();

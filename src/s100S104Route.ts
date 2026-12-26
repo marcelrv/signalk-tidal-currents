@@ -48,7 +48,7 @@ interface FileMeta {
   dataCodingFormat: 2;
   /** S-100 vertical datum code of the file's values. */
   verticalDatum: number;
-  /** Catalog name of that datum (`lat`, `mllw`, `msl`). */
+  /** Catalog name of that datum (`lat`, `bscd2000`, `mllw`, `lwd`, `msl`). */
   servedDatum: string;
   datumValidated: boolean;
 }
