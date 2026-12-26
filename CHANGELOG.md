@@ -1,24 +1,24 @@
 # Changelog
 
-## Unreleased
+## 0.8.1 — 2026-12-26
 
 ### Added
 
 - Baltic water level on BSCD2000 (Baltic Sea Chart Datum 2000, S-100 vertical
   datum 44): the CMEMS Baltic level is served above BSCD2000 through its
-  gauge-fitted separation grid. Where the grid has no value, `/s104` writes no
-  level at that node (router-data#52).
-- Water-level files served on their own chart datum report `datumValidated:
-true` when the catalog marks that datum as validated against tide gauges
-  (router-data#55). The flag follows catalog refreshes.
-- Great Lakes water level on Low Water Datum is accepted and listed. LWD has
-  no S-100 code, so it is not served as S-104.
+  gauge-fitted separation grid. Where that grid has no value, `/s104` gives no
+  level (#54).
+- Water-level files served on their own chart datum report
+  `datumValidated: true` when the catalog marks that datum as validated
+  against tide gauges (#54).
+- Great Lakes water level on Low Water Datum (LWD) is accepted and listed. LWD
+  has no S-100 code, so it is not served as S-104 (#54).
 
 ### Fixed
 
 - `/stations?bbox=` and `/grid?bbox=` accept a viewport across 180° written as
   west > east (`175,-20,-175,-10`). `/grid` no longer loses part of the view for
-  a GRIB file that covers all longitudes (#56).
+  a GRIB file that covers all longitudes (#57).
 
 ## 0.8.0 — 2026-12-24
 
