@@ -236,7 +236,9 @@ accept `maxPoints` to cap how many points come back, thinned on a stable
 spatial grid so a zoomed-out view (e.g. all of Europe, with hundreds of
 thousands of stations) stays responsive, and panning or zooming doesn't
 reshuffle which points appear. Ask for more (or a smaller box) to get full
-detail when zoomed in. The GRIB arrows of `/grid` sit on the grid's own
+detail when zoomed in. A viewport across 180° can be written either way:
+`bbox=175,-20,-175,-10` (west > east, both within ±180) and `bbox=175,-20,185,-10` give the same
+answer. The GRIB arrows of `/grid` sit on the grid's own
 nodes, in power-of-two steps chosen from the view size, the grid resolution
 and `maxPoints`, so a density change adds or removes arrows without moving the
 rest. The arrows share the `maxPoints` budget with the stations shown, so more

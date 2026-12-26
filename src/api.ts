@@ -23,7 +23,7 @@
  *   GET /grid?bbox=w,s,e,n[&time=&maxPoints=]      — vector field over a viewport: GRIB lattice + UTCEF stations, per-point source priority
  */
 
-import { GribSource, GridSeries, gribLatticeWindow, gribSeriesDefinedAt, gribSummary } from './gribcurrents.js';
+import { GribSource, GridSeries, gribLatticeWindows, gribSeriesDefinedAt, gribSummary } from './gribcurrents.js';
 import type { ChangeHub } from './changeEvents.js';
 import { CURRENTS_API_PROVIDER_ID, CurrentsApiError } from './currentsApi.js';
 import type {
@@ -209,17 +209,27 @@ function parsePosition(req: Req, res: Res): { lat: number; lon: number } | null 
   return { lat, lon };
 }
 
+/**
+ * `west,south,east,north`. A box across 180° comes in two spellings with the
+ * same answer: `175,…,185,…` and `175,…,-175,…` (west > east, both within
+ * -180..180), which is read as the first by adding 360 to `east`. ±180 are the
+ * same meridian, so `180,…,-180,…` is west == east.
+ */
 function parseBbox(req: Req, res: Res): { west: number; south: number; east: number; north: number } | null {
-  const parts = String(req.query.bbox ?? '')
-    .split(',')
-    .map(Number);
+  const tokens = String(req.query.bbox ?? '').split(',');
+  const parts = tokens.map(Number);
   if (parts.length !== 4 || parts.some((n) => !Number.isFinite(n))) {
     res.status(400).json({ error: 'bbox query parameter must be "west,south,east,north"' });
     return null;
   }
-  const [west, south, east, north] = parts;
+  const [west, south, rawEast, north] = parts;
+  // An empty value reads as 0: never take a box with one for a crossing.
+  const crosses = west > rawEast && west <= 180 && rawEast >= -180 && tokens.every((t) => t.trim() !== '');
+  const east = crosses ? rawEast + 360 : rawEast;
   if (south >= north || west >= east) {
-    res.status(400).json({ error: 'bbox must have south < north and west < east' });
+    res.status(400).json({
+      error: 'bbox must have south < north and west < east (west > east only for a box across 180°, with both between -180 and 180)',
+    });
     return null;
   }
   return { west, south, east, north };
@@ -935,10 +945,12 @@ const posKey = (lat: number, lon: number): number => Math.round(lat * 1e4) * 4_0
 /**
  * Geometry-only base stride of a lattice: the smallest power of two for which a
  * window of the bbox's size (`cellsX` × `cellsY` grid cells, plus the one-index
- * overhang of gribLatticeWindow on each side) holds at most `maxPoints`
+ * overhang of gribLatticeWindows on each side) holds at most `maxPoints`
  * nodes. Because the bound covers the worst window position, panning a
  * same-size view can never push the candidate count over the budget (and so
- * never triggers the candidate-thinning fallback in gridPoints).
+ * never triggers the candidate-thinning fallback in gridPoints). Exception: a
+ * view over the seam of an all-longitude grid (two windows) can hold one lattice
+ * column more, when the stride does not divide the column count.
  */
 function baseStride(cellsX: number, cellsY: number, maxPoints: number): number {
   let s = 1;
@@ -976,7 +988,7 @@ function gridIsSea(ctx: ResolveCtx, grid: GridSeries['grid'], lat: number, lon: 
   return false;
 }
 
-/** One grid geometry's lattice for a request: its index window and its geometry-only base stride. */
+/** One index window of a grid geometry's lattice for a request (two when the box crosses the seam of an all-longitude grid), with its geometry-only base stride. */
 interface LatticePlan {
   grid: GridSeries['grid'];
   win: { iMin: number; iMax: number; jMin: number; jMax: number };
@@ -1085,7 +1097,7 @@ export function gridPoints(ctx: ResolveCtx, bbox: Bbox, time: number, maxPoints:
     }
   });
 
-  // 2. Lattice plans: one per distinct grid geometry the GRIB layers answer from.
+  // 2. Lattice plans: one per index window of each distinct grid geometry the GRIB layers answer from.
   const plans: LatticePlan[] = [];
   if (ctx.grib) {
     const geometries = new Set<GridSeries['grid']>();
@@ -1095,9 +1107,8 @@ export function gridPoints(ctx: ResolveCtx, bbox: Bbox, time: number, maxPoints:
     for (const series of ctx.grib.series) {
       const grid = series.grid;
       if (!geometries.has(grid)) continue;
-      const win = gribLatticeWindow(grid, bbox);
-      if (!win) continue;
-      plans.push({ grid, win, base: baseStride(lonSpan / Math.abs(grid.di), latSpan / Math.abs(grid.dj), maxPoints) });
+      const base = baseStride(lonSpan / Math.abs(grid.di), latSpan / Math.abs(grid.dj), maxPoints);
+      for (const win of gribLatticeWindows(grid, bbox)) plans.push({ grid, win, base });
     }
   }
   const strideAt = (p: LatticePlan, k: number): number => Math.max(1, p.base / 2 ** k);

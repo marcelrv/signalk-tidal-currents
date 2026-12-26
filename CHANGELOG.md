@@ -14,6 +14,12 @@ true` when the catalog marks that datum as validated against tide gauges
 - Great Lakes water level on Low Water Datum is accepted and listed. LWD has
   no S-100 code, so it is not served as S-104.
 
+### Fixed
+
+- `/stations?bbox=` and `/grid?bbox=` accept a viewport across 180° written as
+  west > east (`175,-20,-175,-10`). `/grid` no longer loses part of the view for
+  a GRIB file that covers all longitudes (#56).
+
 ## 0.8.0 — 2026-12-24
 
 ### Added
