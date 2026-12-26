@@ -472,8 +472,8 @@ interface TidalCurrentsS100ApiV1 {
         source: string;
         layout: 'grid';
         dataCodingFormat: 2;
-        verticalDatum: number; // S-100 code of the file's values (23 LAT, 44 BSCD2000, 12 MLLW, 3 MSL)
-        servedDatum: string; // 'lat' | 'bscd2000' | 'mllw' | 'msl'
+        verticalDatum: number; // S-100 code of the file's values (23 LAT, 44 BSCD2000, 12 MLLW, 24 LWD, 3 MSL)
+        servedDatum: string; // 'lat' | 'bscd2000' | 'mllw' | 'lwd' | 'msl'
         datumValidated: boolean; // true when every contributing source passed tide-gauge validation (router-data#55, #56)
         pipeTo(w: Writable): Promise<void>;
         chunks(): AsyncIterable<Uint8Array>;
@@ -554,13 +554,17 @@ interface TidalCurrentsS100ApiV1 {
   same answer as `GET /plugins/signalk-tidal-currents/s104?bbox=...` (grid
   only; no `depth`). A file holds ONE vertical datum, never mixed:
   `source: 'merged'` takes the highest-priority datum group that has a value in
-  the box and window (LAT, then BSCD2000, then MLLW, then MSL), `verticalDatum` picks another
+  the box and window (LAT, then BSCD2000, then MLLW, then LWD, then MSL), `verticalDatum` picks another
   group (codes as `coverage().files[]`), and an explicit `source` is a
   water-level source id of `coverage()` (a 400 when it is unknown, a current
   source, not eligible, or served as another datum than `verticalDatum`).
-  Heights are metres above that datum. A forecast is taken straight from the
-  loaded fields. An astronomical source (`dataDynamicity` 2: the tide without
-  weather, from a UTCEF 1.2.0 height grid) is predicted for any time, every
+  Heights are metres above that datum. Great Lakes levels are on Low Water
+  Datum (`servedDatum` `lwd`, code 24 = local datum), whose height differs
+  between the lakes: in a file over two lakes, each source is on the datum of
+  its own lake.
+  A forecast is taken straight from the loaded fields. An astronomical source
+  (`dataDynamicity` 2: the tide without weather, from a UTCEF 1.2.0 height
+  grid) is predicted for any time, every
   `step` (default 30 minutes); in a merged file it fills in where no forecast
   of the same datum has a value, before and after the forecast, and in gaps of
   more than 6 hours between its times (not where a second forecast covers such

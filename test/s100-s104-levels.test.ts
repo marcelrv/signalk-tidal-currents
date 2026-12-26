@@ -214,6 +214,36 @@ test('order, count, `at` echo, node, ISO times, rounding and the source descript
   assert.doesNotMatch(r.issued!, /\.000Z$/);
 });
 
+test('LWD is code 24 with its name; two lakes keep their own source; another datum never returns it', async () => {
+  const dir = dataDirOf({
+    'erie_wl_lwd.grb2': levels([0, 1], 0.5),
+    'huron_wl_lwd.grb2': levels([0, 1], 0.2, { la1: 60 }),
+  });
+  const api = apiOf(stateOf(dir));
+  const pts: [number, number][] = [IN_BOX, [5.12, 60.13]];
+  for (const opts of [{}, { verticalDatum: 24 }]) {
+    const r = await api.s104Levels(pts, T(0), T(1), opts);
+    assert.deepEqual(
+      r.sources.map((s) => [s.id, s.s100VerticalDatum, s.servedDatum]),
+      [
+        ['wl:erie_wl_lwd.grb2', 24, 'lwd'],
+        ['wl:huron_wl_lwd.grb2', 24, 'lwd'],
+      ],
+    );
+    assert.deepEqual(
+      r.points.map((p) => [p.source, p.heights]),
+      [
+        ['wl:erie_wl_lwd.grb2', [0.5, 0.5]],
+        ['wl:huron_wl_lwd.grb2', [0.2, 0.2]],
+      ],
+    );
+  }
+  for (const verticalDatum of [3, 12, 23, 44]) {
+    const r = await api.s104Levels(pts, T(0), T(1), { verticalDatum });
+    assert.deepEqual([r.sources, r.points.map((p) => p.source)], [[], [null, null]], String(verticalDatum));
+  }
+});
+
 test('a separation grid shows as `via`, exactly as /coverage has it', async () => {
   const dir = dataDirOf({
     'B/B_wl_native.grb2': levels([0, 1], 1),
