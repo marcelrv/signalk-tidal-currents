@@ -24,9 +24,9 @@ export const WATER_LEVEL_DATUMS: Readonly<Record<string, number | null>> = {
   chs_cd: null,
   // TODO(router-data#29): International Great Lakes Datum 1985, no S-100 code chosen.
   igld85: null,
-  // Low Water Datum of the Great Lakes (a fixed height above IGLD 1985 per lake): the S-100 vertical datum list has no
-  // code for it, and it is never relabelled as another datum, so it is not served as S-104 (signalk-tidal-currents#53).
-  lwd: null,
+  // Low Water Datum of the Great Lakes (a fixed height above IGLD 1985 per lake): localDatum, the code NOAA's S-102 files
+  // of the lakes use for it (signalk-tidal-currents#60). The code is generic: the name `lwd` says which local datum it is.
+  lwd: 24,
   // Baltic Sea Chart Datum 2000, IHO GI Registry chart datum 44 (router-data#52).
   bscd2000: 44,
 };
@@ -70,7 +70,6 @@ export function waterLevelEligibility(datum: string | null | undefined, datumMet
   if (!Object.prototype.hasOwnProperty.call(WATER_LEVEL_DATUMS, datum)) return no(null, `unknown vertical datum '${datum}'`);
   const code = WATER_LEVEL_DATUMS[datum];
   if (datum === 'model_native') return no(null, 'model-native water level is refused until reference-level grids exist (router-data#28)');
-  if (datum === 'lwd') return no(null, 'Low Water Datum has no S-100 vertical datum code and is not served as another datum');
   if (code === null) return no(null, `no S-100 vertical datum code for '${datum}' yet (router-data#29)`);
   if (datumMethod === 'raw') return no(code, 'raw model level is refused until reference-level grids exist (router-data#28)');
   if (datumMethod !== null && datumMethod !== undefined && !WATER_LEVEL_DATUM_METHODS.includes(datumMethod))
@@ -81,7 +80,7 @@ export function waterLevelEligibility(datum: string | null | undefined, datumMet
 // ── Served datum: the file's own datum, or one reached through a separation grid ──
 
 /** The datum a conversion is preferred to land on: chart datum first. */
-export const WATER_LEVEL_CONVERSION_PREFERENCE: readonly string[] = ['lat', 'bscd2000', 'mllw', 'msl'];
+export const WATER_LEVEL_CONVERSION_PREFERENCE: readonly string[] = ['lat', 'bscd2000', 'mllw', 'lwd', 'msl'];
 
 function conversionRank(datum: string): number {
   const i = WATER_LEVEL_CONVERSION_PREFERENCE.indexOf(datum);
@@ -158,8 +157,9 @@ export function resolveServedDatum<G = string>(
     };
 
   // A conversion starts from the file's own datum: with none known there is nothing to convert from.
-  // LWD is never served as another datum, so a separation grid from it is not used either.
-  if (datum === null || datum === 'lwd') return { ...base, eligible: false, s100VerticalDatum: null, reason: direct.notEligibleReason };
+  // LWD is served as itself or not at all: a separation grid from it is never used.
+  if (datum === null || datum === 'lwd')
+    return { ...base, eligible: false, s100VerticalDatum: direct.s100VerticalDatum, reason: direct.notEligibleReason };
   let unusable: string | undefined;
   for (const c of [...candidates].sort((a, b) => conversionRank(a.toDatum) - conversionRank(b.toDatum))) {
     if (c.unusableReason !== undefined) {

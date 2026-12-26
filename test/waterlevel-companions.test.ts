@@ -676,3 +676,24 @@ test('companionEligibility: a BSCD2000 gauge_offsets grid makes a model-level fi
     via: { toDatum: 'bscd2000', gridSourceId: 'sep-grids', gridFilename: 'B_native_to_bscd2000.grb2' },
   });
 });
+
+test('an LWD water level is planned with its currents, new or already installed, and never through a grid (signalk-tidal-currents#60)', () => {
+  const raw = rawCatalogFixture('catalog-1.1.0-waterlevel.json');
+  const a = raw.sources[1].files[0];
+  a.vertical_datum = 'lwd';
+  a.datum_method = 'provider_field';
+  a.datum_validated = true;
+  a.url_template = a.url_template.replace('A_wl_lat.grb2', 'A_wl_lwd.grb2');
+  const doc = validateCatalogDocument(raw).document;
+  const source = doc.sources.find((s) => s.id === 'cur-wl')!;
+  const file = source.files.find((f: any) => f.region_id === 'A') as any;
+  assert.deepEqual(companionEligibility(source, file, doc), {
+    eligible: true,
+    datum: 'lwd',
+    method: 'provider_field',
+    s100VerticalDatum: 24,
+  });
+  assert.deepEqual(ids(planCompanions(manifestOf(cur('A')), doc, [])), ['cur-wl:A']);
+  assert.deepEqual(planCompanions(manifestOf(cur('A'), wl('A')), doc, []), []);
+  assert.deepEqual(planCompanions(manifestOf(cur('A')), doc, ['cur-wl:A:forecast']), []);
+});

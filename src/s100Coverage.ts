@@ -708,7 +708,8 @@ function filesOf(sources: readonly CoverageSourceDto[]): CoverageFileDto[] {
           sources: [s.id],
         });
     } else if (s.s104Eligible && typeof s.s100VerticalDatum === 'number') {
-      const key = `S-104|${s.s100VerticalDatum}`;
+      // By name too: code 24 (localDatum) can stand for different datums.
+      const key = `S-104|${s.s100VerticalDatum}|${s.servedDatum}`;
       const g = groups.get(key);
       if (g) g.sources.push(s.id);
       else groups.set(key, { product: 'S-104', layout: 'grid', dataCodingFormat: 2, verticalDatum: s.s100VerticalDatum, sources: [s.id] });

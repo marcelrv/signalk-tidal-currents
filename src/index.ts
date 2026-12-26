@@ -884,8 +884,8 @@ const s100OpenApi = {
           'with its datum from the file itself; its id can equal that of the currents of the same install (tell them apart by `quantity`). One entry per grid geometry and served datum. Each GRIB FILE has its own vertical datum, ' +
           'taken from the install manifest, else from the `_wl_<tag>` of its name (router-data rule R1); none, an unknown tag, or the two disagreeing = unknown, never defaulted ' +
           '(listed, not eligible, with the reason). Vertical datum vocabulary (router-data#45), ' +
-          'with the S-100 code each maps to (PROVISIONAL, router-data#29): `msl` = 3, `lat` = 23, `mllw` = 12, `bscd2000` = 44; `model_native`, `chs_cd`, ' +
-          '`igld85` have no code yet (null, not eligible); `lwd` has no S-100 code and is never relabelled as another datum (not eligible). ' +
+          'with the S-100 code each maps to (PROVISIONAL, router-data#29): `msl` = 3, `lat` = 23, `mllw` = 12, `bscd2000` = 44, `lwd` = 24 (localDatum, a generic code: the name `lwd` says it is Low Water Datum, a height that differs between the lakes, and the source says which lake); `model_native`, `chs_cd`, ' +
+          '`igld85` have no code yet (null, not eligible); `lwd` is never converted to another datum. ' +
           '`datum_method`: `raw`, `model_mdt`, `model_mean`, `provider_field`, `official_grid`, `tide_model_grid`, `gauge_offsets`. A file is S-104 eligible when its datum has a code, is not `model_native` and the method ' +
           'is not `raw`; otherwise through a datum-separation grid of the same region with the identical grid (`level_to = level_from + separation`, chart datum preferred): ' +
           "`datum` / `datumMethod` stay the file's own, `servedDatum` / `via` / `s100VerticalDatum` describe what is served. `datumValidated` is true when " +
@@ -1105,8 +1105,9 @@ const s100OpenApi = {
           'valid times inside [start, end] plus the two bracketing ones. An astronomical source (`dataDynamicity` 2: tide only, no weather, no `issued`) is predicted for any time, at whole ' +
           'multiples of `step` since 1970-01-01T00:00Z inside [start, end] plus the two bracketing ones.\n\n' +
           'ONE vertical datum per file, never mixed (the root attribute `verticalDatum` is the S-100 code, as /coverage `files[].verticalDatum`). ' +
+          'In an LWD file (24) over two lakes each source is on the Low Water Datum of its own lake. ' +
           'merged (default) picks the highest-priority datum group that has at least one value in the box AND the window; the groups are ordered by ' +
-          'the served datum (lat, then bscd2000, then mllw, then msl, other datums after, ties by code), derived, never configured: a fine MSL grid does not outrank ' +
+          'the served datum (lat, then bscd2000, then mllw, then lwd, then msl, other datums after, ties by code), derived, never configured: a fine MSL grid does not outrank ' +
           'a LAT chart-datum grid. `verticalDatum` picks a group instead. Inside the group the first series (forecasts before astronomical, direct before converted, finest grid, id) ' +
           'that has a value at a node and time owns it, lower ones are FILL there (an explicit `source=` skips this). A `404` is a valid request with ' +
           'no value in the box or window (the message says when water level without a served datum is present in the box: see /coverage ' +
@@ -1160,7 +1161,7 @@ const s100OpenApi = {
             required: false,
             schema: { type: 'integer', minimum: 0 },
             description:
-              'The S-100 vertical datum code of the file (`/coverage` `files[].verticalDatum`, e.g. 23 LAT, 44 BSCD2000, 12 MLLW, 3 MSL): picks that datum group, to get a file for a datum that is not the highest priority. ' +
+              'The S-100 vertical datum code of the file (`/coverage` `files[].verticalDatum`, e.g. 23 LAT, 44 BSCD2000, 12 MLLW, 24 LWD, 3 MSL): picks that datum group, to get a file for a datum that is not the highest priority. ' +
               'Without it merged takes the highest-priority group that has a value. A non-negative integer (a 400 otherwise); a group with no value in the box and window (or no such group) is a 404. ' +
               'With an explicit `source` it must equal the code that source is served as, else 400.',
           },
@@ -1465,7 +1466,7 @@ const s100OpenApi = {
           datum: {
             type: 'string',
             nullable: true,
-            description: 'Water level: catalog datum string, e.g. msl, lat, mllw, bscd2000, model_native (null = unknown).',
+            description: 'Water level: catalog datum string, e.g. msl, lat, mllw, lwd, bscd2000, model_native (null = unknown).',
           },
           datumMethod: {
             type: 'string',
@@ -1496,7 +1497,8 @@ const s100OpenApi = {
           s100VerticalDatum: {
             type: 'integer',
             nullable: true,
-            description: 'Water level: S-100 code of the SERVED level (3 MSL, 23 LAT, 12 MLLW, 44 BSCD2000); PROVISIONAL (router-data#29).',
+            description:
+              'Water level: S-100 code of the SERVED level (3 MSL, 23 LAT, 12 MLLW, 44 BSCD2000, 24 LWD); PROVISIONAL (router-data#29).',
           },
           s104Eligible: { type: 'boolean', description: 'Water level: can /s104 serve it.' },
           notEligibleReason: { type: 'string' },
